@@ -22,6 +22,7 @@ import {
   Radio,
   Link2,
   Bot,
+  Wallet,
 } from 'lucide-react';
 import type { EdgeCapabilities, TransactionRecord } from '../shared/types';
 import { formatVND } from '../shared/vietqr';
@@ -52,9 +53,15 @@ import { PublicCheckoutView } from './views/PublicCheckoutView';
 import { StaffPortalView } from './views/StaffPortalView';
 import { McpControlView } from './views/McpControlView';
 import { SettingsView, type SettingsSection } from './views/SettingsView';
+import {
+  PayFinanceWorkspace,
+  VALID_FINANCE_TABS,
+  type FinanceSubTab,
+} from './finance/PayFinanceWorkspace';
 
 export type ActiveTab =
   | 'dashboard'
+  | 'finance'
   | 'transactions'
   | 'orders'
   | 'vietqr'
@@ -69,6 +76,7 @@ export type ActiveTab =
 
 const VALID_TABS: readonly ActiveTab[] = [
   'dashboard',
+  'finance',
   'transactions',
   'orders',
   'vietqr',
@@ -84,6 +92,7 @@ const VALID_TABS: readonly ActiveTab[] = [
 
 const TAB_META: Record<ActiveTab, { label: string; shortDesc: string }> = {
   dashboard: { label: 'Tổng quan', shortDesc: 'Thu chi hôm nay & tình hình cửa hàng' },
+  finance: { label: 'Tài chính cá nhân', shortDesc: 'Pay Finance — Tài sản, ngân sách, hóa đơn, mục tiêu & nợ' },
   transactions: { label: 'Lịch sử giao dịch', shortDesc: 'Tra cứu tiền vào, tiền ra & tải bảng kê Excel' },
   orders: { label: 'Link thu tiền', shortDesc: 'Gửi link cho khách & tự kiểm tra đủ, thiếu, dư tiền' },
   vietqr: { label: 'Tạo mã QR nhận tiền', shortDesc: 'Tạo ảnh mã QR kèm số tiền và mã đơn hàng' },
@@ -100,13 +109,18 @@ const TAB_META: Record<ActiveTab, { label: string; shortDesc: string }> = {
   },
 };
 
-function readLocationHash(): { tab: ActiveTab; mailId: number | null } {
+function readLocationHash(): { tab: ActiveTab; mailId: number | null; financeTab: FinanceSubTab } {
   const raw = window.location.hash.replace(/^#\/?/, '');
   const [path, query = ''] = raw.split('?');
+  if (path === 'finance' || path.startsWith('finance/')) {
+    const sub = path.slice('finance/'.length) as FinanceSubTab;
+    const financeTab = VALID_FINANCE_TABS.includes(sub) ? sub : 'overview';
+    return { tab: 'finance', mailId: null, financeTab };
+  }
   const tab = VALID_TABS.includes(path as ActiveTab) ? (path as ActiveTab) : 'dashboard';
   const id = Number(new URLSearchParams(query).get('id'));
   const mailId = tab === 'mailbox' && Number.isInteger(id) && id > 0 ? id : null;
-  return { tab, mailId };
+  return { tab, mailId, financeTab: 'overview' };
 }
 
 function readInitialTheme(): 'light' | 'dark' {
@@ -144,6 +158,7 @@ function WorkspaceShell() {
   const [theme, setTheme] = useState<'light' | 'dark'>(() => readInitialTheme());
 
   const [tab, setTab] = useState<ActiveTab>(() => readLocationHash().tab);
+  const [financeTab, setFinanceTab] = useState<FinanceSubTab>(() => readLocationHash().financeTab);
   const [openMailId, setOpenMailId] = useState<number | null>(() => readLocationHash().mailId);
   const [settingsSection, setSettingsSection] = useState<SettingsSection>('accounts');
   const [sidebarOpen, setSidebarOpen] = useState(false);
@@ -266,6 +281,7 @@ function WorkspaceShell() {
     const onHash = () => {
       const next = readLocationHash();
       setTab(next.tab);
+      setFinanceTab(next.financeTab);
       setOpenMailId(next.mailId);
     };
     window.addEventListener('hashchange', onHash);
@@ -297,9 +313,23 @@ function WorkspaceShell() {
     window.scrollTo({ top: 0, behavior: 'auto' });
   };
 
+  const navigateFinance = (sub: FinanceSubTab) => {
+    window.location.hash = sub === 'overview' ? 'finance' : `finance/${sub}`;
+    setTab('finance');
+    setFinanceTab(sub);
+    setOpenMailId(null);
+    setSidebarOpen(false);
+    window.scrollTo({ top: 0, behavior: 'auto' });
+  };
+
   const navigate = (next: string) => {
     if (next === 'mailbox') {
       openMailbox(null);
+      return;
+    }
+    if (next === 'finance' || next.startsWith('finance/')) {
+      const sub = (next.startsWith('finance/') ? next.slice('finance/'.length) : 'overview') as FinanceSubTab;
+      navigateFinance(VALID_FINANCE_TABS.includes(sub) ? sub : 'overview');
       return;
     }
     const safe = VALID_TABS.includes(next as ActiveTab) ? (next as ActiveTab) : 'dashboard';
@@ -374,6 +404,7 @@ function WorkspaceShell() {
 
   const navItems: Array<{ key: ActiveTab; label: string; icon: React.ReactNode }> = [
     { key: 'dashboard', label: 'Tổng quan', icon: <LayoutDashboard size={17} strokeWidth={1.85} aria-hidden="true" /> },
+    { key: 'finance', label: 'Tài chính cá nhân', icon: <Wallet size={17} strokeWidth={1.85} aria-hidden="true" /> },
     { key: 'transactions', label: 'Lịch sử giao dịch', icon: <ListOrdered size={17} strokeWidth={1.85} aria-hidden="true" /> },
     { key: 'orders', label: 'Link thu tiền', icon: <Link2 size={17} strokeWidth={1.85} aria-hidden="true" /> },
     { key: 'vietqr', label: 'Tạo mã QR nhận tiền', icon: <QrCode size={17} strokeWidth={1.85} aria-hidden="true" /> },
@@ -540,6 +571,13 @@ function WorkspaceShell() {
               onInspectTransaction={(id) => setInspectTxId(id)}
             />
           )}
+          {tab === 'finance' && (
+            <PayFinanceWorkspace
+              subTab={financeTab}
+              refreshTrigger={refreshTick}
+              onSelectSubTab={navigateFinance}
+            />
+          )}
           {tab === 'transactions' && (
             <TransactionsView
               refreshTrigger={refreshTick}
@@ -631,64 +669,89 @@ function WorkspaceShell() {
       </div>
 
       {/* Thumb-friendly Bottom Tab Bar on Mobile / iPhone */}
-      <nav className="mobile-bottom-nav no-print" aria-label="Điều hướng nhanh trên điện thoại">
-        <button
-          type="button"
-          className={`mobile-tab-btn${tab === 'dashboard' ? ' is-active' : ''}`}
-          aria-current={tab === 'dashboard' ? 'page' : undefined}
-          onClick={() => navigate('dashboard')}
-        >
-          <LayoutDashboard size={18} strokeWidth={1.9} aria-hidden="true" />
-          <span>Tổng quan</span>
-        </button>
-        <button
-          type="button"
-          className={`mobile-tab-btn${tab === 'transactions' ? ' is-active' : ''}`}
-          aria-current={tab === 'transactions' ? 'page' : undefined}
-          onClick={() => navigate('transactions')}
-        >
-          <ListOrdered size={18} strokeWidth={1.9} aria-hidden="true" />
-          <span>Giao dịch</span>
-        </button>
-        <button
-          type="button"
-          className={`mobile-tab-btn${tab === 'qrdisplay' ? ' is-active' : ''}`}
-          aria-current={tab === 'qrdisplay' ? 'page' : undefined}
-          onClick={() => navigate('qrdisplay')}
-        >
-          <Monitor size={18} strokeWidth={1.9} aria-hidden="true" />
-          <span>QR Quầy</span>
-        </button>
-        <button
-          type="button"
-          className={`mobile-tab-btn${tab === 'voice' ? ' is-active' : ''}`}
-          aria-current={tab === 'voice' ? 'page' : undefined}
-          onClick={() => navigate('voice')}
-        >
-          <Volume2 size={18} strokeWidth={1.9} aria-hidden="true" />
-          <span>Đọc tiền</span>
-        </button>
-        <button
-          type="button"
-          className={`mobile-tab-btn${
-            tab === 'vietqr' ||
-            tab === 'billing' ||
-            tab === 'inbound' ||
-            tab === 'mailbox' ||
-            tab === 'webhooks' ||
-            tab === 'orders' ||
-            tab === 'mcp' ||
-            tab === 'settings'
-              ? ' is-active'
-              : ''
-          }`}
-          aria-expanded={sidebarOpen}
-          onClick={() => setSidebarOpen(true)}
-        >
-          <Menu size={18} strokeWidth={1.9} aria-hidden="true" />
-          <span>Thêm</span>
-        </button>
-      </nav>
+      {tab === 'finance' ? (
+        <nav className="mobile-bottom-nav no-print" aria-label="Điều hướng Pay Finance trên điện thoại">
+          {(
+            [
+              ['overview', 'Tổng quan', <LayoutDashboard key="ov" size={18} strokeWidth={1.9} aria-hidden="true" />],
+              ['transactions', 'Giao dịch', <ListOrdered key="tx" size={18} strokeWidth={1.9} aria-hidden="true" />],
+              ['budgets', 'Ngân sách', <Database key="bd" size={18} strokeWidth={1.9} aria-hidden="true" />],
+              ['reports', 'Báo cáo', <RefreshCw key="rp" size={18} strokeWidth={1.9} aria-hidden="true" />],
+              ['accounts', 'Tài khoản', <Wallet key="ac" size={18} strokeWidth={1.9} aria-hidden="true" />],
+            ] as const
+          ).map(([key, label, icon]) => (
+            <button
+              key={key}
+              type="button"
+              className={`mobile-tab-btn${financeTab === key ? ' is-active' : ''}`}
+              aria-current={financeTab === key ? 'page' : undefined}
+              onClick={() => navigateFinance(key)}
+            >
+              {icon}
+              <span>{label}</span>
+            </button>
+          ))}
+        </nav>
+      ) : (
+        <nav className="mobile-bottom-nav no-print" aria-label="Điều hướng nhanh trên điện thoại">
+          <button
+            type="button"
+            className={`mobile-tab-btn${tab === 'dashboard' ? ' is-active' : ''}`}
+            aria-current={tab === 'dashboard' ? 'page' : undefined}
+            onClick={() => navigate('dashboard')}
+          >
+            <LayoutDashboard size={18} strokeWidth={1.9} aria-hidden="true" />
+            <span>Tổng quan</span>
+          </button>
+          <button
+            type="button"
+            className={`mobile-tab-btn${tab === 'transactions' ? ' is-active' : ''}`}
+            aria-current={tab === 'transactions' ? 'page' : undefined}
+            onClick={() => navigate('transactions')}
+          >
+            <ListOrdered size={18} strokeWidth={1.9} aria-hidden="true" />
+            <span>Giao dịch</span>
+          </button>
+          <button
+            type="button"
+            className={`mobile-tab-btn${tab === 'qrdisplay' ? ' is-active' : ''}`}
+            aria-current={tab === 'qrdisplay' ? 'page' : undefined}
+            onClick={() => navigate('qrdisplay')}
+          >
+            <Monitor size={18} strokeWidth={1.9} aria-hidden="true" />
+            <span>QR Quầy</span>
+          </button>
+          <button
+            type="button"
+            className={`mobile-tab-btn${tab === 'voice' ? ' is-active' : ''}`}
+            aria-current={tab === 'voice' ? 'page' : undefined}
+            onClick={() => navigate('voice')}
+          >
+            <Volume2 size={18} strokeWidth={1.9} aria-hidden="true" />
+            <span>Đọc tiền</span>
+          </button>
+          <button
+            type="button"
+            className={`mobile-tab-btn${
+              tab === 'vietqr' ||
+              tab === 'billing' ||
+              tab === 'inbound' ||
+              tab === 'mailbox' ||
+              tab === 'webhooks' ||
+              tab === 'orders' ||
+              tab === 'mcp' ||
+              tab === 'settings'
+                ? ' is-active'
+                : ''
+            }`}
+            aria-expanded={sidebarOpen}
+            onClick={() => setSidebarOpen(true)}
+          >
+            <Menu size={18} strokeWidth={1.9} aria-hidden="true" />
+            <span>Thêm</span>
+          </button>
+        </nav>
+      )}
 
       <TransactionDetailDrawer
         transactionId={inspectTxId}

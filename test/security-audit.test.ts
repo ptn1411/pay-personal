@@ -6,6 +6,7 @@ import { exportTransactionsCsv } from '../src/worker/db';
 import { readResponseBytesBounded } from '../src/worker/catalog-fetcher';
 import { assertAllowedWebhookUrl } from '../src/worker/dispatcher';
 import { decodeHtmlEntities } from '../src/worker/parser';
+import { assertNoForbiddenBankSecrets } from '../src/shared/finance-engine';
 import { RealtimeHub } from '../src/worker/realtime';
 import { createMemoryD1 } from './helpers/d1-sqlite';
 
@@ -464,12 +465,230 @@ describe('Security Audit Regression Suite Phase 2 (F-001 .. F-009)', () => {
     expect(afterJson.generated_admin_password).toBeNull();
   });
 
-  it('F-004: safely decodes huge numeric HTML entities without throwing RangeError', () => {
-    expect(() => decodeHtmlEntities('&#9999999999; &#xFFFFFFFF; &amp; &#65;')).not.toThrow();
-    expect(decodeHtmlEntities('&#9999999999; &#xFFFFFFFF; &amp; &#65;')).toBe('  & A');
+  it('F-002: gates public signup, forces free tier for public users, blocks profile self-upgrade, and allows invited family emails', async () => {
+    // 1. Default unauthenticated register -> 403
+    const blocked = await worker.fetch(
+      new Request('http://localhost/api/v1/finance/auth/register', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: 'stranger@example.com', password: 'StrongPassword!123', plan_tier: 'pro' }),
+      }),
+      env,
+    );
+    expect(blocked.status).toBe(403);
+
+    // 2. When ALLOW_PUBLIC_FINANCE_SIGNUP=true, self-requested pro tier is downgraded to free
+    const openEnv: Env = { ...env, ALLOW_PUBLIC_FINANCE_SIGNUP: 'true' };
+    const openRes = await worker.fetch(
+      new Request('http://localhost/api/v1/finance/auth/register', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: 'public@example.com', password: 'StrongPassword!123', plan_tier: 'family' }),
+      }),
+      openEnv,
+    );
+    expect(openRes.status).toBe(201);
+    const openBody = (await openRes.json()) as { data: { user: { plan_tier: string }; token: string } };
+    expect(openBody.data.user.plan_tier).toBe('free');
+
+    // 3. User cannot self-upgrade plan_tier via PATCH /profile
+    const selfUpgrade = await worker.fetch(
+      new Request('http://localhost/api/v1/finance/profile', {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${openBody.data.token}` },
+        body: JSON.stringify({ plan_tier: 'family' }),
+      }),
+      env,
+    );
+    expect(selfUpgrade.status).toBe(403);
+
+    // 4. Invited family email can register even when ALLOW_PUBLIC_FINANCE_SIGNUP is unset
+    const famOwnerRes = await worker.fetch(
+      new Request('http://localhost/api/v1/finance/auth/register', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+        body: JSON.stringify({ email: 'famhead@example.com', password: 'StrongPassword!123', plan_tier: 'family' }),
+      }),
+      env,
+    );
+    const famOwner = ((await famOwnerRes.json()) as { data: { token: string } }).data;
+    const grpRes = await worker.fetch(
+      new Request('http://localhost/api/v1/finance/family/groups', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${famOwner.token}` },
+        body: JSON.stringify({ name: 'Gia dinh test' }),
+      }),
+      env,
+    );
+    const grp = ((await grpRes.json()) as { data: { id: string; invite_code: string } }).data;
+    expect(grp.invite_code).toMatch(/^FAM-[A-Z0-9]{12}$/);
+
+    await worker.fetch(
+      new Request('http://localhost/api/v1/finance/family/join', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${famOwner.token}` },
+        body: JSON.stringify({ family_group_id: grp.id, invite_email: 'invited@example.com' }),
+      }),
+      env,
+    );
+
+    const invitedReg = await worker.fetch(
+      new Request('http://localhost/api/v1/finance/auth/register', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: 'invited@example.com', password: 'StrongPassword!123', plan_tier: 'family' }),
+      }),
+      env,
+    );
+    expect(invitedReg.status).toBe(201);
+    const invitedData = (await invitedReg.json()) as { data: { user: { plan_tier: string } } };
+    expect(invitedData.data.user.plan_tier).toBe('free');
   });
 
-  it('F-007/F-008/F-009: enforces streaming byte cap, WS query param sanitization, and IPv6 SSRF guards', async () => {
+  it('F-003: enforces ownership checks on foreign family_group_id, account_id, and category_id references', async () => {
+    const reg = async (email: string, tier: string) => {
+      const r = await worker.fetch(
+        new Request('http://localhost/api/v1/finance/auth/register', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+          body: JSON.stringify({ email, password: 'StrongPassword!123', plan_tier: tier }),
+        }),
+        env,
+      );
+      return ((await r.json()) as { data: { user: { id: string }; token: string } }).data;
+    };
+    const alice = await reg('alice_idor@example.com', 'plus');
+    const bob = await reg('bob_idor@example.com', 'family');
+
+    const bobGrp = ((await (
+      await worker.fetch(
+        new Request('http://localhost/api/v1/finance/family/groups', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${bob.token}` },
+          body: JSON.stringify({ name: 'Bob Family' }),
+        }),
+        env,
+      )
+    ).json()) as { data: { id: string } }).data;
+
+    const bobAcc = ((await (
+      await worker.fetch(
+        new Request('http://localhost/api/v1/finance/accounts', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${bob.token}` },
+          body: JSON.stringify({ name: 'Bob Bank', account_type: 'bank', initial_balance: 500000 }),
+        }),
+        env,
+      )
+    ).json()) as { data: { id: string } }).data;
+
+    const aliceAcc = ((await (
+      await worker.fetch(
+        new Request('http://localhost/api/v1/finance/accounts', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${alice.token}` },
+          body: JSON.stringify({ name: 'Alice Cash', account_type: 'cash', initial_balance: 100000 }),
+        }),
+        env,
+      )
+    ).json()) as { data: { id: string } }).data;
+
+    const bobCatRow = await env.DB
+      .prepare('SELECT id FROM transaction_categories WHERE user_id = ? LIMIT 1')
+      .bind(bob.user.id)
+      .first<{ id: string }>();
+
+    // Alice tries to attach Bob's family_group_id to her account -> 403
+    const patchAcc = await worker.fetch(
+      new Request(`http://localhost/api/v1/finance/accounts/${aliceAcc.id}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${alice.token}` },
+        body: JSON.stringify({ family_group_id: bobGrp.id }),
+      }),
+      env,
+    );
+    expect(patchAcc.status).toBe(403);
+
+    // Alice tries to create a bill using Bob's account_id -> 404
+    const billForeignAcc = await worker.fetch(
+      new Request('http://localhost/api/v1/finance/bills', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${alice.token}` },
+        body: JSON.stringify({
+          name: 'Bill IDOR',
+          expected_amount: 50000,
+          due_date: '2026-12-20',
+          account_id: bobAcc.id,
+        }),
+      }),
+      env,
+    );
+    expect(billForeignAcc.status).toBe(404);
+
+    // Alice tries to create a transaction using Bob's category_id -> 404
+    const txForeignCat = await worker.fetch(
+      new Request('http://localhost/api/v1/finance/transactions', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${alice.token}` },
+        body: JSON.stringify({
+          account_id: aliceAcc.id,
+          amount: 10000,
+          tx_type: 'expense',
+          category_id: bobCatRow!.id,
+          description: 'Test',
+        }),
+      }),
+      env,
+    );
+    expect(txForeignCat.status).toBe(404);
+  });
+
+  it('F-004/F-005/F-006: safely decodes huge numeric HTML entities, blocks cross-origin PF logout, and rate-limits family join brute force', async () => {
+    expect(() => decodeHtmlEntities('&#9999999999; &#xFFFFFFFF; &amp; &#65;')).not.toThrow();
+    expect(decodeHtmlEntities('&#9999999999; &#xFFFFFFFF; &amp; &#65;')).toBe('  & A');
+
+    const crossLogout = await worker.fetch(
+      new Request('http://localhost/api/v1/finance/auth/logout', {
+        method: 'POST',
+        headers: { Origin: 'https://evil.example' },
+      }),
+      env,
+    );
+    expect(crossLogout.status).toBe(403);
+
+    const userRes = await worker.fetch(
+      new Request('http://localhost/api/v1/finance/auth/register', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+        body: JSON.stringify({ email: 'brutefam@example.com', password: 'StrongPassword!123' }),
+      }),
+      env,
+    );
+    const { token } = ((await userRes.json()) as { data: { token: string } }).data;
+
+    let hit429 = false;
+    for (let i = 0; i < 12; i += 1) {
+      const r = await worker.fetch(
+        new Request('http://localhost/api/v1/finance/family/join', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${token}`,
+            'CF-Connecting-IP': '198.51.100.55',
+          },
+          body: JSON.stringify({ invite_code: `FAM-WRONG${i}` }),
+        }),
+        env,
+      );
+      if (r.status === 429) {
+        hit429 = true;
+        break;
+      }
+    }
+    expect(hit429).toBe(true);
+  });
+
+  it('F-007/F-008/F-009: enforces streaming byte cap, WS query param sanitization, nested credential check, and IPv6 SSRF guards', async () => {
     // 1. Streaming byte limit without Content-Length
     const hugeStream = new ReadableStream<Uint8Array>({
       start(controller) {
@@ -480,12 +699,19 @@ describe('Security Audit Regression Suite Phase 2 (F-001 .. F-009)', () => {
     });
     await expect(readResponseBytesBounded(new Response(hugeStream), 1024 * 1024, 'Too big')).rejects.toThrow('Too big');
 
-    // 2. IPv6 SIIT / 6to4 / documentation SSRF guards
+    // 2. Recursive nested forbidden credential detection
+    expect(() =>
+      assertNoForbiddenBankSecrets({
+        profile: { nested: [{ bank_otp: '123456' }] },
+      }),
+    ).toThrow(/Internet Banking/i);
+
+    // 3. IPv6 SIIT / 6to4 / documentation SSRF guards
     expect(() => assertAllowedWebhookUrl('https://[::ffff:0:127.0.0.1]/hook', false)).toThrow();
     expect(() => assertAllowedWebhookUrl('https://[2002:7f00:0001::1]/hook', false)).toThrow();
     expect(() => assertAllowedWebhookUrl('https://[2001:db8::1]/hook', false)).toThrow();
 
-    // 3. WebSocket query param spoofing stripped for admin auth
+    // 4. WebSocket query param spoofing stripped for admin auth
     let forwardedUrl = '';
     const mockStub = {
       fetch: vi.fn(async (req: Request) => {

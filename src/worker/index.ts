@@ -58,6 +58,8 @@ import { htmlToCleanText, parseBankEmail, parseBankNotification, splitNotificati
 import { ingestJsonEmail, ingestRawMimeEmail, ingestWebhookJson, parseWebhookPayload } from './pipeline';
 import { verifyCloudflareAccessJwt, verifyTurnstileToken } from './security';
 import { autoBindCloudflareEmailDomain } from './email-routing';
+import { runScheduledFinanceTasks } from './finance-db';
+import { handleFinanceApiRequest } from './finance-routes';
 import { handleMcpRequest } from './mcp';
 import { synthesizeVietnameseSpeech } from './tts';
 
@@ -760,6 +762,12 @@ async function handleApiRequest(
         502,
       );
     }
+  }
+
+  // ─── Pay Finance v1 REST API (own multi-user auth OR Owner SSO fallback) ─
+  if (path === '/api/v1/finance' || path.startsWith('/api/v1/finance/')) {
+    const adminFallback = await resolveAdminAuth(request, env);
+    return handleFinanceApiRequest(request, env, adminFallback, json, SECURITY_HEADERS);
   }
 
   // ─── Admin Authentication Gate for all remaining /api/* routes ───────────
@@ -1528,6 +1536,11 @@ export default {
 
   async scheduled(_controller: ScheduledController, env: Env, ctx: ExecutionContext): Promise<void> {
     const allowLocal = env.ALLOW_LOCAL_WEBHOOKS === 'true';
-    ctx.waitUntil(retryDueDeliveries(env.DB, allowLocal));
+    ctx.waitUntil(
+      Promise.allSettled([
+        retryDueDeliveries(env.DB, allowLocal),
+        runScheduledFinanceTasks(env.DB, env),
+      ]),
+    );
   },
 } satisfies ExportedHandler<Env>;

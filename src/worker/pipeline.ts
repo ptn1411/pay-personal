@@ -18,6 +18,7 @@ import {
 } from './db';
 import { dispatchWebhooksForTransaction } from './dispatcher';
 import type { Env } from './env';
+import { syncIngestedTransactionToFinance } from './finance-db';
 import {
   extractForwardConfirmation,
   extractOrderId,
@@ -286,6 +287,9 @@ async function commitParsedTransaction(params: {
   if (createdTx) {
     await reconcilePaymentLinkForTransaction(db, createdTx).catch((err) => {
       console.error('[pay-personal] Payment link reconcile error:', err);
+    });
+    await syncIngestedTransactionToFinance(db, env, createdTx).catch((err) => {
+      console.error('[pay-personal] Pay Finance sync error:', err);
     });
     const allowLocal = env.ALLOW_LOCAL_WEBHOOKS === 'true';
     const dispatchPromise = dispatchWebhooksForTransaction(db, createdTx, settings, allowLocal);

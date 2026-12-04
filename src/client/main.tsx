@@ -9,14 +9,8 @@ ReactDOM.createRoot(document.getElementById('root')!).render(
   </React.StrictMode>,
 );
 
-// Unregister any leftover preview Service Worker (e.g. from feature branches)
-if (typeof window !== 'undefined' && 'serviceWorker' in navigator) {
-  void navigator.serviceWorker
-    .getRegistrations()
-    .then((regs) => {
-      for (const reg of regs) {
-        void reg.unregister();
-      }
-    })
-    .catch(() => undefined);
+if (typeof window !== 'undefined' && 'serviceWorker' in navigator && (window.location.protocol === 'https:' || window.location.hostname === '127.0.0.1' || window.location.hostname === 'localhost')) {
+  window.addEventListener('load', () => {
+    void navigator.serviceWorker.register('/sw.js').catch(() => undefined);
+  });
 }

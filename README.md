@@ -35,6 +35,13 @@
   - Hiển thị mã VietQR cỡ lớn tuỳ chỉnh nội dung chuyển khoản cho khách quét (hỗ trợ toàn màn hình, tự báo xanh khi tiền về), in phiếu xác nhận / hoá đơn bán hàng kèm QR, **Hộp thư đến** đọc lại email gốc, Tổng quan dòng tiền & biểu đồ 7 ngày, Lịch sử giao dịch + Xuất CSV chống Formula Injection, Dán thử & nạp file `.eml` trực tiếp, Live Test Webhook, Trình tạo thẻ **VietQR EMVCo NAPAS 247** cục bộ, và trang Cài đặt bảo mật.
 - **Tối ưu & Bảo vệ biên Cloudflare**
   - Bật sẵn **Smart Placement** cho Workers + D1, hỗ trợ **Cloudflare Access** (Zero Trust JWT `CF_ACCESS_TEAM_DOMAIN` + `CF_ACCESS_AUD`) và **Cloudflare Turnstile** (`TURNSTILE_SITE_KEY` + `TURNSTILE_SECRET_KEY`).
+- **Pay Finance – Quản lý Tài chính Cá nhân (`#finance`, `/api/v1/finance/*`)**
+  - Tích hợp 12 màn hình tài chính cá nhân hoàn chỉnh trên cùng Worker + D1 (`migrations/0004_pay_finance.sql` với 22 bảng, phân quyền `user_id` đa tài khoản, hỗ trợ song ngữ Việt/Anh & PWA):
+    - **Tổng quan & Báo cáo dòng tiền**: Tài sản ròng (Net Worth), tổng tài sản, dư nợ, thu/chi, tỷ lệ tiết kiệm, dự báo số dư cuối tháng, biểu đồ cột & phân bổ danh mục.
+    - **Tài khoản & Sổ giao dịch**: Ngân hàng, Tiền mặt, Ví điện tử, Tiết kiệm, Đầu tư; tự động đồng bộ từ Email/Webhook/Android/iOS của Pay Personal, nhập/xuất sao kê CSV, chống trùng và tách **Chuyển khoản nội bộ** không tính vào thu/chi.
+    - **Ngân sách, Hóa đơn định kỳ, Mục tiêu tiết kiệm, Nợ & Tài sản**: Cảnh báo 50%/80%/100% + Rollover, nhắc hạn hóa đơn, tính tiền tiết kiệm hàng tháng, mô phỏng trả nợ **Avalanche vs Snowball**.
+    - **Gia đình, Trợ lý AI & Gói dịch vụ**: Nhóm gia đình tách quyền riêng tư, Trợ lý AI chỉ đọc số liệu tổng hợp, kiểm soát giới hạn 4 gói (`FREE`, `PLUS`, `PRO`, `FAMILY`) ở backend và xuất/xóa dữ liệu cá nhân.
+  - Xem tài liệu kiến trúc chi tiết tại [docs/PAY_FINANCE_ARCHITECTURE.md](docs/PAY_FINANCE_ARCHITECTURE.md).
 
 ---
 
@@ -160,11 +167,12 @@ pnpm run deploy
 pay-personal/
 ├── migrations/              # D1 SQLite schema migrations
 ├── src/
-│   ├── client/              # React 18 + Vite Admin UI
+│   ├── client/              # React 18 + Vite Admin UI & Pay Finance (#finance)
 │   │   ├── components/      # Toast, CopyChip, TransactionDetailDrawer
+│   │   ├── finance/         # Pay Finance 12 modules, SVG charts, Quick Transaction Modal
 │   │   └── views/           # Dashboard, Transactions, VietQR, Inbound, Mailbox, Webhooks, Settings
-│   ├── shared/              # Types, danh mục 40+ ngân hàng VN, bộ tạo EMVCo VietQR
-│   └── worker/              # Cloudflare Worker API, D1 repo, parser, pipeline, dispatcher
+│   ├── shared/              # Types, VietQR, Catalog Mapper, Pay Finance pure financial engine
+│   └── worker/              # Cloudflare Worker API, /api/v1/finance/*, D1 repos, parser, pipeline, MCP
 ├── test/                    # Vitest unit & integration tests + anonymized .eml fixtures
 ├── wrangler.jsonc           # Cấu hình Cloudflare Worker, D1 & Cron Trigger
 └── .dev.vars.example        # Mẫu biến môi trường phát triển cục bộ

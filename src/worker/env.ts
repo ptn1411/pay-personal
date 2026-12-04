@@ -10,6 +10,7 @@ export interface Env {
   INGEST_SECRET?: string;
   APP_TITLE?: string;
   ALLOW_LOCAL_WEBHOOKS?: string;
+  ALLOW_PUBLIC_FINANCE_SIGNUP?: string;
   TURNSTILE_SITE_KEY?: string;
   TURNSTILE_SECRET_KEY?: string;
   CF_ACCESS_TEAM_DOMAIN?: string;
