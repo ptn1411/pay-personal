@@ -804,6 +804,53 @@ export async function ingestJsonEmail(params: {
   });
 }
 
+const MACRO_PLACEHOLDER_RE = /^\s*(?:\[(?:not_[a-z0-9_]+|sms_[a-z0-9_]+)\]|\{(?:not_[a-z0-9_]+|sms_[a-z0-9_]+)\})\s*$/i;
+
+function cleanMacroField(raw: string | undefined | null): string {
+  const trimmed = (raw || '').trim();
+  if (!trimmed || MACRO_PLACEHOLDER_RE.test(trimmed)) return '';
+  return trimmed;
+}
+
+export function parseMacroDroidTextEnvelope(raw: string): Record<string, unknown> | null {
+  if (!raw || !raw.trim()) return null;
+  const nfc = raw.normalize('NFC');
+
+  const notifMatch = nfc.match(
+    /^APP:[ \t]*(.*)\r?\nTITLE:[ \t]*(.*)\r?\nBIG:[ \t]*([\s\S]*?)\r?\nTEXT:[ \t]*([\s\S]*)$/i,
+  );
+  if (notifMatch) {
+    const app = cleanMacroField(notifMatch[1]);
+    const title = cleanMacroField(notifMatch[2]);
+    const big = cleanMacroField(notifMatch[3]);
+    const text = cleanMacroField(notifMatch[4]);
+    const chosenBody = big && big.length >= text.length ? big : text || big;
+    const message =
+      title && chosenBody && !chosenBody.toLowerCase().startsWith(title.toLowerCase())
+        ? `${title}\n${chosenBody}`
+        : chosenBody || title;
+    if (!message) return null;
+    return {
+      sender: app || title || 'MacroDroid',
+      title: title || app || 'MacroDroid',
+      message,
+    };
+  }
+
+  const smsMatch = nfc.match(/^SMS_FROM:[ \t]*(.*)\r?\nSMS_BODY:[ \t]*([\s\S]*)$/i);
+  if (smsMatch) {
+    const sender = cleanMacroField(smsMatch[1]) || 'MacroDroid SMS';
+    const message = cleanMacroField(smsMatch[2]);
+    if (!message) return null;
+    return {
+      sender,
+      message,
+    };
+  }
+
+  return null;
+}
+
 export function unwrapNestedNotificationJson(body: Record<string, unknown>): Record<string, unknown> {
   if (
     body.transaction ||
@@ -813,38 +860,83 @@ export function unwrapNestedNotificationJson(body: Record<string, unknown>): Rec
   ) {
     return body;
   }
-  const rawField = body.message ?? body.text ?? body.body ?? body.content ?? body.description;
-  if (typeof rawField !== 'string') return body;
-  const trimmed = rawField.trim();
-  if (!trimmed.startsWith('{') || !trimmed.endsWith('}')) return body;
 
-  let inner: unknown = null;
-  try {
-    inner = JSON.parse(trimmed);
-  } catch {
-    try {
-      inner = JSON.parse(trimmed.replace(/\r?\n/g, '\\n'));
-    } catch {
-      return body;
+  const bigCandidate = cleanMacroField(
+    typeof body.not_text_big === 'string'
+      ? body.not_text_big
+      : typeof body.big_text === 'string'
+        ? body.big_text
+        : '',
+  );
+  const rawField = body.message ?? body.text ?? body.body ?? body.content ?? body.description;
+
+  if (typeof rawField === 'string') {
+    const envelope = parseMacroDroidTextEnvelope(rawField);
+    if (envelope) {
+      const merged: Record<string, unknown> = { ...body, ...envelope };
+      if (
+        body.title &&
+        String(body.title).trim() !== 'Kiểm tra trực tiếp' &&
+        !envelope.title &&
+        !envelope.sender
+      ) {
+        merged.title = body.title;
+      }
+      return merged;
+    }
+
+    const trimmed = rawField.trim();
+    if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
+      let inner: unknown = null;
+      try {
+        inner = JSON.parse(trimmed);
+      } catch {
+        try {
+          inner = JSON.parse(trimmed.replace(/\r?\n/g, '\\n'));
+        } catch {
+          inner = null;
+        }
+      }
+      if (inner && typeof inner === 'object' && !Array.isArray(inner)) {
+        const innerObj = inner as Record<string, unknown>;
+        const hasInnerMsg = ['message', 'text', 'body', 'content', 'description'].some(
+          (k) => typeof innerObj[k] === 'string' && String(innerObj[k]).trim().length > 0,
+        );
+        if (hasInnerMsg) {
+          const merged: Record<string, unknown> = { ...body, ...innerObj };
+          if (
+            body.title &&
+            String(body.title).trim() !== 'Kiểm tra trực tiếp' &&
+            !innerObj.title &&
+            !innerObj.sender
+          ) {
+            merged.title = body.title;
+          }
+          return merged;
+        }
+      }
     }
   }
-  if (!inner || typeof inner !== 'object' || Array.isArray(inner)) return body;
-  const innerObj = inner as Record<string, unknown>;
-  const hasInnerMsg = ['message', 'text', 'body', 'content', 'description'].some(
-    (k) => typeof innerObj[k] === 'string' && String(innerObj[k]).trim().length > 0,
-  );
-  if (!hasInnerMsg) return body;
 
-  const merged: Record<string, unknown> = { ...body, ...innerObj };
-  if (
-    body.title &&
-    String(body.title).trim() !== 'Kiểm tra trực tiếp' &&
-    !innerObj.title &&
-    !innerObj.sender
-  ) {
-    merged.title = body.title;
+  const cleanedPrimary = typeof rawField === 'string' ? cleanMacroField(rawField) : '';
+  if (bigCandidate && bigCandidate.length >= cleanedPrimary.length) {
+    const titleHint = cleanMacroField(
+      typeof body.title === 'string'
+        ? body.title
+        : typeof body.not_title === 'string'
+          ? body.not_title
+          : '',
+    );
+    return {
+      ...body,
+      message:
+        titleHint && !bigCandidate.toLowerCase().startsWith(titleHint.toLowerCase())
+          ? `${titleHint}\n${bigCandidate}`
+          : bigCandidate,
+    };
   }
-  return merged;
+
+  return body;
 }
 
 export function parseWebhookPayload(

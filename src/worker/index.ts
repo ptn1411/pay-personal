@@ -98,6 +98,7 @@ import {
   ingestJsonEmail,
   ingestRawMimeEmail,
   ingestWebhookJson,
+  parseMacroDroidTextEnvelope,
   parseWebhookPayload,
   unwrapNestedNotificationJson,
 } from './pipeline';
@@ -730,7 +731,8 @@ function parseInboundWebhookBody(rawBody: string, contentType: string): Record<s
 
   const ct = contentType.toLowerCase();
   if (ct.includes('application/x-www-form-urlencoded')) {
-    return Object.fromEntries(new URLSearchParams(rawBody).entries());
+    const safeFormRaw = /[ \r\n\t]/.test(rawBody) ? rawBody.replace(/\+(?=\s*\d)/g, '%2B') : rawBody;
+    return Object.fromEntries(new URLSearchParams(safeFormRaw).entries());
   }
 
   if (trimmed.startsWith('{') || ct.includes('application/json')) {
@@ -757,10 +759,10 @@ function parseInboundWebhookBody(rawBody: string, contentType: string): Record<s
   }
 
   if (ct.includes('text/plain') || !ct) {
-    return { message: rawBody };
+    return parseMacroDroidTextEnvelope(rawBody) || { message: rawBody };
   }
 
-  return null;
+  return parseMacroDroidTextEnvelope(rawBody);
 }
 
 async function handleApiRequest(

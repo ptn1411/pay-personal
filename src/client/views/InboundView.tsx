@@ -379,8 +379,8 @@ export function InboundView({
     2,
   );
 
-  const macroNotifBody = 'title={not_app_name}&body={notification}';
-  const macroSmsBody = 'sender={sms_number}&message={sms_message}';
+  const macroNotifBody = 'APP: [not_app_name]\nTITLE: [not_title]\nBIG: [not_text_big]\nTEXT: [notification]';
+  const macroSmsBody = 'SMS_FROM: [sms_number]\nSMS_BODY: [sms_message]';
 
   const emlDryInputRef = useRef<HTMLInputElement>(null);
   const emlPersistInputRef = useRef<HTMLInputElement>(null);
@@ -1150,21 +1150,49 @@ export function InboundView({
 
             {/* Tab 3: Android MacroDroid */}
             {guideClient === 'macrodroid' && (
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
-                <div>
-                  <strong style={{ fontSize: '14.5px', color: 'var(--ink-primary)' }}>
-                    Cài đặt ứng dụng MacroDroid trên điện thoại Android
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap' }}>
+                  <div>
+                    <strong style={{ fontSize: '14.5px', color: 'var(--ink-primary)' }}>
+                      Hướng dẫn cấu hình MacroDroid trên Android (Chống cắt cụt VCB &amp; không mất dấu +)
+                    </strong>
+                    <p className="panel-sub" style={{ margin: '3px 0 0' }}>
+                      Dùng chế độ <code className="mono">text/plain</code> kết hợp cả <code className="mono">[not_text_big]</code> và <code className="mono">[notification]</code> để nhận trọn vẹn thông báo dài (Vietcombank Ref) lẫn thông báo ngắn.
+                    </p>
+                  </div>
+                  <span className="badge badge-success">Khuyên dùng dấu ngoặc vuông [...]</span>
+                </div>
+
+                <div className="flat-well iphone-guide-steps">
+                  <strong style={{ fontSize: '13.5px', color: 'var(--ink-primary)' }}>
+                    3 bước cài chuẩn để MacroDroid chạy nền 24/7 không bị trễ tin
                   </strong>
-                  <p className="panel-sub">
-                    Tạo Macro mới → <strong>Triggers</strong>: chọn <em>Notification Received</em> (chọn app ngân hàng) → <strong>Actions</strong>: chọn <em>HTTP Request</em> và điền đúng bảng sau:
-                  </p>
+                  <ol className="iphone-step-list">
+                    <li>
+                      <strong>Mở đủ quyền trên Android 13–15:</strong> Mở MacroDroid → bấm <strong>Settings (Cài đặt)</strong> → bật{' '}
+                      <strong>Notification Access (Quyền truy cập thông báo)</strong> cho MacroDroid. Trên Android 13/14/15 nếu nút gạt bị xám: vào{' '}
+                      <em>Cài đặt máy → Ứng dụng → MacroDroid → menu ⋮ góc phải → Cho phép cài đặt bị hạn chế (Allow restricted settings)</em>, rồi cấp{' '}
+                      <strong>Pin không hạn chế (Unrestricted)</strong> và khóa ứng dụng trong màn đa nhiệm.
+                    </li>
+                    <li>
+                      <strong>Tạo Trigger (Khi có thông báo ngân hàng):</strong> Bấm <strong>Add Macro</strong> → dấu <strong>+</strong> ở{' '}
+                      <strong>Triggers</strong> → <em>Device Events → Notification → Notification Received → Select Application(s)</em> → chọn các app ngân hàng/ví (
+                      <strong>VCB Digibank, VietinBank iPay, MB Bank, TPBank Mobile, ACB ONE, BIDV, Techcombank, Cake, Timo, MoMo…</strong>), nội dung để{' '}
+                      <em>Any Content</em> và tích <strong>Ignore Ongoing Notifications</strong>.
+                    </li>
+                    <li>
+                      <strong>Tạo Action (Gửi HTTP POST):</strong> Dấu <strong>+</strong> ở <strong>Actions</strong> →{' '}
+                      <em>Web Interactions → HTTP Request</em> → chọn <strong>POST</strong>, dán URL bên dưới, thêm <code className="mono">X-Api-Key</code> ở tab{' '}
+                      <strong>Header Params</strong>, chọn <code className="mono">text/plain</code> ở tab <strong>Content Body</strong> rồi dán nguyên mẫu 4 dòng bên dưới (bấm icon <strong>...</strong> trong MacroDroid để kiểm tra đúng Magic Text nếu gõ tay). Bật <strong>Block next actions until complete</strong> để tránh hụt đơn khi mạng chập chờn.
+                    </li>
+                  </ol>
                 </div>
 
                 <div className="table-wrap" style={{ border: '1px solid var(--border-subtle)', borderRadius: 'var(--radius-md)' }}>
                   <table className="data-table">
                     <thead>
                       <tr>
-                        <th>Tab trong MacroDroid</th>
+                        <th>Tab trong HTTP Request</th>
                         <th>Mục cấu hình</th>
                         <th>Giá trị điền vào</th>
                       </tr>
@@ -1172,7 +1200,7 @@ export function InboundView({
                     <tbody>
                       <tr>
                         <td><strong>Request Settings</strong></td>
-                        <td>Method &amp; URL</td>
+                        <td>Request Method &amp; URL</td>
                         <td>
                           <span className="badge badge-brand mono" style={{ marginRight: 8 }}>POST</span>
                           <CopyChip value={webhookEndpoint} label="URL MacroDroid" />
@@ -1180,28 +1208,53 @@ export function InboundView({
                       </tr>
                       <tr>
                         <td><strong>Header Params</strong></td>
-                        <td>Header Name / Value</td>
+                        <td>Thêm 1 dòng Header</td>
                         <td>
-                          <CopyChip value="X-Api-Key" label="Header X-Api-Key" /> = mã X-Api-Key ở ô số 2
+                          Header Name: <CopyChip value="X-Api-Key" label="Header X-Api-Key" /> · Value: dán mã <strong>X-Api-Key</strong> ở ô số 2 (không bỏ dấu tiếng Việt vào Header)
                         </td>
                       </tr>
                       <tr>
                         <td><strong>Content Body</strong></td>
                         <td>Content Type</td>
-                        <td><CopyChip value="application/x-www-form-urlencoded" label="Content-Type" /></td>
+                        <td>
+                          <CopyChip value="text/plain" label="Content-Type text/plain" />{' '}
+                          <span style={{ color: 'var(--ink-muted)', fontSize: '12px' }}>(tránh lỗi mất dấu + và dấu &amp; của form-urlencoded)</span>
+                        </td>
                       </tr>
                       <tr>
-                        <td><strong>Content Body (Đọc thông báo App)</strong></td>
-                        <td>Text Body</td>
-                        <td><CopyChip value={macroNotifBody} label="chuỗi body thông báo MacroDroid" /></td>
+                        <td><strong>Content Body (App Ngân hàng)</strong></td>
+                        <td>Text Body (4 dòng)</td>
+                        <td>
+                          <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+                              <span style={{ fontSize: '12px', color: 'var(--ink-secondary)' }}>Đọc được cả thông báo dài Vietcombank (BIG) &amp; tin ngắn (TEXT):</span>
+                              <CopyButton value={macroNotifBody} label="mẫu body MacroDroid App" text="Chép 4 dòng" size="sm" />
+                            </div>
+                            <pre className="code-block" style={{ margin: 0, padding: '8px 10px', fontSize: '12px' }}>{macroNotifBody}</pre>
+                          </div>
+                        </td>
                       </tr>
                       <tr>
-                        <td><strong>Content Body (Đọc tin nhắn SMS)</strong></td>
-                        <td>Text Body</td>
-                        <td><CopyChip value={macroSmsBody} label="chuỗi body SMS MacroDroid" /></td>
+                        <td><strong>Content Body (Tin nhắn SMS)</strong></td>
+                        <td>Text Body (nếu nhận SMS)</td>
+                        <td>
+                          <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+                              <span style={{ fontSize: '12px', color: 'var(--ink-secondary)' }}>Dùng với Trigger <em>SMS Received</em>:</span>
+                              <CopyButton value={macroSmsBody} label="mẫu body MacroDroid SMS" text="Chép 2 dòng" size="sm" />
+                            </div>
+                            <pre className="code-block" style={{ margin: 0, padding: '8px 10px', fontSize: '12px' }}>{macroSmsBody}</pre>
+                          </div>
+                        </td>
                       </tr>
                     </tbody>
                   </table>
+                </div>
+
+                <div className="notice notice-info" style={{ marginBottom: 0 }}>
+                  <div style={{ fontSize: '13px', lineHeight: 1.55 }}>
+                    <strong>Lưu ý cho máy Samsung / Xiaomi / OPPO:</strong> Tắt mục <em>Làm mờ / Ẩn nội dung thông báo ngoài màn hình khóa</em> (Show sensitive content) để <code className="mono">[not_text_big]</code> đọc đủ nội dung chuyển khoản &amp; mã <code className="mono">Ref</code>. Với VCB Digibank trên một số máy, hãy thử bằng chuyển 1.000đ rồi kiểm tra ngay tab <strong>Nhật ký tin nhận</strong>.
+                  </div>
                 </div>
               </div>
             )}
