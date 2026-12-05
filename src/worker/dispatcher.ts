@@ -215,10 +215,11 @@ export function matchWebhookRule(
   if (rule.filter_account?.trim()) {
     const targetAcc = rule.filter_account.trim();
     const txAcc = (tx.account_number || '').trim();
-    const maskedSuffix = txAcc.match(/^[xX*]+(\d{4,})$/)?.[1];
+    const maskedParts = txAcc.match(/^(\d*)[xX*]+(\d{2,})$/);
     const matchedAcc =
       Boolean(txAcc) &&
-      (txAcc.includes(targetAcc) || (maskedSuffix ? targetAcc.endsWith(maskedSuffix) : false));
+      (txAcc.includes(targetAcc) ||
+        (maskedParts ? (!maskedParts[1] || targetAcc.startsWith(maskedParts[1])) && targetAcc.endsWith(maskedParts[2]) : false));
     if (!matchedAcc) {
       return { matches: false, matchedCode: null };
     }

@@ -3,6 +3,8 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import PostalMime from 'postal-mime';
 import { describe, expect, it } from 'vitest';
+import { matchWebhookRule } from '../src/worker/dispatcher';
+import type { WebhookRule } from '../src/shared/types';
 import {
   parseBankEmail,
   parseBankNotification,
@@ -526,5 +528,143 @@ describe('Unified Bank Email & Notification Parser', () => {
     expect(batch).toHaveLength(2);
     expect(batch[0]).toContain('Thông báo VCB');
     expect(batch[1]).toContain('Tin biến động số dư');
+  });
+
+  it('parses all 6 Android screenshot alerts (CAKE BANK credits/debits without currency suffix, ₫ symbol, middle-masked 11****92 & webhook matcher)', () => {
+    // Sample 1: Top alert with U+20AB (₫), middle-masked account 11****92, and unlabeled trailing note line "test chi"
+    const topAlert = parseBankNotification({
+      sender: 'Ngân hàng',
+      subject: '+ 50,000 ₫',
+      text: '+ 50,000 ₫\nTài khoản: 11****92\nSố dư: 78,886 ₫\ntest chi',
+    });
+    expect(topAlert.is_transaction).toBe(true);
+    expect(topAlert.transaction_type).toBe('credit');
+    expect(topAlert.amount).toBe(50000);
+    expect(topAlert.account_number).toBe('11****92');
+    expect(topAlert.balance_after).toBe(78886);
+    expect(topAlert.description).toBe('test chi');
+
+    // Unsigned U+20AB (₫) amount with transaction context
+    const unsignedDong = parseBankNotification({
+      sender: 'Cake',
+      text: 'Bạn vừa nhận được 75.000 ₫. Nội dung: DH7788 thanh toan',
+    });
+    expect(unsignedDong.is_transaction).toBe(true);
+    expect(unsignedDong.amount).toBe(75000);
+    expect(unsignedDong.order_id).toBe('DH7788');
+
+    // Sample 2: CAKE BANK debit missing currency after amount + pot name "Sâu chi" + counterparty "tới VPBank"
+    const cakeDebit1 = parseBankNotification({
+      sender: 'CAKE BANK',
+      subject: 'Thông báo biến động số dư',
+      text: 'Số dư tài khoản Sâu chi vừa giảm 2.000 . Nội dung: chuyển tiền tới VPBank. Số dư hiện tại của tài khoản Sâu chi là 1.589.216 đ',
+    });
+    expect(cakeDebit1.is_transaction).toBe(true);
+    expect(cakeDebit1.bank_code).toBe('CAKE');
+    expect(cakeDebit1.transaction_type).toBe('debit');
+    expect(cakeDebit1.amount).toBe(2000);
+    expect(cakeDebit1.account_number).toBe('Sâu chi');
+    expect(cakeDebit1.balance_after).toBe(1589216);
+    expect(cakeDebit1.description).toBe('chuyển tiền tới VPBank');
+
+    // Sample 3: CAKE BANK credit with "Hieu chi" + counterparty "từ VPBank"
+    const cakeCredit1 = parseBankNotification({
+      sender: 'CAKE BANK',
+      subject: 'Thông báo biến động số dư',
+      text: 'Số dư tài khoản Hieu chi vừa tăng 5.000 đ. Nội dung: nhận tiền từ VPBank. Số dư hiện tại của tài khoản Hieu chi là 12.015.091 đ',
+    });
+    expect(cakeCredit1.is_transaction).toBe(true);
+    expect(cakeCredit1.bank_code).toBe('CAKE');
+    expect(cakeCredit1.transaction_type).toBe('credit');
+    expect(cakeCredit1.amount).toBe(5000);
+    expect(cakeCredit1.account_number).toBe('Hieu chi');
+    expect(cakeCredit1.balance_after).toBe(12015091);
+    expect(cakeCredit1.description).toBe('nhận tiền từ VPBank');
+
+    // Sample 4: CAKE BANK debit 90.000 without currency unit
+    const cakeDebit2 = parseBankNotification({
+      sender: 'CAKE BANK',
+      subject: 'Thông báo biến động số dư',
+      text: 'Số dư tài khoản Sâu chi vừa giảm 90.000 . Nội dung: chuyển tiền Chuyen khoan tu Cake. Số dư hiện tại của tài khoản Sâu chi là 1.591.216 đ',
+    });
+    expect(cakeDebit2.bank_code).toBe('CAKE');
+    expect(cakeDebit2.transaction_type).toBe('debit');
+    expect(cakeDebit2.amount).toBe(90000);
+    expect(cakeDebit2.account_number).toBe('Sâu chi');
+    expect(cakeDebit2.balance_after).toBe(1591216);
+    expect(cakeDebit2.description).toBe('chuyển tiền Chuyen khoan tu Cake');
+
+    // Sample 5: CAKE BANK "của bạn" generic account keeps account_number null (not "của bạn")
+    const cakeCreditOwn = parseBankNotification({
+      sender: 'CAKE BANK',
+      subject: 'Thông báo biến động số dư',
+      text: 'Số dư tài khoản của bạn vừa tăng 5.000 đ. Nội dung: nhận tiền từ VPBank. Số dư hiện tại của tài khoản thanh toán là 264.118 đ',
+    });
+    expect(cakeCreditOwn.bank_code).toBe('CAKE');
+    expect(cakeCreditOwn.transaction_type).toBe('credit');
+    expect(cakeCreditOwn.amount).toBe(5000);
+    expect(cakeCreditOwn.account_number).toBeNull();
+    expect(cakeCreditOwn.balance_after).toBe(264118);
+    expect(cakeCreditOwn.description).toBe('nhận tiền từ VPBank');
+
+    // Sample 6: CAKE BANK debit 300.000 on pot "Quỹ phòng NOC"
+    const cakeDebit3 = parseBankNotification({
+      sender: 'CAKE BANK',
+      subject: 'Thông báo biến động số dư',
+      text: 'Số dư tài khoản Quỹ phòng NOC vừa giảm 300.000 . Nội dung: chuyển tiền tới VPBank. Số dư hiện tại của tài khoản Quỹ phòng NOC là 7.619.024 đ',
+    });
+    expect(cakeDebit3.bank_code).toBe('CAKE');
+    expect(cakeDebit3.transaction_type).toBe('debit');
+    expect(cakeDebit3.amount).toBe(300000);
+    expect(cakeDebit3.account_number).toBe('Quỹ phòng NOC');
+    expect(cakeDebit3.balance_after).toBe(7619024);
+    expect(cakeDebit3.description).toBe('chuyển tiền tới VPBank');
+
+    // Batch splitting for concatenated Cake push notifications
+    const cakeBatch = splitNotificationBatch(
+      'Thông báo biến động số dư Số dư tài khoản Sâu chi vừa giảm 2.000 . Số dư hiện tại của tài khoản Sâu chi là 1.589.216 đ Thông báo biến động số dư Số dư tài khoản Hieu chi vừa tăng 5.000 đ. Số dư hiện tại của tài khoản Hieu chi là 12.015.091 đ',
+    );
+    expect(cakeBatch).toHaveLength(2);
+
+    // Webhook filter_account matcher supports middle-masked accounts like 11****92
+    const rule: WebhookRule = {
+      id: 1,
+      name: 'Filter 11008892',
+      url: 'https://example.com/hook',
+      http_method: 'POST',
+      payload_format: 'default',
+      custom_template: null,
+      extra_headers: null,
+      auth_type: 'none',
+      auth_header: null,
+      auth_token: null,
+      filter_type: 'credit',
+      filter_account: '11008892',
+      filter_banks: [],
+      code_prefixes: [],
+      only_with_code: false,
+      min_amount: 0,
+      is_active: true,
+      created_at: '2026-12-05T00:00:00Z',
+    };
+    const matchRes = matchWebhookRule(rule, {
+      id: 1,
+      order_id: null,
+      reference_code: null,
+      amount: 50000,
+      bank_code: 'OTHER',
+      bank_name: 'Ngân hàng',
+      account_number: '11****92',
+      sender_name: null,
+      transaction_type: 'credit',
+      transaction_date: '2026-12-05T06:03:00Z',
+      description: 'test chi',
+      balance_after: 78886,
+      source: 'webhook',
+      webhook_status: 'pending',
+      raw_data: null,
+      created_at: '2026-12-05T06:03:00Z',
+    });
+    expect(matchRes.matches).toBe(true);
   });
 });

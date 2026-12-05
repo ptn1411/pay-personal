@@ -59,7 +59,7 @@ export function shouldInvokeAiFallback(
 
   // Regex rejected, but text contains currency/payment cues -> let AI rescue novel app/wallet formats
   const hasMoneyOrPaymentCue =
-    /\d[\d.,]*\s*(?:k|đ|d|vnd|vnđ)(?![A-Za-z0-9_])/i.test(cleanText) ||
+    /\d[\d.,]*\s*(?:k|đ|₫|d|vnd|vnđ)(?![A-Za-z0-9_])/i.test(cleanText) ||
     /(?:nhận|nhan|chuyển|chuyen|thanh toán|thanh toan|nạp|nap|tiền|tien|số dư|so du|thu hộ|thu ho|giao dịch|giao dich|balance|credit|debit)/i.test(
       cleanText,
     );
