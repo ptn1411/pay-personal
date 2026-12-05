@@ -94,7 +94,13 @@ import {
 import { parseStoredMail } from '../shared/mail';
 import type { Env } from './env';
 import { htmlToCleanText, parseBankEmail, parseBankNotification, splitNotificationBatch } from './parser';
-import { ingestJsonEmail, ingestRawMimeEmail, ingestWebhookJson, parseWebhookPayload } from './pipeline';
+import {
+  ingestJsonEmail,
+  ingestRawMimeEmail,
+  ingestWebhookJson,
+  parseWebhookPayload,
+  unwrapNestedNotificationJson,
+} from './pipeline';
 import { verifyCloudflareAccessJwt, verifyGoogleIdToken, verifyTurnstileToken } from './security';
 import { autoBindCloudflareEmailDomain } from './email-routing';
 import { buildOpenApiSpec, handleGptActionRequest, handleMcpRequest } from './mcp';
@@ -2623,7 +2629,7 @@ async function handleVisionVerifyReceipt(params: {
         });
         return json({ data: outcome });
       }
-      const wp = body.webhook_payload;
+      const wp = unwrapNestedNotificationJson(body.webhook_payload);
       const freeText = String(wp.message || wp.text || wp.body || wp.content || wp.description || '');
       const isBatchCandidate =
         !wp.transaction && wp.transferAmount === undefined && wp.gateway === undefined && wp.amount === undefined;
@@ -2650,7 +2656,7 @@ async function handleVisionVerifyReceipt(params: {
         });
       }
       const { parsed: initialParsed, sender: wpSender, subject: wpSubject } = parseWebhookPayload(
-        body.webhook_payload,
+        wp,
         settings.order_prefixes,
       );
       const parsed =

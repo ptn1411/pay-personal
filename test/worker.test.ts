@@ -1144,4 +1144,112 @@ describe('Pay Personal Cloudflare Worker Integration Suite', () => {
     const missing = await worker.fetch(new Request('http://localhost/api/inbound-events/999999', { headers: { Cookie: sessionCookie } }), env);
     expect(missing.status).toBe(404);
   });
+
+  it('reconciles Vietcombank Digibank NFD Ref webhook with DH6191 payment link and unwraps pasted JSON in sandbox simulate', async () => {
+    const createLinkRes = await worker.fetch(
+      new Request('http://localhost/api/payment-links', {
+        method: 'POST',
+        headers: {
+          Cookie: sessionCookie,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          title: 'Test VCB DH6191',
+          order_code: 'DH6191',
+          expected_amount: 14000,
+          bank_code: 'VCB',
+          account_number: '9819853853',
+          account_holder: 'NGUYEN VAN A',
+        }),
+      }),
+      env,
+    );
+    expect(createLinkRes.status).toBe(201);
+    const createdLink = ((await createLinkRes.json()) as { data: { id: number; slug: string } }).data;
+
+    const vcbWebhookPayload = {
+      title: 'Vietcombank',
+      message:
+        'Thông báo VCB\nSố dư TK VCB 9819853853 +14,000 VND lu\u0301c 05-12-2026 11:29:05. Sô\u0301 dư 384,091,215 VND. Ref 6339MCOBQ2FMF4WD.DH6191.20261205.112904.80000415617.BUI DUC LONG.970426',
+    };
+
+    const ingestRes = await worker.fetch(
+      new Request('http://localhost/api/ingest/webhook', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Api-Key': 'pp_live_test_ingest_key',
+        },
+        body: JSON.stringify(vcbWebhookPayload),
+      }),
+      env,
+    );
+    expect(ingestRes.status).toBe(200);
+    const ingestJson = (await ingestRes.json()) as {
+      status: string;
+      transaction: {
+        id: number;
+        bank_code: string;
+        account_number: string | null;
+        balance_after: number | null;
+        order_id: string | null;
+        reference_code: string | null;
+      };
+    };
+    expect(ingestJson.status).toBe('processed');
+    expect(ingestJson.transaction.bank_code).toBe('VCB');
+    expect(ingestJson.transaction.account_number).toBe('9819853853');
+    expect(ingestJson.transaction.balance_after).toBe(384091215);
+    expect(ingestJson.transaction.order_id).toBe('DH6191');
+    expect(ingestJson.transaction.reference_code).toBe('6339MCOBQ2FMF4WD');
+
+    // Payment link DH6191 must be reconciled as paid
+    const pubLinkRes = await worker.fetch(
+      new Request(`http://localhost/api/public/pay/${createdLink.slug}`),
+      env,
+    );
+    expect(pubLinkRes.status).toBe(200);
+    const pubLink = ((await pubLinkRes.json()) as { data: { status: string; paid_amount: number } }).data;
+    expect(pubLink.status).toBe('paid');
+    expect(pubLink.paid_amount).toBe(14000);
+
+    // Sandbox text simulate must also unwrap raw JSON pasted inside plain-text message
+    const simRes = await worker.fetch(
+      new Request('http://localhost/api/sandbox/simulate', {
+        method: 'POST',
+        headers: {
+          Cookie: sessionCookie,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          mode: 'webhook',
+          commit: false,
+          webhook_payload: {
+            title: 'Kiểm tra trực tiếp',
+            message: JSON.stringify(vcbWebhookPayload),
+          },
+        }),
+      }),
+      env,
+    );
+    expect(simRes.status).toBe(200);
+    const simJson = (await simRes.json()) as {
+      data: {
+        parsed: {
+          bank_code: string;
+          account_number: string | null;
+          balance_after: number | null;
+          order_id: string | null;
+          reference_code: string | null;
+          description: string | null;
+        };
+      };
+    };
+    expect(simJson.data.parsed.bank_code).toBe('VCB');
+    expect(simJson.data.parsed.account_number).toBe('9819853853');
+    expect(simJson.data.parsed.balance_after).toBe(384091215);
+    expect(simJson.data.parsed.order_id).toBe('DH6191');
+    expect(simJson.data.parsed.reference_code).toBe('6339MCOBQ2FMF4WD');
+    expect(simJson.data.parsed.description).toBe('DH6191');
+  });
 });

@@ -78,7 +78,7 @@ describe('GitHub Release Version Checker & Sync Updater', () => {
       fs.readFileSync(path.resolve(__dirname, '../package.json'), 'utf8'),
     ) as { version: string };
     expect(APP_VERSION).toBe(pkg.version);
-    expect(APP_VERSION).toBe('1.3.1');
+    expect(APP_VERSION).toBe('1.3.2');
 
     expect(isNewerSemver('1.2.0', 'v1.3.0')).toBe(true);
     expect(isNewerSemver('1.2.0', '1.10.0')).toBe(true);

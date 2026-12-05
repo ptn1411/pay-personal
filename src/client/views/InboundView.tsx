@@ -251,13 +251,25 @@ export function InboundView({
     setSimResult(null);
     try {
       if (simMode === 'text') {
+        const trimmed = simPlainText.trim();
+        let webhookPayload: Record<string, unknown> = {
+          title: 'Kiểm tra trực tiếp',
+          message: simPlainText,
+        };
+        if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
+          try {
+            const parsed = JSON.parse(trimmed) as unknown;
+            if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+              webhookPayload = parsed as Record<string, unknown>;
+            }
+          } catch {
+            // Treat as plain text when pasted brace snippet is not valid JSON
+          }
+        }
         const res = await api.simulateJson({
           mode: 'webhook',
           commit,
-          webhook_payload: {
-            title: 'Kiểm tra trực tiếp',
-            message: simPlainText,
-          },
+          webhook_payload: webhookPayload,
         });
         setSimResult(res.data as SimulateResultPayload);
       } else if (simMode === 'json') {

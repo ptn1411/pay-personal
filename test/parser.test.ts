@@ -456,4 +456,75 @@ describe('Unified Bank Email & Notification Parser', () => {
     expect(realTransferWithPromoNote.transaction_type).toBe('credit');
     expect(realTransferWithPromoNote.amount).toBe(130000);
   });
+
+  it('parses VietinBank push & Vietcombank Digibank NFD push with TK VCB account, Ref Napas envelope, and DH6191 order_id', () => {
+    const vtb = parseBankNotification({
+      sender: 'Vietinbank',
+      subject: 'Vietinbank',
+      text: 'Tin biến động số dư\nThời gian: 05/12/2026 11:19\nTài khoản: 102887064611\nGiao dịch: +10,000 VND\nSố dư hiện tại: 227,088,116 VND\nNội dung: 244D61205RB8DDJS BUI DUC LONG chuyen tien',
+    });
+    expect(vtb.is_transaction).toBe(true);
+    expect(vtb.bank_code).toBe('ICB');
+    expect(vtb.bank_name).toBe('VietinBank');
+    expect(vtb.amount).toBe(10000);
+    expect(vtb.account_number).toBe('102887064611');
+    expect(vtb.balance_after).toBe(227088116);
+    expect(vtb.transaction_date).toBe('2026-12-05T11:19:00+07:00');
+    expect(vtb.description).toBe('244D61205RB8DDJS BUI DUC LONG chuyen tien');
+
+    // Exact NFD string emitted by Android Notification Listener for Vietcombank Digibank:
+    const vcbMessageNfd =
+      'Thông báo VCB\nSố dư TK VCB 9819853853 +14,000 VND lu\u0301c 05-12-2026 11:29:05. Sô\u0301 dư 384,091,215 VND. Ref 6339MCOBQ2FMF4WD.DH6191.20261205.112904.80000415617.BUI DUC LONG.970426';
+    const vcb = parseBankNotification({
+      sender: 'Vietcombank',
+      subject: 'Vietcombank',
+      text: vcbMessageNfd,
+      customPrefixes: ['DH', 'ORD', 'PAY'],
+    });
+    expect(vcb.is_transaction).toBe(true);
+    expect(vcb.bank_code).toBe('VCB');
+    expect(vcb.bank_name).toBe('Vietcombank');
+    expect(vcb.transaction_type).toBe('credit');
+    expect(vcb.amount).toBe(14000);
+    expect(vcb.account_number).toBe('9819853853');
+    expect(vcb.balance_after).toBe(384091215);
+    expect(vcb.transaction_date).toBe('2026-12-05T11:29:05+07:00');
+    expect(vcb.reference_code).toBe('6339MCOBQ2FMF4WD');
+    expect(vcb.order_id).toBe('DH6191');
+    expect(vcb.description).toBe('DH6191');
+    expect(vcb.sender_account).toBe('80000415617');
+    expect(vcb.sender_name).toBe('BUI DUC LONG');
+    expect(vcb.sender_bank).toBe('MSB');
+
+    // Direct extractOrderId call on raw VCB NFD text also recovers DH6191 cleanly
+    expect(extractOrderId(vcbMessageNfd, ['DH'])).toBe('DH6191');
+
+    // Variant: VCB Ref with free-text payment description instead of Napas 6-dot suffix
+    const vcbFreeRef = parseBankNotification({
+      sender: 'Vietcombank',
+      text: 'Số dư TK VCB 0071001234567 +50,000 VND lúc 05-12-2026 11:30:00. Số dư 1,250,000 VND. Ref 02009704369988.DH6192 thanh toan don',
+      customPrefixes: ['DH'],
+    });
+    expect(vcbFreeRef.account_number).toBe('0071001234567');
+    expect(vcbFreeRef.reference_code).toBe('02009704369988');
+    expect(vcbFreeRef.order_id).toBe('DH6192');
+    expect(vcbFreeRef.description).toBe('DH6192 thanh toan don');
+
+    // Variant: VCB Ref with MBVCB wrapper
+    const vcbMbvcbRef = parseBankNotification({
+      sender: 'Vietcombank',
+      text: 'Số dư TK VCB 9819853853 +25,000 VND lúc 05-12-2026 11:35:00. Số dư 409,091,215 VND. Ref MBVCB.12345678901.6307BFTVGLFQJZ74.DH6193.CT tu 1012345678 NGUYEN VAN A toi 9819853853',
+      customPrefixes: ['DH'],
+    });
+    expect(vcbMbvcbRef.reference_code).toBe('6307BFTVGLFQJZ74');
+    expect(vcbMbvcbRef.order_id).toBe('DH6193');
+
+    // splitNotificationBatch splits concatenated VCB + VietinBank headers cleanly
+    const batch = splitNotificationBatch(
+      `${vcbMessageNfd}\nTin biến động số dư\nThời gian: 05/12/2026 11:19\nTài khoản: 102887064611\nGiao dịch: +10,000 VND`,
+    );
+    expect(batch).toHaveLength(2);
+    expect(batch[0]).toContain('Thông báo VCB');
+    expect(batch[1]).toContain('Tin biến động số dư');
+  });
 });

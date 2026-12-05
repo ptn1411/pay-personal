@@ -804,8 +804,51 @@ export async function ingestJsonEmail(params: {
   });
 }
 
+export function unwrapNestedNotificationJson(body: Record<string, unknown>): Record<string, unknown> {
+  if (
+    body.transaction ||
+    body.transferAmount !== undefined ||
+    body.gateway !== undefined ||
+    body.amount !== undefined
+  ) {
+    return body;
+  }
+  const rawField = body.message ?? body.text ?? body.body ?? body.content ?? body.description;
+  if (typeof rawField !== 'string') return body;
+  const trimmed = rawField.trim();
+  if (!trimmed.startsWith('{') || !trimmed.endsWith('}')) return body;
+
+  let inner: unknown = null;
+  try {
+    inner = JSON.parse(trimmed);
+  } catch {
+    try {
+      inner = JSON.parse(trimmed.replace(/\r?\n/g, '\\n'));
+    } catch {
+      return body;
+    }
+  }
+  if (!inner || typeof inner !== 'object' || Array.isArray(inner)) return body;
+  const innerObj = inner as Record<string, unknown>;
+  const hasInnerMsg = ['message', 'text', 'body', 'content', 'description'].some(
+    (k) => typeof innerObj[k] === 'string' && String(innerObj[k]).trim().length > 0,
+  );
+  if (!hasInnerMsg) return body;
+
+  const merged: Record<string, unknown> = { ...body, ...innerObj };
+  if (
+    body.title &&
+    String(body.title).trim() !== 'Kiểm tra trực tiếp' &&
+    !innerObj.title &&
+    !innerObj.sender
+  ) {
+    merged.title = body.title;
+  }
+  return merged;
+}
+
 export function parseWebhookPayload(
-  body: Record<string, unknown>,
+  rawInputBody: Record<string, unknown>,
   orderPrefixes: string[],
 ): {
   parsed: ParsedTransactionResult;
@@ -815,6 +858,7 @@ export function parseWebhookPayload(
   subject: string | null;
   preview: string;
 } {
+  const body = unwrapNestedNotificationJson(rawInputBody);
   // Shape A: Nested transaction JSON format { event, transaction: {...}, email?: {...} }
   if (body.transaction && typeof body.transaction === 'object') {
     const t = body.transaction as Record<string, unknown>;
@@ -999,7 +1043,8 @@ export async function ingestWebhookJson(params: {
   body: Record<string, unknown>;
   waitUntil?: (promise: Promise<unknown>) => void;
 }): Promise<IngestOutcome> {
-  const { db, env, rawBody, body, waitUntil } = params;
+  const { db, env, rawBody, waitUntil } = params;
+  const body = unwrapNestedNotificationJson(params.body);
   await ensureSchema(db);
   const settings = await getSettings(db, env);
 
