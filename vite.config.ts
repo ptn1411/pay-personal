@@ -5,6 +5,36 @@ import react from '@vitejs/plugin-react';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
+function createWorkerProxy(ws = false) {
+  return {
+    target: 'http://127.0.0.1:8787',
+    changeOrigin: true,
+    ws,
+    configure(proxy: {
+      on: (
+        event: string,
+        handler: (
+          proxyReq: { setHeader: (name: string, value: string) => void },
+          req: { headers: Record<string, string | string[] | undefined> },
+        ) => void,
+      ) => void;
+    }) {
+      const syncOrigin = (
+        proxyReq: { setHeader: (name: string, value: string) => void },
+        req: { headers: Record<string, string | string[] | undefined> },
+      ) => {
+        const host = Array.isArray(req.headers.host) ? req.headers.host[0] : req.headers.host;
+        const origin = Array.isArray(req.headers.origin) ? req.headers.origin[0] : req.headers.origin;
+        if (host && origin && (origin === `http://${host}` || origin === `https://${host}`)) {
+          proxyReq.setHeader('origin', 'http://127.0.0.1:8787');
+        }
+      };
+      proxy.on('proxyReq', syncOrigin);
+      if (ws) proxy.on('proxyReqWs', syncOrigin);
+    },
+  };
+}
+
 export default defineConfig({
   plugins: [react()],
   resolve: process.env.VITEST
@@ -38,27 +68,13 @@ export default defineConfig({
   server: {
     port: 5173,
     proxy: {
-      '/api': {
-        target: 'http://127.0.0.1:8787',
-        changeOrigin: true,
-        ws: true,
-      },
-      '/userapi': {
-        target: 'http://127.0.0.1:8787',
-        changeOrigin: true,
-      },
-      '/img': {
-        target: 'http://127.0.0.1:8787',
-        changeOrigin: true,
-      },
-      '/qr.png': {
-        target: 'http://127.0.0.1:8787',
-        changeOrigin: true,
-      },
-      '/openapi.json': {
-        target: 'http://127.0.0.1:8787',
-        changeOrigin: true,
-      },
+      '/api': createWorkerProxy(true),
+      '/userapi': createWorkerProxy(false),
+      '/img': createWorkerProxy(false),
+      '/qr.png': createWorkerProxy(false),
+      '/openapi.json': createWorkerProxy(false),
+      '/mcp': createWorkerProxy(false),
+      '/oauth': createWorkerProxy(false),
     },
   },
 });
