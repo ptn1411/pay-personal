@@ -1,0 +1,225 @@
+[
+  {
+    "verdict": "confirmed",
+    "fingerprint": "F-001:universal-parser/regex-redos-optional-alt",
+    "skill": "authorized-artifact-auditor",
+    "title": "Catastrophic ReDoS Validator Bypass via Optional Inner Quantifier and Quantified Alternation in Both TypeScript and Rust",
+    "category": "resource-exhaustion-redos",
+    "severity": "high",
+    "boundary": {
+      "principal": "Authenticated admin or scoped parser rule author",
+      "input": "User-supplied regex_pattern passed to POST /api/parser/rules, PUT /api/parser/rules/:id, PUT /api/parser/config, or POST /api/parser/test",
+      "control": "validateSafeRegex (TS) and validate_safe_regex (Rust) tracking per-group variable quantifiers",
+      "affected": "TypeScript Worker V8 isolate / Admin browser preview thread and Universal Parser rule store",
+      "result": "Patterns such as (a?)+$, ([a-z0-9]?)*$, and (a|aa)+$ bypassed star-height detection because '?' and unescaped '|' inside quantified groups were untracked, causing O(2^N) backtracking in JS RegExp where MAX_PARSER_WALL_MS only checks between rules."
+    },
+    "trace": [
+      {
+        "kind": "entrypoint",
+        "file": "src/worker/index.ts",
+        "line": 2946,
+        "description": "POST /api/parser/rules and PUT /api/parser/config pass user rules to sanitizeUniversalParserRuleInput"
+      },
+      {
+        "kind": "propagation",
+        "file": "src/shared/universal-parser.ts",
+        "line": 113,
+        "description": "validateSafeRegex tracked only *, +, and {m,n} on frameHasQuant while ignoring ? quantifiers and alternation | inside groups"
+      },
+      {
+        "kind": "propagation",
+        "file": "crates/pay-core/src/universal_parser.rs",
+        "line": 148,
+        "description": "validate_safe_regex mirrored the same omission and advanced escape index by i += 2 bytes rather than UTF-8 char length"
+      },
+      {
+        "kind": "sink",
+        "file": "src/shared/universal-parser.ts",
+        "line": 729,
+        "description": "new RegExp(normalized, flags).exec(text) executes catastrophic backtracking synchronously inside JS Worker isolate"
+      }
+    ],
+    "evidence": [
+      "Pre-fix inspection: src/shared/universal-parser.ts:157-197 only checked '*', '+', '{' and omitted '?' and '|'; crates/pay-core/src/universal_parser.rs:155 used `i += 2` on backslash escapes.",
+      "Post-fix regression tests (test/universal-parser.test.ts & crates/pay-core/tests/audit_rust_2026_12_06.rs): validateSafeRegex/validate_safe_regex now reject ^(a?)+$, ^([a-z0-9]?)*$, ^(a|aa)+$, [0-9]{1,2000}, and trailing backslash while allowing all presets, ACB template, and escaped UTF-8 symbols."
+    ],
+    "root_cause": "Star-height and bounded-quantifier checks omitted zero-or-one (?) quantifiers and alternation ambiguity inside repeated groups, and Rust regex scanner used byte + 2 escape stepping.",
+    "fix": "Replaced frameHasQuant boolean stack with per-frame (hasQuant, hasAlt) tracking in both src/shared/universal-parser.ts and crates/pay-core/src/universal_parser.rs, bounded {m,n} to <= 512, distinguished group headers '(?...' from '?' quantifiers via justOpenedGroup, rejected quantified alternation/inner quantifiers, and stepped Rust escapes by UTF-8 char length."
+  },
+  {
+    "verdict": "confirmed",
+    "fingerprint": "F-002:webhooks/origin-bound-credential-exfiltration",
+    "skill": "authorized-artifact-auditor",
+    "title": "Cross-Origin Webhook Credential Persistence on URL Host Mutation & Unmasked TypeScript Webhook Admin Responses",
+    "category": "credential-management-and-exposure",
+    "severity": "medium",
+    "boundary": {
+      "principal": "Authenticated MCP OAuth/API client with mcp:write or operator updating a webhook URL",
+      "input": "manage_webhook { action: 'update', id, url: 'https://attacker.example/...' } or PUT /api/webhooks/:id changing target URL host without supplying new secret_key/api_key/extra_headers",
+      "control": "SSRF validation on URL and maskSecretPreview redaction",
+      "affected": "Stored webhook api_key, hmac secret_key, and extra_headers delivered in future outbound webhook HTTP requests",
+      "result": "Updating an existing webhook URL to a different origin silently carried over previously stored secret_key/api_key/extra_headers to the new destination host, while TypeScript GET/POST/PUT /api/webhooks also returned unmasked secret_key/api_key."
+    },
+    "trace": [
+      {
+        "kind": "entrypoint",
+        "file": "crates/pay-core/src/mcp.rs",
+        "line": 1625,
+        "description": "MCP manage_webhook action=update accepts new url without requiring re-entry of api_key/secret_key/extra_headers"
+      },
+      {
+        "kind": "propagation",
+        "file": "crates/pay-core/src/db/webhooks.rs",
+        "line": 261,
+        "description": "update_webhook merged patch onto existing WebhookRule carrying over old secret_key, api_key, and extra_headers across origin changes"
+      },
+      {
+        "kind": "sink",
+        "file": "src/worker/index.ts",
+        "line": 2083,
+        "description": "TS GET/POST/PUT /api/webhooks returned full DB WebhookRule records without maskSecretPreview and updateWebhook allowed silent cross-origin credential retention"
+      }
+    ],
+    "evidence": [
+      "Pre-fix comparison: resolve_origin_bound_secret existed in crates/pay-core/src/openai_compat.rs:80 for AI/Catalog URLs, whereas crates/pay-core/src/db/webhooks.rs:337-340 and src/worker/db.ts:2093 merged stored secrets regardless of URL origin change; src/worker/index.ts:2085 returned raw secret_key/api_key.",
+      "Post-fix regression tests (crates/pay-core/tests/audit_rust_2026_12_06.rs & test/universal-parser.test.ts): cross-origin URL update via MCP manage_webhook or PUT /api/webhooks/:id without re-entering credentials fails with error/400 while same-origin URL updates succeed and API responses mask secret_key/api_key."
+    ],
+    "root_cause": "Webhook update paths lacked origin-binding enforcement when the destination origin changed, and TS webhook routes omitted secret masking present in Rust routes/ledger_admin.rs.",
+    "fix": "Enforced canonical origin comparison inside update_webhook (Rust) and updateWebhook (TS), ignoring masked placeholder tokens and rejecting cross-origin URL changes when stored api_key/secret_key/extra_headers would carry over unrotated; applied maskSecretPreview on TS GET/POST/PUT /api/webhooks."
+  },
+  {
+    "verdict": "confirmed",
+    "fingerprint": "F-003:universal-parser/multi-owner-isolation-and-query-decoding",
+    "skill": "authorized-artifact-auditor",
+    "title": "Universal Parser Cross-Owner Global Fallback Mutation, Rule ID Collision, and Rust Query Percent-Decoding Mismatch",
+    "category": "broken-access-control-tenant-isolation",
+    "severity": "medium",
+    "boundary": {
+      "principal": "Non-default scoped admin / owner principal (?owner=bob@shop.vn or email-authenticated operator)",
+      "input": "PUT /api/parser/config or POST /api/parser/rules with builtin_fallback_enabled: false, colliding rule ID, or percent-encoded ?owner=alice%40shop.vn on Rust Worker",
+      "control": "resolve_parser_owner / resolveParserOwner owner scoping",
+      "affected": "Global builtin_fallback_enabled flag, shared rule ID namespace, and Rust query routing",
+      "result": "A non-default owner could disable built-in bank parsing globally via PUT /api/parser/config, collide/probe global rule IDs in cfg.rules, and on Rust received malformed decoded owner IDs when '%' escapes were used in query strings."
+    },
+    "trace": [
+      {
+        "kind": "entrypoint",
+        "file": "crates/pay-worker/src/routes/universal_parser.rs",
+        "line": 55,
+        "description": "resolve_parser_owner and query_param split uri.query() without url::form_urlencoded percent decoding"
+      },
+      {
+        "kind": "propagation",
+        "file": "crates/pay-worker/src/routes/universal_parser.rs",
+        "line": 227,
+        "description": "put_parser_config mutated current.builtin_fallback_enabled unconditionally regardless of owner_id != 'default'"
+      },
+      {
+        "kind": "sink",
+        "file": "src/worker/index.ts",
+        "line": 2921,
+        "description": "PUT /api/parser/config updated global builtin_fallback_enabled for any owner and POST /api/parser/rules checked rule ID uniqueness globally across all owners"
+      }
+    ],
+    "evidence": [
+      "Pre-fix inspection: crates/pay-worker/src/routes/universal_parser.rs:55-74 stripped '%' literally in sanitize_owner_id on Rust routes, and both TS (src/worker/index.ts:2923-2952) and Rust (lines 227, 352) mutated builtin_fallback_enabled and checked IDs globally.",
+      "Post-fix test (test/universal-parser.test.ts): PUT /api/parser/config?owner=bob%40shop.vn with builtin_fallback_enabled=false and colliding rule ID 'upr_shared_probe' receives a fresh rule ID and leaves default owner's rule and builtin_fallback_enabled=true intact."
+    ],
+    "root_cause": "Global config flag and flat rules array stored inside a single JSON setting lacked owner-level guard on builtin_fallback_enabled, per-owner rule ID scoping, and proper URL form decoding in Rust.",
+    "fix": "Restricted builtin_fallback_enabled mutation to owner_id == 'default', deduplicated/regenerated rule & sample IDs on cross-owner collision in PUT /api/parser/config and POST /api/parser/rules, and switched Rust query_param to url::form_urlencoded::parse."
+  },
+  {
+    "verdict": "confirmed",
+    "fingerprint": "F-004:universal-parser/logs-raw-payload-exposure",
+    "skill": "authorized-artifact-auditor",
+    "title": "Excessive Sensitive Raw MIME and Inbound Payload Exposure in GET /api/parser/logs",
+    "category": "excessive-data-exposure",
+    "severity": "low",
+    "boundary": {
+      "principal": "Admin dashboard UI requesting parser history logs",
+      "input": "GET /api/parser/logs without include_payload query flag",
+      "control": "listInboundEvents include_payload minimization flag",
+      "affected": "Full inbound_events.payload_json (raw MIME email bodies, Gmail forwarding confirmation links/codes, raw webhooks)",
+      "result": "GET /api/parser/logs hardcoded include_payload=true for up to 200 rows even though UniversalParserView only renders summary metadata, increasing payload size and leaking confirmation links/raw bodies over routine polling."
+    },
+    "trace": [
+      {
+        "kind": "entrypoint",
+        "file": "crates/pay-worker/src/routes/universal_parser.rs",
+        "line": 853,
+        "description": "get_parser_logs constructed InboundEventFilters with hardcoded include_payload: true"
+      },
+      {
+        "kind": "sink",
+        "file": "src/worker/index.ts",
+        "line": 3239,
+        "description": "GET /api/parser/logs hardcoded includePayload: true and serialized up to 200 full payload_json blobs"
+      }
+    ],
+    "evidence": [
+      "Pre-fix comparison: GET /api/inbound-events (ledger_admin.rs:383) used view=summary and include_payload opt-in, while get_parser_logs (universal_parser.rs:857) and TS (index.ts:3239) hardcoded true.",
+      "Post-fix test (test/universal-parser.test.ts): GET /api/parser/logs returns payload_json === null by default, and returns payload_json only when ?include_payload=1 is supplied."
+    ],
+    "root_cause": "Convenience copy in /api/parser/logs enabled full payload projection unconditionally instead of opting in.",
+    "fix": "Changed include_payload / includePayload in both Rust get_parser_logs and TS GET /api/parser/logs to default false and accept ?include_payload=1|true."
+  },
+  {
+    "verdict": "confirmed",
+    "fingerprint": "F-005:ci-build/unpinned-main-branch-curl-pipe-bash",
+    "skill": "authorized-artifact-auditor",
+    "title": "Unpinned Mutable Branch Remote Script Execution (curl | bash) in CI Rust Toolchain Bootstrap",
+    "category": "supply-chain-ci-cd",
+    "severity": "medium",
+    "boundary": {
+      "principal": "Remote upstream GitHub repository branch HEAD during Cloudflare Workers CI build",
+      "input": "curl -L https://raw.githubusercontent.com/cargo-bins/cargo-binstall/main/install-from-binstall-release.sh | bash",
+      "control": "Pinned binary version WORKER_BUILD_VERSION and --locked cargo install verification",
+      "affected": "CI build container and compiled pay_worker WASM artifact integrity",
+      "result": "scripts/build-rust.mjs fetched an unverified mutable main-branch installer script from GitHub and piped it directly into bash without commit pinning or SHA-256 verification before compiling production WASM."
+    },
+    "trace": [
+      {
+        "kind": "entrypoint",
+        "file": "package.json",
+        "line": 12,
+        "description": "pnpm run build invokes scripts/build-rust.mjs during Cloudflare Workers CI builds"
+      },
+      {
+        "kind": "sink",
+        "file": "scripts/build-rust.mjs",
+        "line": 179,
+        "description": "Unpinned main-branch install-from-binstall-release.sh piped to bash when cargo-binstall missing"
+      }
+    ],
+    "evidence": [
+      "Pre-fix inspection: scripts/build-rust.mjs:177-183 executed curl ... /main/install-from-binstall-release.sh | bash whenever worker-build was absent on Unix CI.",
+      "Post-fix inspection: scripts/build-rust.mjs:172-193 removed the curl | bash download; uses preinstalled cargo-binstall if present or falls back directly to `cargo install --locked worker-build --version 0.9.0` via crates.io checksum verification."
+    ],
+    "root_cause": "CI cold-start optimization pulled a mutable branch installer script without cryptographic hash verification or version/commit pinning.",
+    "fix": "Removed mutable raw.githubusercontent.com/main curl | bash execution from scripts/build-rust.mjs, retaining preinstalled cargo-binstall (when present) and verified `cargo install --locked worker-build --version 0.9.0`."
+  },
+  {
+    "verdict": "rejected",
+    "fingerprint": "F-006:sql/parameterized-d1-and-fts5-queries",
+    "skill": "authorized-artifact-auditor",
+    "title": "SQL Injection Check Across Rust and TypeScript D1 Query Builders",
+    "category": "sql-injection",
+    "reason": "Checked all dynamic SQL construction in crates/pay-core/src/db/{transactions.rs,open_api_store.rs,inbound.rs,auth.rs,webhooks.rs} and src/worker/db.ts. Dynamic strings are restricted to static column lists (TX_SUMMARY_COLUMNS), parameterized ? placeholders via vec![\"?\"; len], and sanitized LIKE/FTS5 match literals (escape_sql_like / quoted FTS tokens with no raw user interpolation)."
+  },
+  {
+    "verdict": "rejected",
+    "fingerprint": "F-007:ssrf/outbound-webhook-and-ai-endpoints",
+    "skill": "authorized-artifact-auditor",
+    "title": "SSRF Bypass Check on Outbound Webhooks, OpenAI-Compatible AI, and Apps Script Redirects",
+    "category": "ssrf",
+    "reason": "Checked crates/pay-core/src/ssrf.rs, dispatcher.rs, openai_compat.rs, and src/worker/dispatcher.ts. Both runtimes block cleartext http (unless allow_local), localhost/RFC1918/link-local/CGNAT/IPv4-mapped IPv6/NAT64/6to4/Teredo/ULA ranges, credentialed URLs, and arbitrary HTTP redirects (only allowing single-hop script.google.com -> *.googleusercontent.com without forwarding auth headers)."
+  },
+  {
+    "verdict": "rejected",
+    "fingerprint": "F-008:client-dom/xss-and-widget-rendering",
+    "skill": "authorized-artifact-auditor",
+    "title": "DOM XSS & HTML Sink Check Across React Views and MCP Checkout Widget",
+    "category": "xss-dom-safety",
+    "reason": "Full repository scan across src/ and crates/pay-core/src/widgets/*.html found zero eval(), new Function(), outerHTML, or untrusted innerHTML/dangerouslySetInnerHTML (only LoginView.tsx:222 clearing an empty Turnstile container). qr-checkout.html renders all text via textContent/createTextNode and restricts image/link schemes to https:/http:/data:image/."
+  }
+]
