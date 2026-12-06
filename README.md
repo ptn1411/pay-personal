@@ -61,7 +61,15 @@ Các lớp bảo vệ mặc định:
 
 - [Node.js](https://nodejs.org/) >= 22
 - [pnpm](https://pnpm.io/) >= 10
+- [Rust](https://rustup.rs/) >= 1.91 (với target `wasm32-unknown-unknown`) và `worker-build` `0.9.0` (cho nhánh Rust Worker `feat/rust-worker`)
 - Tài khoản [Cloudflare](https://dash.cloudflare.com/) (gói **Free** đủ để vận hành)
+
+Cài đặt toolchain Rust một lần cho Workers:
+
+```bash
+rustup target add wasm32-unknown-unknown
+cargo install worker-build --version 0.9.0 --locked
+```
 
 ---
 
@@ -77,20 +85,38 @@ cp .dev.vars.example .dev.vars
 # 3. Khởi tạo cơ sở dữ liệu D1 local
 pnpm run db:migrate:local
 
-# 4. Biên dịch giao diện React Admin UI
+# 4. Biên dịch giao diện React Admin UI + Rust Worker WASM + kiểm tra ngưỡng Free-tier <= 3 MiB gzip
 pnpm run build
 
-# 5. Khởi chạy Worker + D1 + Admin UI tại http://127.0.0.1:8787
+# 5. Khởi chạy Worker + D1 + Durable Object + Admin UI tại http://127.0.0.1:8787
 pnpm run dev:worker
 ```
 
 > **Lưu ý:** File `.dev.vars` đã được đưa vào `.gitignore` — tuyệt đối không commit mật khẩu hoặc khoá thật lên Git.
 
-Chạy kiểm tra kiểu và bộ test tự động:
+Chạy kiểm tra kiểu, Clippy và bộ test tự động (cả Rust lẫn TypeScript):
 
 ```bash
 pnpm run typecheck
+pnpm run test:rust
+pnpm run lint:rust
 pnpm test
+pnpm run check:wasm-size
+```
+
+### Phân loại Bindings khi chạy Local (`wrangler dev`) vs Production
+
+| Binding / Tài nguyên | Khi chạy Local (`pnpm run dev:worker`) | Khi chạy Production / Staging |
+|---|---|---|
+| `DB` (Cloudflare D1 `pay-personal-db`) | Mô phỏng SQLite local trong `.wrangler/` (khởi tạo bằng `pnpm run db:migrate:local`) | D1 Database trên Cloudflare |
+| `REALTIME_HUB` (Durable Object SQLite `v1`) | Mô phỏng local đầy đủ WebSocket Hibernation & `alarm()` | Durable Object SQLite trên Cloudflare |
+| `ASSETS` (`./dist/client`) | Phục vụ trực tiếp thư mục `./dist/client` sau `pnpm run build:client` | Workers Static Assets |
+| `AI` (Workers AI), Email Routing MTA, Turnstile, Google JWKS, Web Push, Telegram | Cần kết nối mạng / cấu hình secret thật (hoặc để trống để bỏ qua tính năng tuỳ chọn) | Chạy đầy đủ tại Cloudflare Edge |
+
+Để deploy thử lên môi trường staging riêng (`pay-personal-rust-staging`), dùng:
+
+```bash
+pnpm exec wrangler deploy --env staging
 ```
 
 ---
@@ -235,15 +261,20 @@ Pay Personal lưu xác thực hoàn toàn trên tài khoản Cloudflare của b�
 
 ```text
 pay-personal/
-├── migrations/              # D1 SQLite schema migrations
+├── Cargo.toml               # Workspace Rust 2 crate (profile release tối ưu WASM size)
+├── crates/
+│   ├── pay-core/            # Thư viện domain thuần Rust (Parser, VietQR/PNG, Crypto, DB, OAuth, MCP) + native tests
+│   └── pay-worker/          # Cloudflare Worker WASM entrypoint (workers-rs 0.9 + Axum 0.8 + RealtimeHub DO)
+├── migrations/              # D1 SQLite schema migrations (0001..0009)
+├── scripts/                 # check-wasm-size.mjs (<= 3 MiB gzip gate), mcp-stdio.mjs, setup-email-routing.mjs
 ├── src/
 │   ├── client/              # React 18 + Vite Admin UI
 │   │   ├── components/      # Toast, CopyChip, TransactionDetailDrawer
 │   │   └── views/           # Dashboard, Transactions, VietQR, Inbound, Mailbox, Webhooks, Settings
-│   ├── shared/              # Types, danh mục 40+ ngân hàng VN, bộ tạo EMVCo VietQR
-│   └── worker/              # Cloudflare Worker API, D1 repo, parser, pipeline, dispatcher
+│   ├── shared/              # Types, danh mục 40+ ngân hàng VN, bộ tạo EMVCo VietQR (cho React UI)
+│   └── worker/              # Mã Worker TypeScript tham chiếu (không dùng trong build Rust)
 ├── test/                    # Vitest unit & integration tests + anonymized .eml fixtures
-├── wrangler.jsonc           # Cấu hình Cloudflare Worker, D1 & Cron Trigger
+├── wrangler.jsonc           # Cấu hình Cloudflare Worker (worker-build --release), D1, DO & Cron Trigger
 └── .dev.vars.example        # Mẫu biến môi trường phát triển cục bộ
 ```
 

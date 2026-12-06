@@ -942,7 +942,7 @@ impl RealtimeHub {
         .to_string();
         let _ = pair.server.send_with_str(&connected_msg);
         for env_msg in replayed_envelopes {
-            let _ = pair.server.send_with_str(&env_msg.to_string());
+            let _ = pair.server.send_with_str(env_msg.to_string());
         }
 
         let req_proto = req

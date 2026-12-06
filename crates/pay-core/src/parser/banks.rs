@@ -34,7 +34,6 @@ pub fn empty_result(bank_code: &str, bank_name: &str) -> ParsedTransactionResult
 fn clean_owner_account(raw: Option<&str>) -> Option<String> {
     let raw = raw?;
     static DASH_RE: OnceLock<Regex> = OnceLock::new();
-    static DIGITS_RE: OnceLock<Regex> = OnceLock::new();
     let stripped = DASH_RE
         .get_or_init(|| Regex::new(r"\s*[-–].*$").unwrap())
         .replace(raw, "")
@@ -43,14 +42,7 @@ fn clean_owner_account(raw: Option<&str>) -> Option<String> {
     if stripped.is_empty() {
         return None;
     }
-    if DIGITS_RE
-        .get_or_init(|| Regex::new(r"^[0-9]{6,18}$").unwrap())
-        .is_match(&stripped)
-    {
-        Some(stripped)
-    } else {
-        Some(stripped)
-    }
+    Some(stripped)
 }
 
 pub fn parse_cake_email(

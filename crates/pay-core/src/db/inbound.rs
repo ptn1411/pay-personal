@@ -105,6 +105,7 @@ pub async fn dismiss_inbound_event(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn save_inbound_email_snapshot(
     db: &dyn DbExecutor,
     external_event_id: &str,
@@ -148,6 +149,7 @@ pub async fn save_inbound_email_snapshot(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn insert_forward_confirmation(
     db: &dyn DbExecutor,
     external_event_id: &str,
@@ -188,6 +190,7 @@ pub enum ClaimInboundResult {
     },
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn claim_inbound_event(
     db: &dyn DbExecutor,
     channel: &str,

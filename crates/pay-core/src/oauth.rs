@@ -184,8 +184,10 @@ pub fn is_redirect_uri_allowed(requested_uri: &str, registered_uris: &[String]) 
         if reg_url.scheme() == "http"
             && req_url.scheme() == "http"
             && is_loopback_host(reg_url.host_str().unwrap_or(""))
-            && reg_url.host_str().unwrap_or("").to_ascii_lowercase()
-                == req_url.host_str().unwrap_or("").to_ascii_lowercase()
+            && reg_url
+                .host_str()
+                .unwrap_or("")
+                .eq_ignore_ascii_case(req_url.host_str().unwrap_or(""))
             && reg_url.query() == req_url.query()
         {
             if req_url.path() == reg_url.path() {

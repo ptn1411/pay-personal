@@ -314,8 +314,8 @@ pub async fn resolve_admin_auth(
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
     {
-        if auth_hdr.len() > 7 && auth_hdr[..7].eq_ignore_ascii_case("Bearer ") {
-            let bearer = auth_hdr[7..].trim();
+        if let Some(rest) = pay_core::strip_ascii_prefix_ci(auth_hdr, "Bearer ") {
+            let bearer = rest.trim();
             if let Some(res) = validate_admin_token(db, bearer, secrets, ctx).await {
                 return res;
             }
@@ -406,13 +406,10 @@ pub async fn verify_staff_token(
         .and_then(|v| v.to_str().ok())
         .map(str::trim)
         .and_then(|s| {
-            if s.len() > 7 && s[..7].eq_ignore_ascii_case("Bearer ") {
-                let t = s[7..].trim();
-                if !t.is_empty() {
-                    return Some(t.to_string());
-                }
-            }
-            None
+            pay_core::strip_ascii_prefix_ci(s, "Bearer ")
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .map(ToString::to_string)
         });
     let query_token = uri.query().and_then(|q| {
         url::form_urlencoded::parse(q.as_bytes()).find_map(|(k, v)| {

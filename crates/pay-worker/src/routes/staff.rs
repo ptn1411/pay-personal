@@ -67,13 +67,9 @@ pub async fn get_staff_feed(
         .and_then(|v| v.to_str().ok())
         .map(str::trim)
         .and_then(|s| {
-            if s.len() > 7 && s[..7].eq_ignore_ascii_case("Bearer ") {
-                let t = s[7..].trim();
-                if !t.is_empty() {
-                    return Some(t);
-                }
-            }
-            None
+            pay_core::strip_ascii_prefix_ci(s, "Bearer ")
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
         });
     let query_token = q
         .staff_token

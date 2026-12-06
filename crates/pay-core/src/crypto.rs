@@ -127,12 +127,9 @@ pub fn verify_webhook_signature(
         return false;
     }
     let trimmed = sig_hdr.trim();
-    let cleaned = if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("sha256=") {
-        &trimmed[7..]
-    } else {
-        trimmed
-    }
-    .to_ascii_lowercase();
+    let cleaned = crate::strip_ascii_prefix_ci(trimmed, "sha256=")
+        .unwrap_or(trimmed)
+        .to_ascii_lowercase();
 
     if cleaned.len() != 64 || !cleaned.bytes().all(|b| b.is_ascii_hexdigit()) {
         return false;

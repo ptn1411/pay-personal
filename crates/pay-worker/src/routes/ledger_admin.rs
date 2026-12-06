@@ -1142,33 +1142,25 @@ pub async fn put_settings_route(
         let _ = delete_staff_push_subscriptions(&ctx.db, &iso).await;
     }
 
-    let google_turned_off = prev.google_auth_enabled && !updated.google_auth_enabled;
-    let prev_emails = resolve_allowed_admin_emails(&prev, &env_cfg);
+    let google_turned_off =
+        patch.get("google_auth_enabled").and_then(|v| v.as_bool()) == Some(false)
+            || (prev.google_auth_enabled && !updated.google_auth_enabled);
     let next_emails = resolve_allowed_admin_emails(&updated, &env_cfg);
-    let emails_changed = prev_emails != next_emails;
-    if google_turned_off || emails_changed {
-        let disallowed: Option<Vec<String>> = if google_turned_off {
+    let emails_updated = (patch.contains_key("admin_allowed_emails")
+        || resolve_allowed_admin_emails(&prev, &env_cfg) != next_emails)
+        && updated.google_auth_enabled;
+    if google_turned_off || emails_updated {
+        let allowed_opt = if google_turned_off {
             None
         } else {
-            None
+            Some(next_emails.as_slice())
         };
-        if let Ok(revoked_sids) = revoke_google_admin_sessions(
-            &ctx.db,
-            if google_turned_off {
-                None
-            } else {
-                Some(&next_emails)
-            },
-            &iso,
-        )
-        .await
-        {
+        if let Ok(revoked_sids) = revoke_google_admin_sessions(&ctx.db, allowed_opt, &iso).await {
             if !revoked_sids.is_empty() {
                 let _ = delete_push_subscriptions_for_sessions(&ctx.db, &revoked_sids, &iso).await;
                 revoke_admin_realtime_sockets(&state.env, Some(&revoked_sids), None).await;
             }
         }
-        let _ = disallowed;
     }
 
     json_response(

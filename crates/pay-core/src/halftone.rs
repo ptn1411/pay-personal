@@ -123,8 +123,8 @@ pub fn alignment_pattern_centers(version: usize) -> Vec<usize> {
     coords[0] = first;
     let span = last - first;
     let step = (span.div_ceil(count - 1) + 1) & !1;
-    for i in 1..(count - 1) {
-        coords[i] = last - (count - 1 - i) * step;
+    for (i, slot) in coords.iter_mut().enumerate().take(count - 1).skip(1) {
+        *slot = last - (count - 1 - i) * step;
     }
     coords[count - 1] = last;
     coords
@@ -137,7 +137,7 @@ pub fn is_protected_qr_module(
     size: usize,
     centers: Option<&[usize]>,
 ) -> bool {
-    if (x < 8 && y < 8) || (x + 8 >= size && y < 8) || (x < 8 && y + 8 >= size) {
+    if ((x < 8 || x + 8 >= size) && y < 8) || (x < 8 && y + 8 >= size) {
         return true;
     }
     if x == 8 && y + 8 == size {
@@ -153,7 +153,7 @@ pub fn is_protected_qr_module(
     };
     for &cy in c {
         for &cx in c {
-            if (cx < 8 && cy < 8) || (cx + 8 >= size && cy < 8) || (cx < 8 && cy + 8 >= size) {
+            if ((cx < 8 || cx + 8 >= size) && cy < 8) || (cx < 8 && cy + 8 >= size) {
                 continue;
             }
             if x >= cx.saturating_sub(2) && x <= cx + 2 && y >= cy.saturating_sub(2) && y <= cy + 2

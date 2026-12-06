@@ -11,11 +11,14 @@ use pay_core::pipeline::PendingTxDispatch;
 use pay_core::types::{AppSettings, PaymentLinkRecord, TransactionRecord};
 use serde_json::Value;
 use wasm_bindgen::JsValue;
-use worker::{Fetch, Headers, Method, Request, RequestInit, RequestRedirect};
+use worker::{Headers, Method, Request, RequestInit, RequestRedirect};
 
 use crate::d1::D1Executor;
 use crate::env::AppEnv;
-use crate::js_shims::{now_iso, now_ms};
+use crate::js_shims::{fetch_with_timeout, now_iso, now_ms, read_response_text_truncated};
+
+const OUTBOUND_HTTP_TIMEOUT_MS: u64 = 8_000;
+const MAX_OUTBOUND_TEXT_BYTES: usize = 16 * 1024;
 
 pub struct WorkerWebhookTransport;
 
@@ -48,13 +51,10 @@ impl WebhookHttpTransport for WorkerWebhookTransport {
         }
 
         let req = Request::new_with_init(url, &init).map_err(|e| e.to_string())?;
-        let mut resp = Fetch::Request(req)
-            .send()
-            .await
-            .map_err(|e| e.to_string())?;
+        let mut resp = fetch_with_timeout(req, OUTBOUND_HTTP_TIMEOUT_MS).await?;
         let status = resp.status_code();
         let location = resp.headers().get("location").ok().flatten();
-        let resp_body = resp.text().await.unwrap_or_default();
+        let resp_body = read_response_text_truncated(&mut resp, MAX_OUTBOUND_TEXT_BYTES).await;
         Ok(OutboundHttpResponse {
             status,
             body: resp_body,
@@ -99,11 +99,11 @@ pub async fn send_telegram_message(
     let Ok(req) = Request::new_with_init(&url, &init) else {
         return (false, Some("Lỗi tạo request Telegram".to_string()));
     };
-    let Ok(mut resp) = Fetch::Request(req).send().await else {
+    let Ok(mut resp) = fetch_with_timeout(req, OUTBOUND_HTTP_TIMEOUT_MS).await else {
         return (false, Some("Không thể kết nối tới Telegram API".to_string()));
     };
     let status = resp.status_code();
-    let text = resp.text().await.unwrap_or_default();
+    let text = read_response_text_truncated(&mut resp, MAX_OUTBOUND_TEXT_BYTES * 2).await;
     let parsed: Option<Value> = serde_json::from_str(&text).ok();
     let tg_ok = parsed
         .as_ref()

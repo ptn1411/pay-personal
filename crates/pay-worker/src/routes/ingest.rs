@@ -69,16 +69,12 @@ fn extract_bearer_or_apikey(headers: &HeaderMap) -> Option<&str> {
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
         .map(str::trim)?;
-    if auth.len() > 7 && auth[..7].eq_ignore_ascii_case("Bearer ") {
-        let t = auth[7..].trim();
-        if !t.is_empty() {
-            return Some(t);
-        }
-    }
-    if auth.len() > 7 && auth[..7].eq_ignore_ascii_case("Apikey ") {
-        let t = auth[7..].trim();
-        if !t.is_empty() {
-            return Some(t);
+    for prefix in ["Bearer ", "Apikey "] {
+        if let Some(rest) = pay_core::strip_ascii_prefix_ci(auth, prefix) {
+            let t = rest.trim();
+            if !t.is_empty() {
+                return Some(t);
+            }
         }
     }
     None

@@ -1537,7 +1537,10 @@ pub async fn execute_mcp_tool(
                 if existing.is_none() {
                     return Ok(tool_err(&format!("Không tìm thấy tài khoản ngân hàng #{id}")));
                 }
-                let accounts = delete_bank_account(db, id, &now_iso)
+                delete_bank_account(db, id, &now_iso)
+                    .await
+                    .map_err(|e| e.0)?;
+                let accounts = list_bank_accounts(db, &now_iso)
                     .await
                     .map_err(|e| e.0)?;
                 Ok(tool_ok(json!({
@@ -2951,6 +2954,7 @@ pub async fn dispatch_single_rpc(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn handle_mcp_rpc_payload(
     parsed_body: &Value,
     db: &dyn DbExecutor,

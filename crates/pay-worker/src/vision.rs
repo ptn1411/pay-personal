@@ -223,8 +223,8 @@ async fn run_vision_json_prompt(
             }
             Err(msg) => {
                 let lower = msg.to_ascii_lowercase();
-                if lower.contains("agree") || lower.contains("license") {
-                    if run_workers_ai_json(
+                if (lower.contains("agree") || lower.contains("license"))
+                    && run_workers_ai_json(
                         &env.raw,
                         model,
                         &json!({ "prompt": "agree" }),
@@ -232,13 +232,12 @@ async fn run_vision_json_prompt(
                     )
                     .await
                     .is_ok()
+                {
+                    if let Ok(retry_out) =
+                        run_workers_ai_json(&env.raw, model, &payload, VISION_TIMEOUT_MS).await
                     {
-                        if let Ok(retry_out) =
-                            run_workers_ai_json(&env.raw, model, &payload, VISION_TIMEOUT_MS).await
-                        {
-                            if let Some(retry_parsed) = extract_open_ai_text_and_json(&retry_out).1 {
-                                return Ok((retry_parsed, model.to_string()));
-                            }
+                        if let Some(retry_parsed) = extract_open_ai_text_and_json(&retry_out).1 {
+                            return Ok((retry_parsed, model.to_string()));
                         }
                     }
                 }
@@ -448,6 +447,7 @@ fn is_generic_transfer_content(text: &str) -> bool {
     alnum_len < 8
 }
 
+#[allow(clippy::too_many_arguments)]
 fn pick_best_matching_transaction<'a>(
     rows: &'a [LedgerCandidateRow],
     account: &'a BankAccountRecord,

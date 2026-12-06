@@ -366,14 +366,17 @@ pub fn redact_headers_for_log(headers: &[(String, String)]) -> BTreeMap<String, 
     let mut out = BTreeMap::new();
     for (k, v) in headers {
         if is_sensitive_log_header(&k.to_ascii_lowercase()) {
-            let mut prefix_opt = None;
+            let mut prefix_opt: Option<&str> = None;
             let mut raw_secret = v.as_str();
-            if v.len() > 7 && v[..7].eq_ignore_ascii_case("Bearer ") {
-                prefix_opt = Some(&v[..6]);
-                raw_secret = v[7..].trim();
-            } else if v.len() > 7 && v[..7].eq_ignore_ascii_case("Apikey ") {
-                prefix_opt = Some(&v[..6]);
-                raw_secret = v[7..].trim();
+            for (pfx, label) in [("Bearer ", "Bearer"), ("Apikey ", "Apikey")] {
+                if let Some(rest) = crate::strip_ascii_prefix_ci(v, pfx) {
+                    let trimmed = rest.trim();
+                    if !trimmed.is_empty() {
+                        prefix_opt = Some(label);
+                        raw_secret = trimmed;
+                    }
+                    break;
+                }
             }
             let tail: String = if raw_secret.chars().count() >= 8 {
                 raw_secret

@@ -56,9 +56,15 @@ pub async fn check_system_version(env: &AppEnv, force: bool) -> SystemVersionSta
     if !force {
         if let Some(ref cache) = edge_cache {
             if let Ok(Some(mut hit)) = cache.get(&cache_key, false).await {
-                if let Ok(text) = hit.text().await {
+                if let Ok(bytes) = read_response_bytes_bounded(
+                    &mut hit,
+                    MAX_GITHUB_JSON_BYTES,
+                    "Cached version payload exceeded 128KB",
+                )
+                .await
+                {
                     if let Ok(mut cached_payload) =
-                        serde_json::from_str::<SystemVersionStatus>(&text)
+                        serde_json::from_slice::<SystemVersionStatus>(&bytes)
                     {
                         cached_payload.current_version = APP_VERSION.to_string();
                         cached_payload.update_available =

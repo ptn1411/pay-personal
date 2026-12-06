@@ -162,7 +162,7 @@ fn catalog_presets_dot_path_price_normalization_and_bill_codes() {
         "CAFE0007"
     );
     // 2026-12-04T05:00:00Z -> 12:00 UTC+7 -> 0412
-    let dec4_ms = 1796360400_000i64;
+    let dec4_ms = 1_796_360_400_000_i64;
     let date_code = format_bill_code("hd", BillSeqMode::DateRandom, 1, dec4_ms, &mut rng);
     assert!(date_code.starts_with("HD0412") && date_code.len() == 9);
     let rand_code = format_bill_code("bill", BillSeqMode::Random, 1, dec4_ms, &mut rng);
@@ -681,7 +681,7 @@ fn openai_compat_endpoints_origin_bound_secrets_think_strip_and_classifier_gate(
     assert_eq!(applied.result.order_id.as_deref(), Some("DH2026"));
 
     // Legacy catalog_preset_items without id, with formatted VND strings or field aliases
-    let rt = futures_lite::future::block_on(async {
+    futures_lite::future::block_on(async {
         let db = SqliteTestDb::new_migrated();
         let env = RuntimeEnvConfig::default();
         let now = "2026-12-06T00:00:00.000Z";
@@ -721,5 +721,4 @@ fn openai_compat_endpoints_origin_bound_secrets_think_strip_and_classifier_gate(
         assert_eq!(updated.catalog_preset_items[0].name, "Combo sáng");
         assert_eq!(updated.catalog_preset_items[0].price, 55_000);
     });
-    let _ = rt;
 }

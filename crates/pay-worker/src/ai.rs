@@ -98,6 +98,7 @@ async fn fetch_bounded_json_or_err(
     Ok(BoundedJsonOutcome::Ok(parsed))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn call_openai_compatible_chat(
     base_url: &str,
     api_key: Option<&str>,

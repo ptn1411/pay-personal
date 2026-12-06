@@ -442,6 +442,7 @@ pub async fn get_delivery_by_id(
     Ok(row.as_ref().map(map_delivery_row))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn create_delivery_lease(
     db: &dyn DbExecutor,
     transaction_id: i64,

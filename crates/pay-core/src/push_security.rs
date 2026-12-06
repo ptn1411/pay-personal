@@ -333,6 +333,7 @@ pub fn validate_google_id_token_claims(
     })
 }
 
+#[allow(clippy::result_unit_err)]
 pub fn validate_cf_access_jwt_claims(
     payload: &Value,
     team_host: &str,

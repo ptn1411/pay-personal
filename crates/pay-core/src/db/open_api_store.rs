@@ -376,6 +376,7 @@ fn escape_sql_like(val: &str) -> String {
     out
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn query_open_api_transactions(
     db: &dyn DbExecutor,
     key: &OpenApiKeyFilterConfig,

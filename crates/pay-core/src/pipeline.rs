@@ -901,6 +901,7 @@ fn parse_tx_date_iso(raw: Option<&str>, now_iso: &str) -> String {
     now_iso.to_string()
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn commit_parsed_transaction(
     db: &dyn DbExecutor,
     channel: InboundChannel,
@@ -1221,6 +1222,7 @@ pub struct IngestBatchResult {
     pub pending_dispatches: Vec<PendingTxDispatch>,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn ingest_raw_mime_email(
     db: &dyn DbExecutor,
     env_cfg: &RuntimeEnvConfig,

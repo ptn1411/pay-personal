@@ -52,6 +52,7 @@ pub async fn list_push_subscriptions(
     Ok(rows.iter().map(map_push_row).collect())
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn upsert_push_subscription(
     db: &dyn DbExecutor,
     endpoint: &str,

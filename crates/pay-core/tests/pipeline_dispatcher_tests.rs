@@ -23,9 +23,11 @@ use std::cell::RefCell;
 use std::collections::VecDeque;
 use support::{SqliteTestDb, TestRng};
 
+type RecordedHttpCall = (String, String, Vec<(String, String)>, Option<String>);
+
 struct MockHttpTransport {
     responses: RefCell<VecDeque<Result<OutboundHttpResponse, String>>>,
-    calls: RefCell<Vec<(String, String, Vec<(String, String)>, Option<String>)>>,
+    calls: RefCell<Vec<RecordedHttpCall>>,
 }
 
 impl MockHttpTransport {

@@ -463,8 +463,8 @@ fn vietnam_date_string(epoch_ms: i64) -> String {
     dt.format("%Y-%m-%d").to_string()
 }
 
-fn resolve_account_summary_entry<'a>(
-    acc_map: &'a mut BTreeMap<String, AccountBalanceSummary>,
+fn resolve_account_summary_entry(
+    acc_map: &mut BTreeMap<String, AccountBalanceSummary>,
     raw_bank_code: &str,
     raw_account_number: Option<&str>,
     fallback_bank_name: Option<&str>,

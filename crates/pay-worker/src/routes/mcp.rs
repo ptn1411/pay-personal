@@ -560,7 +560,7 @@ pub async fn handle_mcp_endpoint(
         "2025-03-26"
     };
 
-    let Ok(d1) = state.env.d1() else {
+    let (Ok(d1), Ok(d1_svc)) = (state.env.d1(), state.env.d1()) else {
         return mcp_json(
             &rpc_err(Value::Null, -32603, "Lỗi máy chủ nội bộ"),
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -570,7 +570,7 @@ pub async fn handle_mcp_endpoint(
     let db = D1Executor::new(d1);
     let services = WorkerMcpServices {
         env: state.env.clone(),
-        db: D1Executor::new(state.env.d1().unwrap()),
+        db: D1Executor::new(d1_svc),
         state: state.clone(),
     };
 
@@ -793,7 +793,7 @@ pub async fn handle_gpt_action(
         }
     };
 
-    let Ok(d1) = state.env.d1() else {
+    let (Ok(d1), Ok(d1_svc)) = (state.env.d1(), state.env.d1()) else {
         return mcp_json(
             &json!({ "ok": false, "error": "Lỗi máy chủ nội bộ" }),
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -803,7 +803,7 @@ pub async fn handle_gpt_action(
     let db = D1Executor::new(d1);
     let services = WorkerMcpServices {
         env: state.env.clone(),
-        db: D1Executor::new(state.env.d1().unwrap()),
+        db: D1Executor::new(d1_svc),
         state: state.clone(),
     };
     let (origin, _) = request_origin(&uri, &headers);

@@ -87,6 +87,40 @@ pub async fn read_response_bytes_bounded(
     Ok(bytes)
 }
 
+/// Reads at most `max_bytes` from a response stream without erroring if the upstream body is larger.
+pub async fn read_response_text_truncated(
+    resp: &mut worker::Response,
+    max_bytes: usize,
+) -> String {
+    if let Ok(mut stream) = resp.stream() {
+        let mut out = Vec::new();
+        while let Some(chunk) = stream.next().await {
+            let Ok(chunk) = chunk else {
+                break;
+            };
+            let remaining = max_bytes.saturating_sub(out.len());
+            if remaining == 0 {
+                break;
+            }
+            if chunk.len() >= remaining {
+                out.extend_from_slice(&chunk[..remaining]);
+                break;
+            }
+            out.extend_from_slice(&chunk);
+        }
+        return String::from_utf8_lossy(&out).into_owned();
+    }
+    let text = resp.text().await.unwrap_or_default();
+    if text.len() <= max_bytes {
+        return text;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text[..end].to_string()
+}
+
 fn subtle_crypto() -> Result<web_sys::SubtleCrypto, String> {
     let global: web_sys::WorkerGlobalScope = js_sys::global().unchecked_into();
     let crypto = global
