@@ -2,6 +2,58 @@ use async_trait::async_trait;
 use serde_json::{Map, Number, Value};
 use std::fmt;
 use std::sync::atomic::AtomicBool;
+use std::sync::Mutex;
+
+pub const ISOLATE_CACHE_TTL_MS: i64 = 5_000;
+
+type EnvCached<T> = Mutex<Option<(String, i64, T)>>;
+type TimedCached<T> = Mutex<Option<(i64, T)>>;
+
+#[derive(Default)]
+pub struct IsolateCache {
+    pub settings: EnvCached<crate::types::AppSettings>,
+    pub secrets: EnvCached<crate::db::settings::RuntimeSecrets>,
+    pub bank_accounts: TimedCached<Vec<crate::types::BankAccountRecord>>,
+    pub api_prefixes: TimedCached<Vec<String>>,
+}
+
+impl IsolateCache {
+    pub const fn new_const() -> Self {
+        Self {
+            settings: Mutex::new(None),
+            secrets: Mutex::new(None),
+            bank_accounts: Mutex::new(None),
+            api_prefixes: Mutex::new(None),
+        }
+    }
+
+    pub fn clear_settings_and_secrets(&self) {
+        if let Ok(mut g) = self.settings.lock() {
+            *g = None;
+        }
+        if let Ok(mut g) = self.secrets.lock() {
+            *g = None;
+        }
+    }
+
+    pub fn clear_bank_accounts(&self) {
+        if let Ok(mut g) = self.bank_accounts.lock() {
+            *g = None;
+        }
+    }
+
+    pub fn clear_api_prefixes(&self) {
+        if let Ok(mut g) = self.api_prefixes.lock() {
+            *g = None;
+        }
+    }
+
+    pub fn clear_all(&self) {
+        self.clear_settings_and_secrets();
+        self.clear_bank_accounts();
+        self.clear_api_prefixes();
+    }
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum DbValue {
@@ -134,38 +186,54 @@ pub trait DbExecutor {
     fn schema_flags(&self) -> Option<&SchemaFlags> {
         None
     }
-}
-
-/// Normalizes finite whole-valued `f64` JSON numbers (e.g. `123.0` from D1 JS) into `i64`
-/// so `row.get("id").and_then(|v| v.as_i64())` behaves identically across `D1Executor` and `SqliteTestDb`.
-pub fn normalize_json_value(val: Value) -> Value {
-    match val {
-        Value::Number(n) => {
-            if let Some(i) = n.as_i64() {
-                Value::Number(Number::from(i))
-            } else if let Some(f) = n.as_f64() {
-                if f.is_finite()
-                    && f.fract() == 0.0
-                    && f.abs() <= 9_007_199_254_740_991.0
-                {
-                    Value::Number(Number::from(f as i64))
-                } else {
-                    Value::Number(n)
-                }
-            } else {
-                Value::Number(n)
-            }
-        }
-        Value::Object(map) => Value::Object(normalize_json_row(map)),
-        Value::Array(arr) => Value::Array(arr.into_iter().map(normalize_json_value).collect()),
-        other => other,
+    fn isolate_cache(&self) -> Option<&IsolateCache> {
+        None
+    }
+    fn current_epoch_ms(&self) -> Option<i64> {
+        None
     }
 }
 
-pub fn normalize_json_row(row: DbRow) -> DbRow {
-    row.into_iter()
-        .map(|(k, v)| (k, normalize_json_value(v)))
-        .collect()
+/// Normalizes finite whole-valued `f64` JSON numbers (e.g. `123.0` from D1 JS) into `i64` in place
+/// so `row.get("id").and_then(|v| v.as_i64())` behaves identically across `D1Executor` and `SqliteTestDb`.
+pub fn normalize_json_value_in_place(val: &mut Value) {
+    match val {
+        Value::Number(n) => {
+            if n.as_i64().is_none() {
+                if let Some(f) = n.as_f64() {
+                    if f.is_finite()
+                        && f.fract() == 0.0
+                        && f.abs() <= 9_007_199_254_740_991.0
+                    {
+                        *n = Number::from(f as i64);
+                    }
+                }
+            }
+        }
+        Value::Object(map) => normalize_json_row_in_place(map),
+        Value::Array(arr) => {
+            for item in arr {
+                normalize_json_value_in_place(item);
+            }
+        }
+        _ => {}
+    }
+}
+
+pub fn normalize_json_row_in_place(row: &mut DbRow) {
+    for v in row.values_mut() {
+        normalize_json_value_in_place(v);
+    }
+}
+
+pub fn normalize_json_value(mut val: Value) -> Value {
+    normalize_json_value_in_place(&mut val);
+    val
+}
+
+pub fn normalize_json_row(mut row: DbRow) -> DbRow {
+    normalize_json_row_in_place(&mut row);
+    row
 }
 
 pub fn row_opt_str(row: &DbRow, key: &str) -> Option<String> {

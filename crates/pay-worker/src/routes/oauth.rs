@@ -1,5 +1,5 @@
 use axum::body::{to_bytes, Body};
-use axum::extract::{Path, State};
+use axum::extract::Path;
 use http::{header, HeaderMap, HeaderName, HeaderValue, Method, Response, StatusCode, Uri};
 use pay_core::crypto::{generate_random_secret, sha256_hex, timing_safe_equal_str};
 use pay_core::db::{
@@ -36,7 +36,7 @@ use crate::middleware::{
     error_json, get_client_ip, json_response, read_bounded_json_body, request_origin,
     require_admin, resolve_admin_auth,
 };
-use crate::router::AppState;
+use crate::router::{AppState, State};
 
 fn attach_oauth_cors(headers: &mut HeaderMap, extra: &[(&str, &str)]) {
     headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));

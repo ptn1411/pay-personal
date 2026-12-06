@@ -1,9 +1,10 @@
 use async_trait::async_trait;
-use js_sys::Uint8Array;
+use js_sys::futures::JsFuture;
+use js_sys::{Array, Reflect, Uint8Array, JSON};
 use pay_core::db::{
-    normalize_json_row, DbError, DbExecResult, DbExecutor, DbRow, DbStatement, DbValue, SchemaFlags,
+    normalize_json_row_in_place, DbError, DbExecResult, DbExecutor, DbRow, DbStatement, DbValue,
+    IsolateCache, SchemaFlags,
 };
-use serde_json::Value;
 use wasm_bindgen::JsValue;
 use worker::d1::{D1Database, D1PreparedStatement};
 
@@ -11,6 +12,8 @@ static SCHEMA_FLAGS: SchemaFlags = SchemaFlags {
     initialized: std::sync::atomic::AtomicBool::new(false),
     fts_available: std::sync::atomic::AtomicBool::new(false),
 };
+
+static ISOLATE_CACHE: IsolateCache = IsolateCache::new_const();
 
 pub struct D1Executor {
     db: D1Database,
@@ -39,15 +42,33 @@ impl D1Executor {
         stmt.bind(&js_params).map_err(|e| DbError(e.to_string()))
     }
 
-    fn extract_rows(res: worker::D1Result) -> Result<Vec<DbRow>, DbError> {
-        let values: Vec<Value> = res.results().map_err(|e| DbError(e.to_string()))?;
-        let mut out = Vec::with_capacity(values.len());
-        for v in values {
-            if let Value::Object(map) = v {
-                out.push(normalize_json_row(map));
-            }
+    fn extract_rows_from_js(res_js: JsValue) -> Result<Vec<DbRow>, DbError> {
+        let raw_results = Reflect::get(&res_js, &JsValue::from_str("results"))
+            .map_err(|e| DbError(format!("D1 results read error: {e:?}")))?;
+        if raw_results.is_undefined() || raw_results.is_null() {
+            return Ok(Vec::new());
         }
-        Ok(out)
+        if Array::is_array(&raw_results) && Array::from(&raw_results).length() == 0 {
+            return Ok(Vec::new());
+        }
+        let json_str = JSON::stringify(&raw_results)
+            .map_err(|e| DbError(format!("D1 JSON.stringify error: {e:?}")))?
+            .as_string()
+            .unwrap_or_else(|| "[]".to_string());
+        let mut rows: Vec<DbRow> =
+            serde_json::from_str(&json_str).map_err(|e| DbError(e.to_string()))?;
+        for row in &mut rows {
+            normalize_json_row_in_place(row);
+        }
+        Ok(rows)
+    }
+
+    fn extract_rows(res: worker::D1Result) -> Result<Vec<DbRow>, DbError> {
+        let mut rows: Vec<DbRow> = res.results().map_err(|e| DbError(e.to_string()))?;
+        for row in &mut rows {
+            normalize_json_row_in_place(row);
+        }
+        Ok(rows)
     }
 
     fn extract_exec_result(res: &worker::D1Result) -> DbExecResult {
@@ -63,14 +84,15 @@ impl D1Executor {
 impl DbExecutor for D1Executor {
     async fn query_all(&self, sql: &str, params: &[DbValue]) -> Result<Vec<DbRow>, DbError> {
         let stmt = self.bind_stmt(sql, params)?;
-        let res = stmt.all().await.map_err(|e| DbError(e.to_string()))?;
-        Self::extract_rows(res)
+        let promise = stmt.inner().all().map_err(|e| DbError(format!("{e:?}")))?;
+        let res_js = JsFuture::from(promise)
+            .await
+            .map_err(|e| DbError(format!("{e:?}")))?;
+        Self::extract_rows_from_js(res_js)
     }
 
     async fn query_one(&self, sql: &str, params: &[DbValue]) -> Result<Option<DbRow>, DbError> {
-        let stmt = self.bind_stmt(sql, params)?;
-        let res = stmt.all().await.map_err(|e| DbError(e.to_string()))?;
-        let mut rows = Self::extract_rows(res)?;
+        let mut rows = self.query_all(sql, params).await?;
         if rows.is_empty() {
             Ok(None)
         } else {
@@ -127,5 +149,13 @@ impl DbExecutor for D1Executor {
 
     fn schema_flags(&self) -> Option<&SchemaFlags> {
         Some(&SCHEMA_FLAGS)
+    }
+
+    fn isolate_cache(&self) -> Option<&IsolateCache> {
+        Some(&ISOLATE_CACHE)
+    }
+
+    fn current_epoch_ms(&self) -> Option<i64> {
+        Some(crate::js_shims::now_ms())
     }
 }

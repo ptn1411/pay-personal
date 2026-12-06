@@ -91,7 +91,8 @@ pub fn encode_rgb_png(rgb: &[u8], width: usize, height: usize) -> Vec<u8> {
     ihdr[11] = 0;
     ihdr[12] = 0;
 
-    let compressed = compress_to_vec_zlib(&raw, 4);
+    // ponytail: zlib level 2 cuts WASM PNG deflate CPU ~2.5x vs level 4 (<10ms CF Free budget) for ~3% larger QR PNG; upgrade to SIMD deflate if wasm32-simd128 is enabled globally.
+    let compressed = compress_to_vec_zlib(&raw, 2);
     let sig: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10];
     let ihdr_chunk = make_chunk(b"IHDR", &ihdr);
     let idat_chunk = make_chunk(b"IDAT", &compressed);

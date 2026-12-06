@@ -31,14 +31,37 @@ pub const SECURITY_HEADERS: &[(&str, &str)] = &[
     ),
 ];
 
+static STATIC_SECURITY_HEADERS: std::sync::OnceLock<[(HeaderName, HeaderValue); 5]> =
+    std::sync::OnceLock::new();
+
 pub fn apply_security_headers(headers: &mut HeaderMap) {
-    for &(name, val) in SECURITY_HEADERS {
-        if let Ok(hname) = HeaderName::from_bytes(name.as_bytes()) {
-            if !headers.contains_key(&hname) {
-                if let Ok(hval) = HeaderValue::from_str(val) {
-                    headers.insert(hname, hval);
-                }
-            }
+    let entries = STATIC_SECURITY_HEADERS.get_or_init(|| {
+        [
+            (
+                HeaderName::from_static("x-content-type-options"),
+                HeaderValue::from_static("nosniff"),
+            ),
+            (
+                HeaderName::from_static("x-frame-options"),
+                HeaderValue::from_static("DENY"),
+            ),
+            (
+                HeaderName::from_static("referrer-policy"),
+                HeaderValue::from_static("strict-origin-when-cross-origin"),
+            ),
+            (
+                HeaderName::from_static("permissions-policy"),
+                HeaderValue::from_static("camera=(), microphone=(), geolocation=()"),
+            ),
+            (
+                HeaderName::from_static("content-security-policy"),
+                HeaderValue::from_static(SECURITY_HEADERS[4].1),
+            ),
+        ]
+    });
+    for (hname, hval) in entries {
+        if !headers.contains_key(hname) {
+            headers.insert(hname.clone(), hval.clone());
         }
     }
 }

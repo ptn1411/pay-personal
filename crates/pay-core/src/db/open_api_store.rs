@@ -257,6 +257,9 @@ pub async fn create_open_api_key(
         .await
         .map_err(|e| e.0)?
         .ok_or_else(|| "Không thể đọc API Key vừa tạo".to_string())?;
+    if let Some(cache) = db.isolate_cache() {
+        cache.clear_api_prefixes();
+    }
     Ok((created, raw_key))
 }
 
@@ -347,6 +350,9 @@ pub async fn update_open_api_key(
     let updated = get_open_api_key_record(db, id, now_iso)
         .await
         .map_err(|e| e.0)?;
+    if let Some(cache) = db.isolate_cache() {
+        cache.clear_api_prefixes();
+    }
     Ok(updated.map(|record| UpdateApiKeyOutcome {
         record,
         should_disconnect,
@@ -362,6 +368,11 @@ pub async fn delete_open_api_key(
     let res = db
         .execute("DELETE FROM api_keys WHERE id = ?", &[DbValue::Integer(id)])
         .await?;
+    if res.changes > 0 {
+        if let Some(cache) = db.isolate_cache() {
+            cache.clear_api_prefixes();
+        }
+    }
     Ok(res.changes > 0)
 }
 

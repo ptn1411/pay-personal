@@ -529,3 +529,98 @@ pub async fn run_workers_ai_json(
         .unwrap_or_else(|| "null".to_string());
     serde_json::from_str::<serde_json::Value>(&json_str).map_err(|e| e.to_string())
 }
+
+pub async fn pbkdf2_sha256_webcrypto(
+    password: &[u8],
+    salt: &[u8],
+    iterations: u32,
+) -> Result<[u8; 32], String> {
+    let subtle = subtle_crypto()?;
+    let import_alg = Object::new();
+    js_obj_set(&import_alg, "name", &"PBKDF2".into())?;
+    let usages = Array::of1(&"deriveBits".into());
+    let key_material: web_sys::CryptoKey = JsFuture::from(
+        subtle
+            .import_key_with_object("raw", &u8_to_js_obj(password), &import_alg, false, &usages)
+            .map_err(|e| js_err("importKey pbkdf2", e))?,
+    )
+    .await
+    .map_err(|e| js_err("importKey pbkdf2 await", e))?
+    .dyn_into()
+    .map_err(|e| js_err("importKey pbkdf2 cast", e))?;
+
+    let derive_alg = Object::new();
+    js_obj_set(&derive_alg, "name", &"PBKDF2".into())?;
+    js_obj_set(&derive_alg, "hash", &"SHA-256".into())?;
+    js_obj_set(&derive_alg, "salt", &Uint8Array::from(salt).into())?;
+    js_obj_set(&derive_alg, "iterations", &JsValue::from_f64(f64::from(iterations)))?;
+
+    let bits_ab: ArrayBuffer = JsFuture::from(
+        subtle
+            .derive_bits_with_object(&derive_alg, &key_material, 256)
+            .map_err(|e| js_err("deriveBits pbkdf2", e))?,
+    )
+    .await
+    .map_err(|e| js_err("deriveBits pbkdf2 await", e))?
+    .dyn_into()
+    .map_err(|e| js_err("deriveBits pbkdf2 cast", e))?;
+
+    let vec = Uint8Array::new(&bits_ab).to_vec();
+    let arr: [u8; 32] = vec
+        .try_into()
+        .map_err(|_| "PBKDF2 derived buffer length mismatch".to_string())?;
+    Ok(arr)
+}
+
+pub async fn verify_admin_password_input_fast(
+    supplied: &str,
+    secrets: &pay_core::db::RuntimeSecrets,
+) -> bool {
+    if supplied.is_empty() {
+        return false;
+    }
+    if secrets.password_source == pay_core::types::AdminPasswordSource::Custom {
+        if let Some(stored) = secrets.admin_password_hash.as_deref() {
+            if let Some((iterations, salt, expected_hex)) =
+                pay_core::crypto::parse_pbkdf2_stored_hash(stored)
+            {
+                if let Ok(derived) =
+                    pbkdf2_sha256_webcrypto(supplied.as_bytes(), &salt, iterations).await
+                {
+                    let computed_hex = hex::encode(derived);
+                    return pay_core::crypto::timing_safe_equal_str(&computed_hex, &expected_hex);
+                }
+            }
+            return pay_core::crypto::verify_password_pbkdf2(supplied, stored);
+        }
+    }
+    pay_core::db::verify_admin_password_input(supplied, secrets)
+}
+
+pub async fn hash_password_pbkdf2_webcrypto(
+    password: &str,
+    iterations: u32,
+) -> Result<String, String> {
+    if password.is_empty() {
+        return Err("Password must not be empty".to_string());
+    }
+    if !(pay_core::crypto::PBKDF2_MIN_ITERATIONS..=pay_core::crypto::PBKDF2_MAX_ITERATIONS)
+        .contains(&iterations)
+    {
+        return Err(format!(
+            "PBKDF2 iterations must be between {} and {}",
+            pay_core::crypto::PBKDF2_MIN_ITERATIONS,
+            pay_core::crypto::PBKDF2_MAX_ITERATIONS
+        ));
+    }
+    let mut salt = [0u8; 16];
+    fill_random_bytes(&mut salt);
+    if let Ok(derived) = pbkdf2_sha256_webcrypto(password.as_bytes(), &salt, iterations).await {
+        return Ok(format!(
+            "pbkdf2${iterations}${}${}",
+            hex::encode(salt),
+            hex::encode(derived)
+        ));
+    }
+    pay_core::crypto::hash_password_pbkdf2(password, iterations, &mut fill_random_bytes)
+}

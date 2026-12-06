@@ -1,5 +1,5 @@
 use axum::body::Body;
-use axum::extract::{Query, State};
+use axum::extract::Query;
 use axum::response::Response;
 use http::{header, HeaderMap, Method, StatusCode, Uri};
 use pay_core::catalog::{inspect_catalog_payload, sanitize_catalog_mapping};
@@ -30,7 +30,7 @@ use crate::middleware::{
     is_same_origin_mutation, json_response, read_bounded_json_body, request_origin,
     resolve_admin_auth, verify_staff_token,
 };
-use crate::router::AppState;
+use crate::router::{AppState, State};
 use crate::tts::synthesize_vietnamese_speech;
 use crate::updater::check_system_version;
 use crate::vision::{scan_menu_image_with_vision, verify_transfer_receipt_image};

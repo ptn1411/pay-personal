@@ -1,5 +1,5 @@
 use axum::body::Body;
-use axum::extract::{Query, State};
+use axum::extract::Query;
 use axum::response::Response;
 use http::{header, HeaderMap, Method, StatusCode, Uri};
 use pay_core::crypto::timing_safe_equal_str;
@@ -15,7 +15,7 @@ use crate::middleware::{
     error_json, error_json_with_headers, get_client_ip, json_response, request_origin,
     resolve_admin_auth,
 };
-use crate::router::AppState;
+use crate::router::{AppState, State};
 
 #[derive(Deserialize, Default)]
 pub struct StaffFeedQuery {

@@ -26,13 +26,17 @@ pub use realtime::RealtimeHub;
 
 #[event(fetch)]
 async fn fetch(
-    req: HttpRequest,
+    mut req: HttpRequest,
     env: Env,
     ctx: Context,
 ) -> Result<http::Response<axum::body::Body>> {
     console_error_panic_hook::set_once();
     let app_env = env::AppEnv::new(env);
-    let mut app = router::build_router(app_env, Some(Arc::new(ctx)));
+    req.extensions_mut().insert(router::AppState {
+        env: app_env,
+        ctx: Some(Arc::new(ctx)),
+    });
+    let mut app = router::get_router();
     Ok(app.call(req).await?)
 }
 

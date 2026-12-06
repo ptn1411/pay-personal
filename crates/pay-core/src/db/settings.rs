@@ -5,7 +5,7 @@ use crate::crypto::{
 };
 use crate::db::executor::{
     row_bool, row_i64, row_opt_str, row_str_or_empty, DbError, DbExecutor, DbRow, DbStatement,
-    DbValue,
+    DbValue, ISOLATE_CACHE_TTL_MS,
 };
 use crate::db::schema::ensure_schema;
 pub use crate::catalog::{
@@ -31,6 +31,19 @@ pub struct RuntimeEnvConfig {
     pub allow_local_webhooks: bool,
     pub google_client_id: String,
     pub admin_allowed_emails: String,
+}
+
+fn env_sig_settings(env: &RuntimeEnvConfig) -> String {
+    format!(
+        "{}|{}|{}",
+        env.admin_password.trim(),
+        env.session_secret.trim(),
+        env.ingest_secret.trim()
+    )
+}
+
+fn env_sig_secrets(env: &RuntimeEnvConfig) -> String {
+    format!("{}|{}", env.admin_password.trim(), env.session_secret.trim())
 }
 
 #[derive(Debug, Clone)]
@@ -270,6 +283,9 @@ pub async fn mark_generated_admin_password_claimed(
         ],
     )
     .await?;
+    if let Some(cache) = db.isolate_cache() {
+        cache.clear_settings_and_secrets();
+    }
     Ok(())
 }
 
@@ -280,6 +296,32 @@ pub async fn resolve_runtime_secrets(
     rng: &mut dyn FnMut(&mut [u8]),
 ) -> Result<RuntimeSecrets, DbError> {
     ensure_schema(db, now_iso).await?;
+    let sig = env_sig_secrets(env);
+    if let (Some(cache), Some(now_ms)) = (db.isolate_cache(), db.current_epoch_ms()) {
+        let hit = cache.secrets.lock().ok().and_then(|g| {
+            g.as_ref()
+                .filter(|(s, exp, _)| *s == sig && now_ms < *exp)
+                .map(|(_, _, val)| val.clone())
+        });
+        if let Some(val) = hit {
+            return Ok(val);
+        }
+    }
+    let resolved = resolve_runtime_secrets_uncached(db, env, now_iso, rng).await?;
+    if let (Some(cache), Some(now_ms)) = (db.isolate_cache(), db.current_epoch_ms()) {
+        if let Ok(mut g) = cache.secrets.lock() {
+            *g = Some((sig, now_ms + ISOLATE_CACHE_TTL_MS, resolved.clone()));
+        }
+    }
+    Ok(resolved)
+}
+
+async fn resolve_runtime_secrets_uncached(
+    db: &dyn DbExecutor,
+    env: &RuntimeEnvConfig,
+    now_iso: &str,
+    rng: &mut dyn FnMut(&mut [u8]),
+) -> Result<RuntimeSecrets, DbError> {
     let env_admin = env.admin_password.trim();
     let env_session = env.session_secret.trim();
 
@@ -418,6 +460,21 @@ pub async fn update_custom_admin_password(
     now_iso: &str,
     rng: &mut dyn FnMut(&mut [u8]),
 ) -> Result<(), String> {
+    let char_len = new_password.chars().count();
+    if !(8..=128).contains(&char_len) {
+        return Err("Mật khẩu mới phải có độ dài từ 8 đến 128 ký tự".to_string());
+    }
+    let hash = hash_password_pbkdf2(new_password, PBKDF2_DEFAULT_ITERATIONS, rng)?;
+    update_custom_admin_password_with_hash(db, env, char_len, hash, now_iso).await
+}
+
+pub async fn update_custom_admin_password_with_hash(
+    db: &dyn DbExecutor,
+    env: &RuntimeEnvConfig,
+    new_password_char_len: usize,
+    precomputed_hash: String,
+    now_iso: &str,
+) -> Result<(), String> {
     ensure_schema(db, now_iso)
         .await
         .map_err(|e| e.to_string())?;
@@ -426,17 +483,15 @@ pub async fn update_custom_admin_password(
             "Mật khẩu quản trị đang được khoá bởi biến môi trường ADMIN_PASSWORD".to_string(),
         );
     }
-    let char_len = new_password.chars().count();
-    if !(8..=128).contains(&char_len) {
+    if !(8..=128).contains(&new_password_char_len) {
         return Err("Mật khẩu mới phải có độ dài từ 8 đến 128 ký tự".to_string());
     }
-    let hash = hash_password_pbkdf2(new_password, PBKDF2_DEFAULT_ITERATIONS, rng)?;
     db.batch(&[
         DbStatement::new(
             "INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
             vec![
                 DbValue::Text("admin_password_hash".to_string()),
-                DbValue::Text(hash),
+                DbValue::Text(precomputed_hash),
                 DbValue::Text(now_iso.to_string()),
             ],
         ),
@@ -455,6 +510,9 @@ pub async fn update_custom_admin_password(
     ])
     .await
     .map_err(|e| e.to_string())?;
+    if let Some(cache) = db.isolate_cache() {
+        cache.clear_settings_and_secrets();
+    }
     Ok(())
 }
 
@@ -465,6 +523,32 @@ pub async fn get_settings(
     rng: &mut dyn FnMut(&mut [u8]),
 ) -> Result<AppSettings, DbError> {
     ensure_schema(db, now_iso).await?;
+    let sig = env_sig_settings(env);
+    if let (Some(cache), Some(now_ms)) = (db.isolate_cache(), db.current_epoch_ms()) {
+        let hit = cache.settings.lock().ok().and_then(|g| {
+            g.as_ref()
+                .filter(|(s, exp, _)| *s == sig && now_ms < *exp)
+                .map(|(_, _, val)| val.clone())
+        });
+        if let Some(val) = hit {
+            return Ok(val);
+        }
+    }
+    let resolved = get_settings_uncached(db, env, now_iso, rng).await?;
+    if let (Some(cache), Some(now_ms)) = (db.isolate_cache(), db.current_epoch_ms()) {
+        if let Ok(mut g) = cache.settings.lock() {
+            *g = Some((sig, now_ms + ISOLATE_CACHE_TTL_MS, resolved.clone()));
+        }
+    }
+    Ok(resolved)
+}
+
+async fn get_settings_uncached(
+    db: &dyn DbExecutor,
+    env: &RuntimeEnvConfig,
+    now_iso: &str,
+    rng: &mut dyn FnMut(&mut [u8]),
+) -> Result<AppSettings, DbError> {
     let rows = db.query_all("SELECT key, value FROM settings", &[]).await?;
     let mut map = HashMap::new();
     for r in rows {
@@ -768,13 +852,29 @@ pub async fn list_bank_accounts(
     now_iso: &str,
 ) -> Result<Vec<BankAccountRecord>, DbError> {
     ensure_schema(db, now_iso).await?;
+    if let (Some(cache), Some(now_ms)) = (db.isolate_cache(), db.current_epoch_ms()) {
+        let hit = cache.bank_accounts.lock().ok().and_then(|g| {
+            g.as_ref()
+                .filter(|(exp, _)| now_ms < *exp)
+                .map(|(_, val)| val.clone())
+        });
+        if let Some(val) = hit {
+            return Ok(val);
+        }
+    }
     let rows = db
         .query_all(
             "SELECT * FROM bank_accounts ORDER BY is_default DESC, id ASC",
             &[],
         )
         .await?;
-    Ok(rows.iter().map(map_bank_account_row).collect())
+    let list: Vec<BankAccountRecord> = rows.iter().map(map_bank_account_row).collect();
+    if let (Some(cache), Some(now_ms)) = (db.isolate_cache(), db.current_epoch_ms()) {
+        if let Ok(mut g) = cache.bank_accounts.lock() {
+            *g = Some((now_ms + ISOLATE_CACHE_TTL_MS, list.clone()));
+        }
+    }
+    Ok(list)
 }
 
 pub fn validate_telegram_bot_token(token: &str) -> bool {
@@ -1432,6 +1532,9 @@ pub async fn update_settings(
             })
             .collect();
         db.batch(&stmts).await.map_err(|e| e.to_string())?;
+    }
+    if let Some(cache) = db.isolate_cache() {
+        cache.clear_settings_and_secrets();
     }
 
     get_settings(db, env, now_iso, rng)

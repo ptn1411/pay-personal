@@ -133,7 +133,38 @@ impl TelegramTransport for WorkerTelegramTransport {
     }
 }
 
-async fn post_do_internal(env: &AppEnv, path: &str, payload: &Value) {
+#[derive(serde::Serialize)]
+struct BroadcastTxBody<'a> {
+    tx: &'a TransactionRecord,
+    staff_allowed_banks: &'a [String],
+    staff_viewer_enabled: bool,
+}
+
+#[derive(serde::Serialize)]
+struct BroadcastTxUpdateBody<'a> {
+    tx: &'a TransactionRecord,
+}
+
+#[derive(serde::Serialize)]
+struct BroadcastLinkBody<'a> {
+    link: &'a PaymentLinkRecord,
+}
+
+#[derive(serde::Serialize)]
+struct DisconnectBody<'a> {
+    role: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    only_session_ids: Option<&'a [String]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    except_session_id: Option<&'a str>,
+}
+
+#[derive(serde::Serialize)]
+struct ScheduleAlarmBody {
+    target_epoch_ms: i64,
+}
+
+async fn post_do_internal<T: serde::Serialize>(env: &AppEnv, path: &str, payload: &T) {
     if !env.realtime_bound() {
         return;
     }
@@ -143,12 +174,15 @@ async fn post_do_internal(env: &AppEnv, path: &str, payload: &Value) {
     let Ok(stub) = ns.get_by_name("default") else {
         return;
     };
+    let Ok(body_str) = serde_json::to_string(payload) else {
+        return;
+    };
     let headers = Headers::new();
     let _ = headers.set("Content-Type", "application/json");
     let mut init = RequestInit::new();
     init.with_method(Method::Post);
     init.with_headers(headers);
-    init.with_body(Some(JsValue::from_str(&payload.to_string())));
+    init.with_body(Some(JsValue::from_str(&body_str)));
     let url = format!("https://realtime-hub.internal{path}");
     if let Ok(req) = Request::new_with_init(&url, &init) {
         let _ = stub.fetch_with_request(req).await;
@@ -164,11 +198,11 @@ pub async fn broadcast_realtime_transaction(
     post_do_internal(
         env,
         "/_internal/broadcast-tx",
-        &serde_json::json!({
-            "tx": tx,
-            "staff_allowed_banks": staff_allowed_banks,
-            "staff_viewer_enabled": staff_viewer_enabled,
-        }),
+        &BroadcastTxBody {
+            tx,
+            staff_allowed_banks,
+            staff_viewer_enabled,
+        },
     )
     .await;
 }
@@ -177,25 +211,24 @@ pub async fn broadcast_realtime_transaction_update(env: &AppEnv, tx: &Transactio
     post_do_internal(
         env,
         "/_internal/broadcast-tx-update",
-        &serde_json::json!({ "tx": tx }),
+        &BroadcastTxUpdateBody { tx },
     )
     .await;
 }
 
 pub async fn broadcast_realtime_payment_link(env: &AppEnv, link: &PaymentLinkRecord) {
-    post_do_internal(
-        env,
-        "/_internal/broadcast-link",
-        &serde_json::json!({ "link": link }),
-    )
-    .await;
+    post_do_internal(env, "/_internal/broadcast-link", &BroadcastLinkBody { link }).await;
 }
 
 pub async fn revoke_staff_realtime_sockets(env: &AppEnv) {
     post_do_internal(
         env,
         "/_internal/disconnect",
-        &serde_json::json!({ "role": "staff" }),
+        &DisconnectBody {
+            role: "staff",
+            only_session_ids: None,
+            except_session_id: None,
+        },
     )
     .await;
 }
@@ -208,11 +241,11 @@ pub async fn revoke_admin_realtime_sockets(
     post_do_internal(
         env,
         "/_internal/disconnect",
-        &serde_json::json!({
-            "role": "admin",
-            "only_session_ids": only_session_ids,
-            "except_session_id": except_session_id,
-        }),
+        &DisconnectBody {
+            role: "admin",
+            only_session_ids,
+            except_session_id,
+        },
     )
     .await;
 }
@@ -221,7 +254,7 @@ pub async fn schedule_realtime_wakeup(env: &AppEnv, target_epoch_ms: i64) {
     post_do_internal(
         env,
         "/_internal/schedule-alarm",
-        &serde_json::json!({ "target_epoch_ms": target_epoch_ms }),
+        &ScheduleAlarmBody { target_epoch_ms },
     )
     .await;
 }
@@ -244,25 +277,24 @@ pub async fn run_pending_dispatches(env: AppEnv, dispatches: Vec<PendingTxDispat
     let telegram = WorkerTelegramTransport;
 
     for pd in dispatches {
-        if let Some(ref link) = pd.matched_link {
-            broadcast_realtime_payment_link(&env, link).await;
-        }
-        broadcast_realtime_transaction(
+        let link_fut = async {
+            if let Some(ref link) = pd.matched_link {
+                broadcast_realtime_payment_link(&env, link).await;
+            }
+        };
+        let tx_fut = broadcast_realtime_transaction(
             &env,
             &pd.tx,
             &pd.settings.staff_allowed_banks,
             pd.settings.staff_viewer_enabled,
-        )
-        .await;
-        crate::web_push::send_push_notifications_for_transaction(
+        );
+        let push_fut = crate::web_push::send_push_notifications_for_transaction(
             &db,
             &pd.tx,
             &pd.settings,
             pd.allow_local,
-        )
-        .await;
-
-        let created_ids = dispatch_webhooks_for_transaction(
+        );
+        let wh_fut = dispatch_webhooks_for_transaction(
             &db,
             &transport,
             &telegram,
@@ -270,9 +302,9 @@ pub async fn run_pending_dispatches(env: AppEnv, dispatches: Vec<PendingTxDispat
             &pd.settings,
             pd.allow_local,
             &now_ms,
-        )
-        .await
-        .unwrap_or_default();
+        );
+        let (_, _, _, wh_res) = futures_util::future::join4(link_fut, tx_fut, push_fut, wh_fut).await;
+        let created_ids = wh_res.unwrap_or_default();
 
         if !created_ids.is_empty() {
             sync_realtime_alarm_from_db(&env, &db).await;

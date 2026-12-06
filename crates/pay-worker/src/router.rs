@@ -1,9 +1,41 @@
 use axum::body::Body;
-use axum::extract::State;
+use axum::extract::FromRequestParts;
 use axum::routing::{any, delete, get, options, patch, post, put};
 use axum::Router;
 use http::{header, HeaderValue, Method, Request, Response, StatusCode};
+use std::cell::OnceCell;
 use std::sync::Arc;
+
+#[derive(Clone)]
+pub struct State<T>(pub T);
+
+impl<S, T> FromRequestParts<S> for State<T>
+where
+    S: Send + Sync,
+    T: Clone + Send + Sync + 'static,
+{
+    type Rejection = StatusCode;
+
+    async fn from_request_parts(
+        parts: &mut http::request::Parts,
+        _state: &S,
+    ) -> Result<Self, Self::Rejection> {
+        parts
+            .extensions
+            .get::<T>()
+            .cloned()
+            .map(State)
+            .ok_or(StatusCode::INTERNAL_SERVER_ERROR)
+    }
+}
+
+thread_local! {
+    static APP_ROUTER: OnceCell<Router<()>> = const { OnceCell::new() };
+}
+
+pub fn get_router() -> Router<()> {
+    APP_ROUTER.with(|cell| cell.get_or_init(build_router_inner).clone())
+}
 
 use crate::env::AppEnv;
 use crate::middleware::{apply_security_headers, error_json, json_response};
@@ -35,8 +67,7 @@ impl AppState {
     }
 }
 
-pub fn build_router(env: AppEnv, ctx: Option<Arc<worker::Context>>) -> Router {
-    let state = AppState { env, ctx };
+pub fn build_router_inner() -> Router {
 
     Router::new()
         .route("/api/health", get(health_auth::get_health))
@@ -357,7 +388,6 @@ pub fn build_router(env: AppEnv, ctx: Option<Arc<worker::Context>>) -> Router {
         .route("/api/mcp/widget-preview", get(mcp::get_mcp_widget_preview))
         .fallback(fallback_handler)
         .layer(axum::middleware::map_response(normalize_router_response))
-        .with_state(state)
 }
 
 async fn normalize_router_response(mut resp: Response<Body>) -> Response<Body> {

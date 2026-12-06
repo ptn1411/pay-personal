@@ -65,52 +65,46 @@ pub fn hash_password_pbkdf2(
     ))
 }
 
+pub fn parse_pbkdf2_stored_hash(stored: &str) -> Option<(u32, [u8; 16], String)> {
+    let trimmed = stored.trim();
+    let mut parts = trimmed.split('$');
+    let scheme = parts.next()?;
+    if !scheme.eq_ignore_ascii_case("pbkdf2") {
+        return None;
+    }
+    let iter_str = parts.next()?;
+    let salt_hex = parts.next()?;
+    let hash_hex = parts.next()?;
+    if parts.next().is_some() || iter_str.is_empty() || !iter_str.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let iterations = iter_str.parse::<u32>().ok()?;
+    if !(PBKDF2_MIN_ITERATIONS..=PBKDF2_MAX_ITERATIONS).contains(&iterations) {
+        return None;
+    }
+    if salt_hex.len() != 32 || !salt_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    if hash_hex.len() != 64 || !hash_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let salt_vec = hex::decode(salt_hex).ok()?;
+    let salt: [u8; 16] = salt_vec.try_into().ok()?;
+    Some((iterations, salt, hash_hex.to_ascii_lowercase()))
+}
+
 pub fn verify_password_pbkdf2(password: &str, stored: &str) -> bool {
     if password.is_empty() {
         return false;
     }
-    let trimmed = stored.trim();
-    let mut parts = trimmed.split('$');
-    let Some(scheme) = parts.next() else {
-        return false;
-    };
-    if !scheme.eq_ignore_ascii_case("pbkdf2") {
-        return false;
-    }
-    let Some(iter_str) = parts.next() else {
-        return false;
-    };
-    let Some(salt_hex) = parts.next() else {
-        return false;
-    };
-    let Some(hash_hex) = parts.next() else {
-        return false;
-    };
-    if parts.next().is_some() {
-        return false;
-    }
-    if !iter_str.bytes().all(|b| b.is_ascii_digit()) || iter_str.is_empty() {
-        return false;
-    }
-    let Ok(iterations) = iter_str.parse::<u32>() else {
-        return false;
-    };
-    if !(PBKDF2_MIN_ITERATIONS..=PBKDF2_MAX_ITERATIONS).contains(&iterations) {
-        return false;
-    }
-    if salt_hex.len() != 32 || !salt_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return false;
-    }
-    if hash_hex.len() != 64 || !hash_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return false;
-    }
-    let Ok(salt) = hex::decode(salt_hex) else {
+    let Some((iterations, salt, expected_hex)) = parse_pbkdf2_stored_hash(stored) else {
         return false;
     };
     let mut derived = [0u8; 32];
     pbkdf2_hmac::<Sha256>(password.as_bytes(), &salt, iterations, &mut derived);
     let computed_hex = hex::encode(derived);
-    timing_safe_equal_str(&computed_hex, &hash_hex.to_ascii_lowercase())
+    timing_safe_equal_str(&computed_hex, &expected_hex)
 }
 
 pub fn verify_webhook_signature(

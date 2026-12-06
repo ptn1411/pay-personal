@@ -3,7 +3,7 @@ use crate::crypto::generate_random_secret;
 use crate::db::auth::{epoch_ms_to_iso, parse_iso_to_epoch_ms};
 use crate::db::executor::{
     row_i64, row_opt_i64, row_opt_str, row_str_or_empty, DbError, DbExecutor, DbRow, DbStatement,
-    DbValue,
+    DbValue, ISOLATE_CACHE_TTL_MS,
 };
 use crate::db::schema::ensure_schema;
 use crate::db::settings::list_bank_accounts;
@@ -68,6 +68,9 @@ pub async fn add_bank_account(
             .await
             .map_err(|e| e.to_string())?;
     }
+    if let Some(cache) = db.isolate_cache() {
+        cache.clear_bank_accounts();
+    }
     list_bank_accounts(db, now_iso)
         .await
         .map_err(|e| e.to_string())
@@ -96,6 +99,9 @@ pub async fn set_default_bank_account(
         ),
     ])
     .await?;
+    if let Some(cache) = db.isolate_cache() {
+        cache.clear_bank_accounts();
+    }
     Ok(Some(list_bank_accounts(db, now_iso).await?))
 }
 
@@ -110,6 +116,9 @@ pub async fn delete_bank_account(
         &[DbValue::Integer(id)],
     )
     .await?;
+    if let Some(cache) = db.isolate_cache() {
+        cache.clear_bank_accounts();
+    }
     Ok(())
 }
 
@@ -713,6 +722,16 @@ pub async fn get_next_scheduled_work_epoch_ms(
 }
 
 pub async fn get_active_api_key_order_prefixes(db: &dyn DbExecutor) -> Vec<String> {
+    if let (Some(cache), Some(now_ms)) = (db.isolate_cache(), db.current_epoch_ms()) {
+        let hit = cache.api_prefixes.lock().ok().and_then(|g| {
+            g.as_ref()
+                .filter(|(exp, _)| now_ms < *exp)
+                .map(|(_, val)| val.clone())
+        });
+        if let Some(val) = hit {
+            return val;
+        }
+    }
     let Ok(rows) = db
         .query_all(
             "SELECT order_prefixes_json FROM api_keys WHERE is_active = 1",
@@ -738,6 +757,11 @@ pub async fn get_active_api_key_order_prefixes(db: &dyn DbExecutor) -> Vec<Strin
                     out.push(clean);
                 }
             }
+        }
+    }
+    if let (Some(cache), Some(now_ms)) = (db.isolate_cache(), db.current_epoch_ms()) {
+        if let Ok(mut g) = cache.api_prefixes.lock() {
+            *g = Some((now_ms + ISOLATE_CACHE_TTL_MS, out.clone()));
         }
     }
     out

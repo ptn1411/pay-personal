@@ -1,15 +1,20 @@
 use pay_core::db::RuntimeEnvConfig;
 use pay_core::types::EdgeCapabilities;
+use std::sync::{Arc, OnceLock};
 use worker::{D1Database, Env, Fetcher};
 
 #[derive(Clone)]
 pub struct AppEnv {
     pub raw: Env,
+    cfg_cache: Arc<OnceLock<RuntimeEnvConfig>>,
 }
 
 impl AppEnv {
     pub fn new(raw: Env) -> Self {
-        Self { raw }
+        Self {
+            raw,
+            cfg_cache: Arc::new(OnceLock::new()),
+        }
     }
 
     pub fn d1(&self) -> Result<D1Database, worker::Error> {
@@ -52,14 +57,16 @@ impl AppEnv {
     }
 
     pub fn runtime_env_config(&self) -> RuntimeEnvConfig {
-        RuntimeEnvConfig {
-            admin_password: self.str_opt("ADMIN_PASSWORD").unwrap_or_default(),
-            session_secret: self.str_opt("SESSION_SECRET").unwrap_or_default(),
-            ingest_secret: self.str_opt("INGEST_SECRET").unwrap_or_default(),
-            allow_local_webhooks: self.allow_local_webhooks(),
-            google_client_id: self.str_opt("GOOGLE_CLIENT_ID").unwrap_or_default(),
-            admin_allowed_emails: self.str_opt("ADMIN_ALLOWED_EMAILS").unwrap_or_default(),
-        }
+        self.cfg_cache
+            .get_or_init(|| RuntimeEnvConfig {
+                admin_password: self.str_opt("ADMIN_PASSWORD").unwrap_or_default(),
+                session_secret: self.str_opt("SESSION_SECRET").unwrap_or_default(),
+                ingest_secret: self.str_opt("INGEST_SECRET").unwrap_or_default(),
+                allow_local_webhooks: self.allow_local_webhooks(),
+                google_client_id: self.str_opt("GOOGLE_CLIENT_ID").unwrap_or_default(),
+                admin_allowed_emails: self.str_opt("ADMIN_ALLOWED_EMAILS").unwrap_or_default(),
+            })
+            .clone()
     }
 
     pub fn edge_capabilities(&self) -> EdgeCapabilities {

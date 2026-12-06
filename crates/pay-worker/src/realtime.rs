@@ -965,6 +965,11 @@ impl RealtimeHub {
             Ok(resp)
         }
     }
+
+    async fn read_req_json<T: serde::de::DeserializeOwned>(req: &mut Request) -> Result<T> {
+        let bytes = req.bytes().await?;
+        serde_json::from_slice(&bytes).map_err(|e| Error::RustError(e.to_string()))
+    }
 }
 
 impl DurableObject for RealtimeHub {
@@ -991,7 +996,7 @@ impl DurableObject for RealtimeHub {
         if path.starts_with("/_internal/") {
             match (req.method(), path) {
                 (Method::Post, "/_internal/broadcast-tx") => {
-                    let body: BroadcastTxReq = req.json().await?;
+                    let body: BroadcastTxReq = Self::read_req_json(&mut req).await?;
                     let delivered = self.broadcast_transaction(
                         &body.tx,
                         &body.staff_allowed_banks,
@@ -1002,21 +1007,21 @@ impl DurableObject for RealtimeHub {
                     );
                 }
                 (Method::Post, "/_internal/broadcast-tx-update") => {
-                    let body: BroadcastTxUpdateReq = req.json().await?;
+                    let body: BroadcastTxUpdateReq = Self::read_req_json(&mut req).await?;
                     let delivered = self.broadcast_transaction_update(&body.tx);
                     return Response::from_json(
                         &serde_json::json!({ "ok": true, "delivered": delivered }),
                     );
                 }
                 (Method::Post, "/_internal/broadcast-link") => {
-                    let body: BroadcastLinkReq = req.json().await?;
+                    let body: BroadcastLinkReq = Self::read_req_json(&mut req).await?;
                     let delivered = self.broadcast_payment_link_update(&body.link);
                     return Response::from_json(
                         &serde_json::json!({ "ok": true, "delivered": delivered }),
                     );
                 }
                 (Method::Post, "/_internal/disconnect") => {
-                    let body: DisconnectReq = req.json().await?;
+                    let body: DisconnectReq = Self::read_req_json(&mut req).await?;
                     let closed = match body.role.as_str() {
                         "staff" => self.disconnect_staff_sockets(body.reason.as_deref()),
                         "admin" => self.disconnect_admin_sockets(
@@ -1035,7 +1040,7 @@ impl DurableObject for RealtimeHub {
                     );
                 }
                 (Method::Post, "/_internal/push-openapi-test") => {
-                    let body: PushOpenApiTestReq = req.json().await?;
+                    let body: PushOpenApiTestReq = Self::read_req_json(&mut req).await?;
                     let targets: Vec<WebSocket> = self
                         .get_open_api_sockets(Some(body.key_id))
                         .into_iter()
@@ -1090,7 +1095,7 @@ impl DurableObject for RealtimeHub {
                     }));
                 }
                 (Method::Post, "/_internal/schedule-alarm") => {
-                    let body: ScheduleAlarmReq = req.json().await?;
+                    let body: ScheduleAlarmReq = Self::read_req_json(&mut req).await?;
                     let scheduled = self.schedule_next_alarm(body.target_epoch_ms).await;
                     return Response::from_json(&serde_json::json!({
                         "ok": true,

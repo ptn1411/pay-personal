@@ -1,5 +1,5 @@
 use axum::body::Body;
-use axum::extract::{Path, State};
+use axum::extract::Path;
 use axum::response::Response;
 use http::StatusCode;
 use pay_core::db::{get_public_payment_link_by_slug, get_settings};
@@ -7,7 +7,7 @@ use pay_core::db::{get_public_payment_link_by_slug, get_settings};
 use crate::d1::D1Executor;
 use crate::js_shims::{fill_random_bytes, now_iso};
 use crate::middleware::{error_json, json_response};
-use crate::router::AppState;
+use crate::router::{AppState, State};
 
 #[worker::send]
 pub async fn get_public_pay(

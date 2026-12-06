@@ -1,6 +1,6 @@
 use async_trait::async_trait;
 use axum::body::{to_bytes, Body};
-use axum::extract::{Path, Query, State};
+use axum::extract::{Path, Query};
 use http::{header, HeaderMap, HeaderName, HeaderValue, Method, Response, StatusCode, Uri};
 use pay_core::crypto::{generate_random_secret, timing_safe_equal_str};
 use pay_core::db::{
@@ -38,7 +38,7 @@ use crate::middleware::{
     apply_security_headers, error_json, get_client_ip, is_same_origin_mutation, request_origin,
     resolve_admin_auth,
 };
-use crate::router::AppState;
+use crate::router::{AppState, State};
 use crate::vision::verify_transfer_receipt_image;
 
 fn attach_mcp_cors(headers: &mut HeaderMap, extra: &[(&str, &str)]) {

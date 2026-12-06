@@ -1,28 +1,30 @@
 use axum::body::Body;
-use axum::extract::{Path, State};
+use axum::extract::Path;
 use http::{HeaderMap, Method, Response, StatusCode, Uri};
-use pay_core::crypto::{generate_random_secret, sign_admin_session, AdminSessionMeta};
+use pay_core::crypto::{generate_random_secret, sign_admin_session, AdminSessionMeta, PBKDF2_DEFAULT_ITERATIONS};
 use pay_core::db::{
     check_login_rate_limit, clear_login_failures, create_admin_session_record,
     delete_all_other_admin_push_subscriptions, delete_push_subscriptions_for_sessions,
     get_settings, list_active_admin_sessions, mark_generated_admin_password_claimed,
     record_login_failure, resolve_google_client_id, resolve_runtime_secrets,
     revoke_admin_session_by_id_with_info, revoke_admin_session_by_session_id,
-    revoke_other_admin_sessions, update_custom_admin_password, verify_admin_password_input,
-    CreateAdminSessionInput,
+    revoke_other_admin_sessions, update_custom_admin_password_with_hash, CreateAdminSessionInput,
 };
 use pay_core::types::AdminAuthMethod;
 use serde::Deserialize;
 
 use crate::d1::D1Executor;
 use crate::http_dispatch::revoke_admin_realtime_sockets;
-use crate::js_shims::{fill_random_bytes, now_iso, now_ms, now_sec};
+use crate::js_shims::{
+    fill_random_bytes, hash_password_pbkdf2_webcrypto, now_iso, now_ms, now_sec,
+    verify_admin_password_input_fast,
+};
 use crate::middleware::{
     build_session_cookie, error_json, error_json_with_headers, get_client_ip,
     is_same_origin_mutation, json_response, read_bounded_json_body, read_cookie,
     request_origin, resolve_admin_auth, ADMIN_SESSION_TTL_SEC, SESSION_COOKIE,
 };
-use crate::router::AppState;
+use crate::router::{AppState, State};
 use crate::security::enforce_turnstile_if_configured;
 
 #[worker::send]
@@ -221,7 +223,7 @@ pub async fn post_login(
     }
 
     let supplied = parsed.password.unwrap_or_default();
-    if !verify_admin_password_input(&supplied, &secrets) {
+    if !verify_admin_password_input_fast(&supplied, &secrets).await {
         let _ = record_login_failure(&db, &client_ip, sec, &now).await;
         return error_json(StatusCode::UNAUTHORIZED, "Mật khẩu quản trị không chính xác");
     }
@@ -520,14 +522,31 @@ pub async fn post_change_password(
     let current_password = parsed.current_password.unwrap_or_default();
     let new_password = parsed.new_password.unwrap_or_default();
 
-    if !verify_admin_password_input(&current_password, &secrets) {
+    if !verify_admin_password_input_fast(&current_password, &secrets).await {
         let _ = record_login_failure(&db, &pwd_rate_key, sec, &now).await;
         return error_json(StatusCode::UNAUTHORIZED, "Mật khẩu hiện tại không chính xác");
     }
     let _ = clear_login_failures(&db, &pwd_rate_key, &now).await;
 
+    let char_len = new_password.chars().count();
+    if !(8..=128).contains(&char_len) {
+        return error_json(
+            StatusCode::BAD_REQUEST,
+            "Mật khẩu mới phải có độ dài từ 8 đến 128 ký tự",
+        );
+    }
+    if !env_cfg.admin_password.trim().is_empty() {
+        return error_json(
+            StatusCode::BAD_REQUEST,
+            "Mật khẩu quản trị đang được khoá bởi biến môi trường ADMIN_PASSWORD",
+        );
+    }
+    let hashed = match hash_password_pbkdf2_webcrypto(&new_password, PBKDF2_DEFAULT_ITERATIONS).await {
+        Ok(h) => h,
+        Err(msg) => return error_json(StatusCode::BAD_REQUEST, &msg),
+    };
     if let Err(msg) =
-        update_custom_admin_password(&db, &env_cfg, &new_password, &now, &mut rng).await
+        update_custom_admin_password_with_hash(&db, &env_cfg, char_len, hashed, &now).await
     {
         return error_json(StatusCode::BAD_REQUEST, &msg);
     }
