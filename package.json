@@ -18,7 +18,7 @@
     "dev": "vite",
     "dev:worker": "wrangler dev --port 8787",
     "build:client": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.worker.json --noEmit && vite build",
-    "build:rust": "node -e \"require('node:child_process').execFileSync('worker-build',['--release'],{cwd:'crates/pay-worker',stdio:'inherit'})\"",
+    "build:rust": "node scripts/build-rust.mjs --force",
     "check:wasm-size": "node scripts/check-wasm-size.mjs",
     "build": "pnpm run build:client && pnpm run build:rust && pnpm run check:wasm-size",
     "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.worker.json --noEmit",

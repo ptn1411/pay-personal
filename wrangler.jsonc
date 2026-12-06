@@ -5,8 +5,7 @@
   "compatibility_date": "2026-04-01",
   "compatibility_flags": ["nodejs_compat"],
   "build": {
-    "command": "worker-build --release",
-    "cwd": "crates/pay-worker",
+    "command": "node scripts/build-rust.mjs --ensure-client",
     "watch_dir": ["crates/pay-core/src", "crates/pay-worker/src"]
   },
   "placement": {
