@@ -1,0 +1,584 @@
+use axum::body::Body;
+use axum::extract::{Path, State};
+use http::{HeaderMap, Method, Response, StatusCode, Uri};
+use pay_core::crypto::{generate_random_secret, sign_admin_session, AdminSessionMeta};
+use pay_core::db::{
+    check_login_rate_limit, clear_login_failures, create_admin_session_record,
+    delete_all_other_admin_push_subscriptions, delete_push_subscriptions_for_sessions,
+    get_settings, list_active_admin_sessions, mark_generated_admin_password_claimed,
+    record_login_failure, resolve_google_client_id, resolve_runtime_secrets,
+    revoke_admin_session_by_id_with_info, revoke_admin_session_by_session_id,
+    revoke_other_admin_sessions, update_custom_admin_password, verify_admin_password_input,
+    CreateAdminSessionInput,
+};
+use pay_core::types::AdminAuthMethod;
+use serde::Deserialize;
+
+use crate::d1::D1Executor;
+use crate::http_dispatch::revoke_admin_realtime_sockets;
+use crate::js_shims::{fill_random_bytes, now_iso, now_ms, now_sec};
+use crate::middleware::{
+    build_session_cookie, error_json, error_json_with_headers, get_client_ip,
+    is_same_origin_mutation, json_response, read_bounded_json_body, read_cookie,
+    request_origin, resolve_admin_auth, ADMIN_SESSION_TTL_SEC, SESSION_COOKIE,
+};
+use crate::router::AppState;
+use crate::security::enforce_turnstile_if_configured;
+
+#[worker::send]
+pub async fn get_health(State(state): State<AppState>) -> Response<Body> {
+    let env = &state.env;
+    let Ok(d1_raw) = env.d1() else {
+        return error_json(StatusCode::INTERNAL_SERVER_ERROR, "Lỗi máy chủ nội bộ");
+    };
+    let db = D1Executor::new(d1_raw);
+    let env_cfg = env.runtime_env_config();
+    let now = now_iso();
+    let mut rng = fill_random_bytes;
+    let Ok(secrets) = resolve_runtime_secrets(&db, &env_cfg, &now, &mut rng).await else {
+        return error_json(StatusCode::INTERNAL_SERVER_ERROR, "Lỗi máy chủ nội bộ");
+    };
+
+    json_response(
+        &serde_json::json!({
+            "ok": true,
+            "service": "pay-personal",
+            "app_title": env.app_title(),
+            "password_configured": !secrets.admin_password.is_empty(),
+        }),
+        StatusCode::OK,
+        &[],
+    )
+}
+
+#[worker::send]
+pub async fn get_auth_me(
+    State(state): State<AppState>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+) -> Response<Body> {
+    let env = &state.env;
+    let Ok(d1_raw) = env.d1() else {
+        return error_json(StatusCode::INTERNAL_SERVER_ERROR, "Lỗi máy chủ nội bộ");
+    };
+    let db = D1Executor::new(d1_raw);
+    let env_cfg = env.runtime_env_config();
+    let now = now_iso();
+    let mut rng = fill_random_bytes;
+
+    let Ok(secrets) = resolve_runtime_secrets(&db, &env_cfg, &now, &mut rng).await else {
+        return error_json(StatusCode::INTERNAL_SERVER_ERROR, "Lỗi máy chủ nội bộ");
+    };
+    let (origin, _) = request_origin(&uri, &headers);
+    let auth = resolve_admin_auth(&method, &headers, &origin, &db, env, &secrets, None).await;
+    let Ok(settings) = get_settings(&db, &env_cfg, &now, &mut rng).await else {
+        return error_json(StatusCode::INTERNAL_SERVER_ERROR, "Lỗi máy chủ nội bộ");
+    };
+
+    let google_client_id = resolve_google_client_id(&settings, &env_cfg);
+    let generated_pw = if !auth.authenticated
+        && secrets.admin_password_generated
+        && !secrets.admin_password_claimed
+    {
+        Some(secrets.admin_password.clone())
+    } else {
+        None
+    };
+
+    json_response(
+        &serde_json::json!({
+            "authenticated": auth.authenticated,
+            "access_email": auth.access_email,
+            "auth_method": auth.auth_method,
+            "user_email": auth.access_email,
+            "password_source": auth.password_source,
+            "google_auth_enabled": settings.google_auth_enabled && !google_client_id.is_empty(),
+            "google_client_id": if google_client_id.is_empty() { None } else { Some(google_client_id) },
+            "app_title": env.app_title(),
+            "password_configured": !secrets.admin_password.is_empty(),
+            "generated_admin_password": generated_pw,
+            "turnstile_site_key": env.str_opt("TURNSTILE_SITE_KEY"),
+            "edge_capabilities": env.edge_capabilities(),
+        }),
+        StatusCode::OK,
+        &[],
+    )
+}
+
+#[worker::send]
+pub async fn post_claim_bootstrap(
+    State(state): State<AppState>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+) -> Response<Body> {
+    let (origin, _) = request_origin(&uri, &headers);
+    if !is_same_origin_mutation(&method, &headers, &origin) {
+        return error_json(StatusCode::FORBIDDEN, "Yêu cầu chéo nguồn bị từ chối");
+    }
+    let env = &state.env;
+    let Ok(d1_raw) = env.d1() else {
+        return error_json(StatusCode::INTERNAL_SERVER_ERROR, "Lỗi máy chủ nội bộ");
+    };
+    let db = D1Executor::new(d1_raw);
+    let env_cfg = env.runtime_env_config();
+    let now = now_iso();
+    let mut rng = fill_random_bytes;
+    let Ok(secrets) = resolve_runtime_secrets(&db, &env_cfg, &now, &mut rng).await else {
+        return error_json(StatusCode::INTERNAL_SERVER_ERROR, "Lỗi máy chủ nội bộ");
+    };
+    if secrets.admin_password_generated && !secrets.admin_password_claimed {
+        let _ = mark_generated_admin_password_claimed(&db, &now).await;
+    }
+    json_response(
+        &serde_json::json!({ "ok": true, "claimed": true }),
+        StatusCode::OK,
+        &[],
+    )
+}
+
+#[derive(Deserialize, Default)]
+struct LoginBody {
+    #[serde(default)]
+    password: Option<String>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    turnstile_token: Option<String>,
+}
+
+#[worker::send]
+pub async fn post_login(
+    State(state): State<AppState>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Body,
+) -> Response<Body> {
+    let (origin, is_https) = request_origin(&uri, &headers);
+    if !is_same_origin_mutation(&method, &headers, &origin) {
+        return error_json(
+            StatusCode::FORBIDDEN,
+            "Yêu cầu đăng nhập chéo nguồn bị từ chối",
+        );
+    }
+
+    let env = &state.env;
+    let Ok(d1_raw) = env.d1() else {
+        return error_json(StatusCode::INTERNAL_SERVER_ERROR, "Lỗi máy chủ nội bộ");
+    };
+    let db = D1Executor::new(d1_raw);
+    let env_cfg = env.runtime_env_config();
+    let now = now_iso();
+    let sec = now_sec();
+    let ms = now_ms();
+    let mut rng = fill_random_bytes;
+
+    let Ok(secrets) = resolve_runtime_secrets(&db, &env_cfg, &now, &mut rng).await else {
+        return error_json(StatusCode::INTERNAL_SERVER_ERROR, "Lỗi máy chủ nội bộ");
+    };
+    if secrets.admin_password.is_empty() {
+        return error_json(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Chưa cấu hình ADMIN_PASSWORD trên Worker (chạy wrangler secret put ADMIN_PASSWORD)",
+        );
+    }
+
+    let client_ip = get_client_ip(&headers);
+    let Ok((allowed, retry_after)) = check_login_rate_limit(&db, &client_ip, sec, &now).await
+    else {
+        return error_json(StatusCode::INTERNAL_SERVER_ERROR, "Lỗi máy chủ nội bộ");
+    };
+    if !allowed {
+        let retry_str = retry_after.to_string();
+        return error_json_with_headers(
+            StatusCode::TOO_MANY_REQUESTS,
+            &format!("Đăng nhập sai quá nhiều lần. Vui lòng thử lại sau {retry_after} giây."),
+            &[("retry-after", &retry_str)],
+        );
+    }
+
+    let parsed = match read_bounded_json_body::<LoginBody>(&headers, body, 16 * 1024).await {
+        Ok(b) => b,
+        Err(resp) => return resp,
+    };
+
+    let host = uri
+        .host()
+        .map(ToString::to_string)
+        .unwrap_or_else(|| {
+            headers
+                .get(http::header::HOST)
+                .and_then(|v| v.to_str().ok())
+                .map(|s| s.trim().split(':').next().unwrap_or("").to_string())
+                .unwrap_or_default()
+        });
+    if let Some(turnstile_resp) =
+        enforce_turnstile_if_configured(env, parsed.turnstile_token.as_deref(), &client_ip, &host)
+            .await
+    {
+        return turnstile_resp;
+    }
+
+    let supplied = parsed.password.unwrap_or_default();
+    if !verify_admin_password_input(&supplied, &secrets) {
+        let _ = record_login_failure(&db, &client_ip, sec, &now).await;
+        return error_json(StatusCode::UNAUTHORIZED, "Mật khẩu quản trị không chính xác");
+    }
+
+    let _ = clear_login_failures(&db, &client_ip, &now).await;
+    if secrets.admin_password_generated && !secrets.admin_password_claimed {
+        let _ = mark_generated_admin_password_claimed(&db, &now).await;
+    }
+
+    let jti = generate_random_secret("adm_", 12, &mut rng);
+    let meta = AdminSessionMeta {
+        jti: Some(jti.clone()),
+        email: None,
+        method: Some("password".to_string()),
+    };
+    let Ok(token) = sign_admin_session(&secrets.session_secret, ADMIN_SESSION_TTL_SEC, Some(&meta), sec)
+    else {
+        return error_json(StatusCode::INTERNAL_SERVER_ERROR, "Lỗi máy chủ nội bộ");
+    };
+    let user_agent = headers
+        .get(http::header::USER_AGENT)
+        .and_then(|v| v.to_str().ok());
+    if create_admin_session_record(
+        &db,
+        CreateAdminSessionInput {
+            session_id: &jti,
+            raw_token: &token,
+            auth_method: AdminAuthMethod::Password,
+            user_email: None,
+            ip_address: Some(&client_ip),
+            user_agent,
+            ttl_seconds: Some(ADMIN_SESSION_TTL_SEC),
+            expires_at: None,
+        },
+        ms,
+    )
+    .await
+    .is_err()
+    {
+        return error_json(StatusCode::INTERNAL_SERVER_ERROR, "Lỗi máy chủ nội bộ");
+    }
+
+    let cookie = build_session_cookie(&token, is_https, ADMIN_SESSION_TTL_SEC);
+    json_response(
+        &serde_json::json!({ "ok": true }),
+        StatusCode::OK,
+        &[("set-cookie", &cookie)],
+    )
+}
+
+#[worker::send]
+pub async fn post_logout(
+    State(state): State<AppState>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+) -> Response<Body> {
+    let (origin, is_https) = request_origin(&uri, &headers);
+    if !is_same_origin_mutation(&method, &headers, &origin) {
+        return error_json(
+            StatusCode::FORBIDDEN,
+            "Yêu cầu đăng xuất chéo nguồn bị từ chối",
+        );
+    }
+
+    if let Some(cookie_token) = read_cookie(&headers, SESSION_COOKIE) {
+        if let Ok(d1_raw) = state.env.d1() {
+            let db = D1Executor::new(d1_raw);
+            let env_cfg = state.env.runtime_env_config();
+            let now = now_iso();
+            let mut rng = fill_random_bytes;
+            if let Ok(secrets) = resolve_runtime_secrets(&db, &env_cfg, &now, &mut rng).await {
+                let decoded = pay_core::crypto::verify_admin_session_decoded(
+                    Some(&cookie_token),
+                    Some(&secrets.session_secret),
+                    now_sec(),
+                );
+                if decoded.valid {
+                    if let Some(jti) = decoded.jti {
+                        let _ = revoke_admin_session_by_session_id(&db, &jti, &now).await;
+                        let sids = [jti];
+                        let _ = delete_push_subscriptions_for_sessions(&db, &sids, &now).await;
+                        revoke_admin_realtime_sockets(&state.env, Some(&sids), None).await;
+                    }
+                }
+            }
+        }
+    }
+
+    let clear_cookie = build_session_cookie("", is_https, 0);
+    json_response(
+        &serde_json::json!({ "ok": true }),
+        StatusCode::OK,
+        &[("set-cookie", &clear_cookie)],
+    )
+}
+
+#[worker::send]
+pub async fn get_sessions(
+    State(state): State<AppState>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+) -> Response<Body> {
+    let Ok(d1_raw) = state.env.d1() else {
+        return error_json(StatusCode::INTERNAL_SERVER_ERROR, "Lỗi máy chủ nội bộ");
+    };
+    let db = D1Executor::new(d1_raw);
+    let env_cfg = state.env.runtime_env_config();
+    let now = now_iso();
+    let mut rng = fill_random_bytes;
+    let Ok(secrets) = resolve_runtime_secrets(&db, &env_cfg, &now, &mut rng).await else {
+        return error_json(StatusCode::INTERNAL_SERVER_ERROR, "Lỗi máy chủ nội bộ");
+    };
+    let (origin, _) = request_origin(&uri, &headers);
+    let auth = resolve_admin_auth(&method, &headers, &origin, &db, &state.env, &secrets, None).await;
+    if !auth.authenticated {
+        return error_json(
+            StatusCode::UNAUTHORIZED,
+            "Phiên đăng nhập hết hạn hoặc chưa xác thực",
+        );
+    }
+    match list_active_admin_sessions(&db, auth.current_session_id.as_deref(), &now).await {
+        Ok(list) => json_response(&serde_json::json!({ "data": list }), StatusCode::OK, &[]),
+        Err(_) => error_json(StatusCode::INTERNAL_SERVER_ERROR, "Lỗi máy chủ nội bộ"),
+    }
+}
+
+#[worker::send]
+pub async fn post_revoke_other_sessions(
+    State(state): State<AppState>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+) -> Response<Body> {
+    let Ok(d1_raw) = state.env.d1() else {
+        return error_json(StatusCode::INTERNAL_SERVER_ERROR, "Lỗi máy chủ nội bộ");
+    };
+    let db = D1Executor::new(d1_raw);
+    let env_cfg = state.env.runtime_env_config();
+    let now = now_iso();
+    let mut rng = fill_random_bytes;
+    let Ok(secrets) = resolve_runtime_secrets(&db, &env_cfg, &now, &mut rng).await else {
+        return error_json(StatusCode::INTERNAL_SERVER_ERROR, "Lỗi máy chủ nội bộ");
+    };
+    let (origin, _) = request_origin(&uri, &headers);
+    if !is_same_origin_mutation(&method, &headers, &origin) {
+        return error_json(StatusCode::FORBIDDEN, "Yêu cầu chéo nguồn bị từ chối");
+    }
+    let auth = resolve_admin_auth(&method, &headers, &origin, &db, &state.env, &secrets, None).await;
+    if !auth.authenticated {
+        return error_json(
+            StatusCode::UNAUTHORIZED,
+            "Phiên đăng nhập hết hạn hoặc chưa xác thực",
+        );
+    }
+    match revoke_other_admin_sessions(&db, auth.current_session_id.as_deref(), &now).await {
+        Ok(revoked) => {
+            let _ = delete_all_other_admin_push_subscriptions(
+                &db,
+                auth.current_session_id.as_deref(),
+                &now,
+            )
+            .await;
+            revoke_admin_realtime_sockets(&state.env, None, auth.current_session_id.as_deref())
+                .await;
+            json_response(
+                &serde_json::json!({ "ok": true, "revoked": revoked }),
+                StatusCode::OK,
+                &[],
+            )
+        }
+        Err(_) => error_json(StatusCode::INTERNAL_SERVER_ERROR, "Lỗi máy chủ nội bộ"),
+    }
+}
+
+#[worker::send]
+pub async fn delete_session_by_id(
+    State(state): State<AppState>,
+    Path(id_str): Path<String>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+) -> Response<Body> {
+    let Ok(d1_raw) = state.env.d1() else {
+        return error_json(StatusCode::INTERNAL_SERVER_ERROR, "Lỗi máy chủ nội bộ");
+    };
+    let db = D1Executor::new(d1_raw);
+    let env_cfg = state.env.runtime_env_config();
+    let now = now_iso();
+    let mut rng = fill_random_bytes;
+    let Ok(secrets) = resolve_runtime_secrets(&db, &env_cfg, &now, &mut rng).await else {
+        return error_json(StatusCode::INTERNAL_SERVER_ERROR, "Lỗi máy chủ nội bộ");
+    };
+    let (origin, _) = request_origin(&uri, &headers);
+    if !is_same_origin_mutation(&method, &headers, &origin) {
+        return error_json(StatusCode::FORBIDDEN, "Yêu cầu chéo nguồn bị từ chối");
+    }
+    let auth = resolve_admin_auth(&method, &headers, &origin, &db, &state.env, &secrets, None).await;
+    if !auth.authenticated {
+        return error_json(
+            StatusCode::UNAUTHORIZED,
+            "Phiên đăng nhập hết hạn hoặc chưa xác thực",
+        );
+    }
+    let Ok(id) = id_str.parse::<i64>() else {
+        return error_json(
+            StatusCode::NOT_FOUND,
+            "Không tìm thấy phiên đăng nhập hoặc đã bị thu hồi",
+        );
+    };
+    let Ok((revoked, sid_opt)) = revoke_admin_session_by_id_with_info(&db, id, &now).await else {
+        return error_json(StatusCode::INTERNAL_SERVER_ERROR, "Lỗi máy chủ nội bộ");
+    };
+    if !revoked {
+        return error_json(
+            StatusCode::NOT_FOUND,
+            "Không tìm thấy phiên đăng nhập hoặc đã bị thu hồi",
+        );
+    }
+    if let Some(sid) = sid_opt {
+        let sids = [sid];
+        let _ = delete_push_subscriptions_for_sessions(&db, &sids, &now).await;
+        revoke_admin_realtime_sockets(&state.env, Some(&sids), None).await;
+    }
+    match list_active_admin_sessions(&db, auth.current_session_id.as_deref(), &now).await {
+        Ok(list) => json_response(
+            &serde_json::json!({ "ok": true, "data": list }),
+            StatusCode::OK,
+            &[],
+        ),
+        Err(_) => error_json(StatusCode::INTERNAL_SERVER_ERROR, "Lỗi máy chủ nội bộ"),
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct ChangePasswordBody {
+    #[serde(default)]
+    current_password: Option<String>,
+    #[serde(default)]
+    new_password: Option<String>,
+}
+
+#[worker::send]
+pub async fn post_change_password(
+    State(state): State<AppState>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Body,
+) -> Response<Body> {
+    let Ok(d1_raw) = state.env.d1() else {
+        return error_json(StatusCode::INTERNAL_SERVER_ERROR, "Lỗi máy chủ nội bộ");
+    };
+    let db = D1Executor::new(d1_raw);
+    let env_cfg = state.env.runtime_env_config();
+    let now = now_iso();
+    let sec = now_sec();
+    let ms = now_ms();
+    let mut rng = fill_random_bytes;
+    let Ok(secrets) = resolve_runtime_secrets(&db, &env_cfg, &now, &mut rng).await else {
+        return error_json(StatusCode::INTERNAL_SERVER_ERROR, "Lỗi máy chủ nội bộ");
+    };
+    let (origin, is_https) = request_origin(&uri, &headers);
+    if !is_same_origin_mutation(&method, &headers, &origin) {
+        return error_json(StatusCode::FORBIDDEN, "Yêu cầu chéo nguồn bị từ chối");
+    }
+    let auth = resolve_admin_auth(&method, &headers, &origin, &db, &state.env, &secrets, None).await;
+    if !auth.authenticated {
+        return error_json(
+            StatusCode::UNAUTHORIZED,
+            "Phiên đăng nhập hết hạn hoặc chưa xác thực",
+        );
+    }
+
+    let pwd_rate_key = format!("pwd:{}", get_client_ip(&headers));
+    let Ok((allowed, retry_after)) = check_login_rate_limit(&db, &pwd_rate_key, sec, &now).await
+    else {
+        return error_json(StatusCode::INTERNAL_SERVER_ERROR, "Lỗi máy chủ nội bộ");
+    };
+    if !allowed {
+        let retry_str = retry_after.to_string();
+        return error_json_with_headers(
+            StatusCode::TOO_MANY_REQUESTS,
+            &format!(
+                "Quá nhiều yêu cầu xác thực mật khẩu sai. Vui lòng thử lại sau {retry_after} giây."
+            ),
+            &[("retry-after", &retry_str)],
+        );
+    }
+
+    let parsed = match read_bounded_json_body::<ChangePasswordBody>(&headers, body, 8 * 1024).await {
+        Ok(b) => b,
+        Err(resp) => return resp,
+    };
+    let current_password = parsed.current_password.unwrap_or_default();
+    let new_password = parsed.new_password.unwrap_or_default();
+
+    if !verify_admin_password_input(&current_password, &secrets) {
+        let _ = record_login_failure(&db, &pwd_rate_key, sec, &now).await;
+        return error_json(StatusCode::UNAUTHORIZED, "Mật khẩu hiện tại không chính xác");
+    }
+    let _ = clear_login_failures(&db, &pwd_rate_key, &now).await;
+
+    if let Err(msg) =
+        update_custom_admin_password(&db, &env_cfg, &new_password, &now, &mut rng).await
+    {
+        return error_json(StatusCode::BAD_REQUEST, &msg);
+    }
+
+    let Ok(next_secrets) = resolve_runtime_secrets(&db, &env_cfg, &now, &mut rng).await else {
+        return error_json(StatusCode::INTERNAL_SERVER_ERROR, "Lỗi máy chủ nội bộ");
+    };
+    let _ = revoke_other_admin_sessions(&db, None, &now).await;
+    let _ = delete_all_other_admin_push_subscriptions(&db, None, &now).await;
+
+    let jti = generate_random_secret("adm_", 12, &mut rng);
+    let is_google = auth.auth_method == Some(AdminAuthMethod::Google);
+    let method_str = if is_google { "google" } else { "password" };
+    let meta = AdminSessionMeta {
+        jti: Some(jti.clone()),
+        email: auth.access_email.clone(),
+        method: Some(method_str.to_string()),
+    };
+    let Ok(token) =
+        sign_admin_session(&next_secrets.session_secret, ADMIN_SESSION_TTL_SEC, Some(&meta), sec)
+    else {
+        return error_json(StatusCode::INTERNAL_SERVER_ERROR, "Lỗi máy chủ nội bộ");
+    };
+    let user_agent = headers
+        .get(http::header::USER_AGENT)
+        .and_then(|v| v.to_str().ok());
+    let _ = create_admin_session_record(
+        &db,
+        CreateAdminSessionInput {
+            session_id: &jti,
+            raw_token: &token,
+            auth_method: if is_google {
+                AdminAuthMethod::Google
+            } else {
+                AdminAuthMethod::Password
+            },
+            user_email: auth.access_email.as_deref(),
+            ip_address: Some(&get_client_ip(&headers)),
+            user_agent,
+            ttl_seconds: Some(ADMIN_SESSION_TTL_SEC),
+            expires_at: None,
+        },
+        ms,
+    )
+    .await;
+    revoke_admin_realtime_sockets(&state.env, None, Some(&jti)).await;
+
+    let cookie = build_session_cookie(&token, is_https, ADMIN_SESSION_TTL_SEC);
+    json_response(
+        &serde_json::json!({ "ok": true }),
+        StatusCode::OK,
+        &[("set-cookie", &cookie)],
+    )
+}

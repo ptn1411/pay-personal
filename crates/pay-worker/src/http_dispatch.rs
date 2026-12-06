@@ -1,0 +1,288 @@
+use async_trait::async_trait;
+use pay_core::db::{
+    epoch_ms_to_iso, get_next_scheduled_work_epoch_ms, get_transaction_summary_row,
+    validate_telegram_bot_token, DbExecutor,
+};
+use pay_core::dispatcher::{
+    build_telegram_transaction_alert_html, dispatch_webhooks_for_transaction, OutboundHttpResponse,
+    TelegramTransport, WebhookHttpTransport,
+};
+use pay_core::pipeline::PendingTxDispatch;
+use pay_core::types::{AppSettings, PaymentLinkRecord, TransactionRecord};
+use serde_json::Value;
+use wasm_bindgen::JsValue;
+use worker::{Fetch, Headers, Method, Request, RequestInit, RequestRedirect};
+
+use crate::d1::D1Executor;
+use crate::env::AppEnv;
+use crate::js_shims::{now_iso, now_ms};
+
+pub struct WorkerWebhookTransport;
+
+#[async_trait(?Send)]
+impl WebhookHttpTransport for WorkerWebhookTransport {
+    async fn send_http(
+        &self,
+        url: &str,
+        method: &str,
+        headers: &[(String, String)],
+        body: Option<&str>,
+    ) -> Result<OutboundHttpResponse, String> {
+        let req_headers = Headers::new();
+        for (k, v) in headers {
+            let _ = req_headers.set(k, v);
+        }
+        let worker_method = match method.to_ascii_uppercase().as_str() {
+            "GET" => Method::Get,
+            "PUT" => Method::Put,
+            "PATCH" => Method::Patch,
+            "DELETE" => Method::Delete,
+            _ => Method::Post,
+        };
+        let mut init = RequestInit::new();
+        init.with_method(worker_method);
+        init.with_headers(req_headers);
+        init.with_redirect(RequestRedirect::Manual);
+        if let Some(b) = body {
+            init.with_body(Some(JsValue::from_str(b)));
+        }
+
+        let req = Request::new_with_init(url, &init).map_err(|e| e.to_string())?;
+        let mut resp = Fetch::Request(req)
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        let status = resp.status_code();
+        let location = resp.headers().get("location").ok().flatten();
+        let resp_body = resp.text().await.unwrap_or_default();
+        Ok(OutboundHttpResponse {
+            status,
+            body: resp_body,
+            location,
+        })
+    }
+}
+
+pub async fn send_telegram_message(
+    bot_token: &str,
+    chat_id: &str,
+    html_text: &str,
+) -> (bool, Option<String>) {
+    let token = bot_token.trim();
+    let chat = chat_id.trim();
+    if token.is_empty() || chat.is_empty() {
+        return (false, Some("Thiếu Bot Token hoặc Chat ID".to_string()));
+    }
+    if !validate_telegram_bot_token(token) {
+        return (
+            false,
+            Some("Telegram Bot Token không đúng định dạng".to_string()),
+        );
+    }
+
+    let url = format!("https://api.telegram.org/bot{token}/sendMessage");
+    let body_str = serde_json::json!({
+        "chat_id": chat,
+        "text": html_text,
+        "parse_mode": "HTML",
+        "disable_web_page_preview": true,
+    })
+    .to_string();
+
+    let headers = Headers::new();
+    let _ = headers.set("Content-Type", "application/json");
+    let mut init = RequestInit::new();
+    init.with_method(Method::Post);
+    init.with_headers(headers);
+    init.with_body(Some(JsValue::from_str(&body_str)));
+
+    let Ok(req) = Request::new_with_init(&url, &init) else {
+        return (false, Some("Lỗi tạo request Telegram".to_string()));
+    };
+    let Ok(mut resp) = Fetch::Request(req).send().await else {
+        return (false, Some("Không thể kết nối tới Telegram API".to_string()));
+    };
+    let status = resp.status_code();
+    let text = resp.text().await.unwrap_or_default();
+    let parsed: Option<Value> = serde_json::from_str(&text).ok();
+    let tg_ok = parsed
+        .as_ref()
+        .and_then(|v| v.get("ok").and_then(|b| b.as_bool()))
+        != Some(false);
+    let desc = parsed
+        .as_ref()
+        .and_then(|v| v.get("description").and_then(|s| s.as_str()))
+        .map(ToString::to_string);
+    ((200..300).contains(&status) && tg_ok, desc)
+}
+
+pub async fn send_telegram_transaction_alert(
+    settings: &AppSettings,
+    tx: &TransactionRecord,
+) -> (bool, Option<String>) {
+    let html = build_telegram_transaction_alert_html(tx, now_ms());
+    send_telegram_message(&settings.telegram_bot_token, &settings.telegram_chat_id, &html).await
+}
+
+pub struct WorkerTelegramTransport;
+
+#[async_trait(?Send)]
+impl TelegramTransport for WorkerTelegramTransport {
+    async fn send_telegram_alert(&self, settings: &AppSettings, tx: &TransactionRecord) {
+        let _ = send_telegram_transaction_alert(settings, tx).await;
+    }
+}
+
+async fn post_do_internal(env: &AppEnv, path: &str, payload: &Value) {
+    if !env.realtime_bound() {
+        return;
+    }
+    let Ok(ns) = env.raw.durable_object("REALTIME_HUB") else {
+        return;
+    };
+    let Ok(stub) = ns.get_by_name("default") else {
+        return;
+    };
+    let headers = Headers::new();
+    let _ = headers.set("Content-Type", "application/json");
+    let mut init = RequestInit::new();
+    init.with_method(Method::Post);
+    init.with_headers(headers);
+    init.with_body(Some(JsValue::from_str(&payload.to_string())));
+    let url = format!("https://realtime-hub.internal{path}");
+    if let Ok(req) = Request::new_with_init(&url, &init) {
+        let _ = stub.fetch_with_request(req).await;
+    }
+}
+
+pub async fn broadcast_realtime_transaction(
+    env: &AppEnv,
+    tx: &TransactionRecord,
+    staff_allowed_banks: &[String],
+    staff_viewer_enabled: bool,
+) {
+    post_do_internal(
+        env,
+        "/_internal/broadcast-tx",
+        &serde_json::json!({
+            "tx": tx,
+            "staff_allowed_banks": staff_allowed_banks,
+            "staff_viewer_enabled": staff_viewer_enabled,
+        }),
+    )
+    .await;
+}
+
+pub async fn broadcast_realtime_transaction_update(env: &AppEnv, tx: &TransactionRecord) {
+    post_do_internal(
+        env,
+        "/_internal/broadcast-tx-update",
+        &serde_json::json!({ "tx": tx }),
+    )
+    .await;
+}
+
+pub async fn broadcast_realtime_payment_link(env: &AppEnv, link: &PaymentLinkRecord) {
+    post_do_internal(
+        env,
+        "/_internal/broadcast-link",
+        &serde_json::json!({ "link": link }),
+    )
+    .await;
+}
+
+pub async fn revoke_staff_realtime_sockets(env: &AppEnv) {
+    post_do_internal(
+        env,
+        "/_internal/disconnect",
+        &serde_json::json!({ "role": "staff" }),
+    )
+    .await;
+}
+
+pub async fn revoke_admin_realtime_sockets(
+    env: &AppEnv,
+    only_session_ids: Option<&[String]>,
+    except_session_id: Option<&str>,
+) {
+    post_do_internal(
+        env,
+        "/_internal/disconnect",
+        &serde_json::json!({
+            "role": "admin",
+            "only_session_ids": only_session_ids,
+            "except_session_id": except_session_id,
+        }),
+    )
+    .await;
+}
+
+pub async fn schedule_realtime_wakeup(env: &AppEnv, target_epoch_ms: i64) {
+    post_do_internal(
+        env,
+        "/_internal/schedule-alarm",
+        &serde_json::json!({ "target_epoch_ms": target_epoch_ms }),
+    )
+    .await;
+}
+
+pub async fn sync_realtime_alarm_from_db(env: &AppEnv, db: &dyn DbExecutor) {
+    if !env.realtime_bound() {
+        return;
+    }
+    if let Ok(Some(next_ms)) = get_next_scheduled_work_epoch_ms(db, &now_iso()).await {
+        schedule_realtime_wakeup(env, next_ms).await;
+    }
+}
+
+pub async fn run_pending_dispatches(env: AppEnv, dispatches: Vec<PendingTxDispatch>) {
+    let Ok(d1_raw) = env.d1() else {
+        return;
+    };
+    let db = D1Executor::new(d1_raw);
+    let transport = WorkerWebhookTransport;
+    let telegram = WorkerTelegramTransport;
+
+    for pd in dispatches {
+        if let Some(ref link) = pd.matched_link {
+            broadcast_realtime_payment_link(&env, link).await;
+        }
+        broadcast_realtime_transaction(
+            &env,
+            &pd.tx,
+            &pd.settings.staff_allowed_banks,
+            pd.settings.staff_viewer_enabled,
+        )
+        .await;
+        crate::web_push::send_push_notifications_for_transaction(
+            &db,
+            &pd.tx,
+            &pd.settings,
+            pd.allow_local,
+        )
+        .await;
+
+        let created_ids = dispatch_webhooks_for_transaction(
+            &db,
+            &transport,
+            &telegram,
+            &pd.tx,
+            &pd.settings,
+            pd.allow_local,
+            &now_ms,
+        )
+        .await
+        .unwrap_or_default();
+
+        if !created_ids.is_empty() {
+            sync_realtime_alarm_from_db(&env, &db).await;
+        }
+
+        if let Ok(Some(mut updated)) =
+            get_transaction_summary_row(&db, pd.tx.id, &epoch_ms_to_iso(now_ms())).await
+        {
+            updated.deliveries = Some(Vec::new());
+            broadcast_realtime_transaction_update(&env, &updated).await;
+        }
+    }
+}

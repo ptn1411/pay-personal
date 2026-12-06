@@ -1,0 +1,885 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Pay Personal — Bảng Doanh thu 7 ngày</title>
+<style>
+:root {
+  color-scheme: light;
+  --bg: var(--color-background-primary, #f8fafc);
+  --surface: var(--color-background-secondary, #ffffff);
+  --surface-alt: var(--color-background-tertiary, #f1f5f9);
+  --text: var(--color-text-primary, #0f172a);
+  --text-muted: var(--color-text-secondary, #475569);
+  --text-subtle: var(--color-text-tertiary, #64748b);
+  --border: var(--color-border-primary, #e2e8f0);
+  --border-strong: var(--color-border-secondary, #cbd5e1);
+  --accent: #059669;
+  --accent-strong: #047857;
+  --accent-soft: #ecfdf5;
+  --blue: #1d4ed8;
+  --blue-soft: #eff6ff;
+  --danger: #dc2626;
+  --danger-soft: #fef2f2;
+  --warn: #d97706;
+  --warn-soft: #fffbeb;
+  --navy: #0b1426;
+  --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+  --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --bg: var(--color-background-primary, #0b1426);
+  --surface: var(--color-background-secondary, #111c33);
+  --surface-alt: var(--color-background-tertiary, #172542);
+  --text: var(--color-text-primary, #f8fafc);
+  --text-muted: var(--color-text-secondary, #cbd5e1);
+  --text-subtle: var(--color-text-tertiary, #94a3b8);
+  --border: var(--color-border-primary, #223254);
+  --border-strong: var(--color-border-secondary, #334770);
+  --accent: #10b981;
+  --accent-strong: #34d399;
+  --accent-soft: rgba(16, 185, 129, 0.14);
+  --blue: #60a5fa;
+  --blue-soft: rgba(59, 130, 246, 0.16);
+  --danger: #f87171;
+  --danger-soft: rgba(248, 113, 113, 0.15);
+  --warn: #fbbf24;
+  --warn-soft: rgba(251, 191, 36, 0.15);
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    color-scheme: dark;
+    --bg: var(--color-background-primary, #0b1426);
+    --surface: var(--color-background-secondary, #111c33);
+    --surface-alt: var(--color-background-tertiary, #172542);
+    --text: var(--color-text-primary, #f8fafc);
+    --text-muted: var(--color-text-secondary, #cbd5e1);
+    --text-subtle: var(--color-text-tertiary, #94a3b8);
+    --border: var(--color-border-primary, #223254);
+    --border-strong: var(--color-border-secondary, #334770);
+    --accent: #10b981;
+    --accent-strong: #34d399;
+    --accent-soft: rgba(16, 185, 129, 0.14);
+    --blue: #60a5fa;
+    --blue-soft: rgba(59, 130, 246, 0.16);
+    --danger: #f87171;
+    --danger-soft: rgba(248, 113, 113, 0.15);
+    --warn: #fbbf24;
+    --warn-soft: rgba(251, 191, 36, 0.15);
+  }
+}
+* { box-sizing: border-box; }
+html, body {
+  margin: 0;
+  padding: 0;
+  background: var(--bg);
+  color: var(--text);
+  font-family: var(--font-sans);
+  font-size: 13.5px;
+  line-height: 1.45;
+  -webkit-font-smoothing: antialiased;
+}
+.app-shell {
+  padding: 12px;
+  max-width: 820px;
+  margin: 0 auto;
+}
+.card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 14px;
+}
+.row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.num {
+  font-variant-numeric: tabular-nums;
+}
+.mono {
+  font-family: var(--font-mono);
+}
+.badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 600;
+  border: 1px solid var(--border);
+  background: var(--surface-alt);
+  color: var(--text-muted);
+}
+.badge.ok { background: var(--accent-soft); color: var(--accent-strong); border-color: transparent; }
+.badge.warn { background: var(--warn-soft); color: var(--warn); border-color: transparent; }
+.badge.err { background: var(--danger-soft); color: var(--danger); border-color: transparent; }
+.badge.info { background: var(--blue-soft); color: var(--blue); border-color: transparent; }
+.btn {
+  appearance: none;
+  border: 1px solid var(--border-strong);
+  background: var(--surface);
+  color: var(--text);
+  border-radius: 8px;
+  padding: 7px 12px;
+  font-size: 12.5px;
+  font-weight: 600;
+  font-family: inherit;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  transition: background-color 0.14s ease, border-color 0.14s ease, opacity 0.14s ease;
+}
+.btn:hover:not(:disabled) { background: var(--surface-alt); }
+.btn:disabled { opacity: 0.52; cursor: not-allowed; }
+.btn.primary {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #ffffff;
+}
+.btn.primary:hover:not(:disabled) {
+  background: var(--accent-strong);
+  border-color: var(--accent-strong);
+}
+.btn.blue {
+  background: var(--blue);
+  border-color: var(--blue);
+  color: #ffffff;
+}
+.btn.sm {
+  padding: 4px 9px;
+  font-size: 11.5px;
+  border-radius: 7px;
+}
+.btn.active {
+  background: var(--navy);
+  border-color: var(--navy);
+  color: #ffffff;
+}
+:root[data-theme="dark"] .btn.active {
+  background: var(--blue);
+  border-color: var(--blue);
+  color: #ffffff;
+}
+.input, .textarea {
+  width: 100%;
+  background: var(--bg);
+  color: var(--text);
+  border: 1px solid var(--border-strong);
+  border-radius: 8px;
+  padding: 7px 10px;
+  font-size: 13px;
+  font-family: inherit;
+  outline: none;
+}
+.input:focus, .textarea:focus { border-color: var(--blue); }
+.input:disabled, .textarea:disabled { opacity: 0.6; cursor: not-allowed; }
+.muted { color: var(--text-muted); }
+.subtle { color: var(--text-subtle); }
+.status-msg {
+  margin-top: 8px;
+  font-size: 12px;
+  padding: 7px 10px;
+  border-radius: 8px;
+  background: var(--surface-alt);
+  border: 1px solid var(--border);
+  color: var(--text-muted);
+}
+.status-msg.ok { background: var(--accent-soft); color: var(--accent-strong); border-color: transparent; }
+.status-msg.err { background: var(--danger-soft); color: var(--danger); border-color: transparent; }
+.empty-box {
+  padding: 22px 14px;
+  text-align: center;
+  color: var(--text-muted);
+  border: 1px dashed var(--border-strong);
+  border-radius: 10px;
+  background: var(--surface-alt);
+}
+
+.kpi-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; }
+@media (max-width: 640px) { .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+.kpi-card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 11px 12px;
+}
+.kpi-label { font-size: 11.5px; color: var(--text-subtle); }
+.kpi-val { font-size: 17px; font-weight: 800; margin-top: 3px; letter-spacing: -0.02em; }
+.kpi-val.credit { color: var(--accent-strong); }
+.kpi-val.debit { color: var(--danger); }
+.section-card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 12px 14px;
+  margin-top: 10px;
+}
+.section-title { font-size: 13px; font-weight: 700; margin-bottom: 10px; }
+.chart-wrap {
+  display: grid;
+  grid-template-columns: repeat(7, minmax(0, 1fr));
+  gap: 8px;
+  align-items: end;
+  height: 132px;
+  padding-top: 8px;
+}
+.bar-col { display: flex; flex-direction: column; align-items: center; gap: 5px; height: 100%; justify-content: flex-end; }
+.bar-pair { display: flex; align-items: flex-end; gap: 3px; width: 100%; justify-content: center; height: 96px; }
+.bar {
+  width: 11px;
+  min-height: 3px;
+  border-radius: 4px 4px 0 0;
+  transition: height 0.2s ease;
+}
+.bar.credit { background: var(--accent); }
+.bar.debit { background: var(--danger); opacity: 0.85; }
+.bar-day { font-size: 10.5px; color: var(--text-subtle); }
+.pills { display: flex; flex-wrap: wrap; gap: 8px; }
+.acc-pill {
+  padding: 7px 11px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--surface-alt);
+  display: inline-flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 155px;
+}
+.toolbar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 10px; }
+.filter-group { display: flex; flex-wrap: wrap; gap: 6px; }
+.search-group { display: flex; gap: 6px; flex: 1; max-width: 280px; min-width: 170px; }
+.table-wrap { overflow-x: auto; }
+table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+th { text-align: left; font-size: 11.5px; color: var(--text-subtle); font-weight: 600; padding: 7px 8px; border-bottom: 1px solid var(--border); white-space: nowrap; }
+td { padding: 8px; border-bottom: 1px solid var(--border); vertical-align: middle; }
+tr:last-child td { border-bottom: none; }
+.amt-in { color: var(--accent-strong); font-weight: 700; white-space: nowrap; }
+.amt-out { color: var(--danger); font-weight: 700; white-space: nowrap; }
+</style>
+</head>
+<body>
+<div id="app" class="app-shell"></div>
+<script>
+(function () {
+  var APP_NAME = "pay-personal-dashboard";
+  var rpcId = 1;
+  var pending = new Map();
+  var hostReady = false;
+  var hostCapabilities = {};
+  var inIframe = false;
+  try { inIframe = !!(window.parent && window.parent !== window); } catch (e) { inIframe = false; }
+
+  var listeners = { input: [], result: [], context: [] };
+
+  function postToHost(msg) {
+    if (inIframe) {
+      window.parent.postMessage(msg, '*');
+    }
+  }
+
+  function applyHostContext(ctx) {
+    if (!ctx || typeof ctx !== 'object') return;
+    if (ctx.theme === 'dark' || ctx.theme === 'light') {
+      document.documentElement.setAttribute('data-theme', ctx.theme);
+      document.documentElement.style.colorScheme = ctx.theme;
+    }
+    var vars = ctx.styles && ctx.styles.variables;
+    if (vars && typeof vars === 'object') {
+      Object.keys(vars).forEach(function (key) {
+        if (key.indexOf('--') === 0 && vars[key] != null) {
+          document.documentElement.style.setProperty(key, String(vars[key]));
+        }
+      });
+    }
+    listeners.context.forEach(function (fn) { try { fn(ctx); } catch (e) {} });
+  }
+
+  function extractStructured(raw) {
+    if (!raw || typeof raw !== 'object') return null;
+    if (raw.structuredContent && typeof raw.structuredContent === 'object') {
+      return raw.structuredContent;
+    }
+    if (raw.result && raw.result.structuredContent && typeof raw.result.structuredContent === 'object') {
+      return raw.result.structuredContent;
+    }
+    if (Array.isArray(raw.content)) {
+      for (var i = 0; i < raw.content.length; i++) {
+        var blk = raw.content[i];
+        if (blk && blk.type === 'text' && typeof blk.text === 'string') {
+          try {
+            var parsed = JSON.parse(blk.text);
+            if (parsed && typeof parsed === 'object') return parsed;
+          } catch (e) {}
+        }
+      }
+    }
+    return raw;
+  }
+
+  function extractErrorText(res) {
+    if (!res || typeof res !== 'object') return 'Lỗi thực thi công cụ';
+    if (res.structuredContent && typeof res.structuredContent.error === 'string') {
+      return res.structuredContent.error;
+    }
+    if (Array.isArray(res.content) && res.content[0] && typeof res.content[0].text === 'string') {
+      return res.content[0].text;
+    }
+    return 'Lỗi thực thi công cụ';
+  }
+
+  function sendRpc(method, params, timeoutMs) {
+    return new Promise(function (resolve, reject) {
+      if (!inIframe) {
+        reject(new Error('Không có host iframe'));
+        return;
+      }
+      var id = rpcId++;
+      var timer = setTimeout(function () {
+        pending.delete(id);
+        reject(new Error('Hết thời gian phản hồi: ' + method));
+      }, timeoutMs || 18000);
+      pending.set(id, { resolve: resolve, reject: reject, timer: timer });
+      postToHost({ jsonrpc: '2.0', id: id, method: method, params: params || {} });
+    });
+  }
+
+  window.addEventListener('message', function (ev) {
+    var msg = ev.data;
+    if (!msg || typeof msg !== 'object' || msg.jsonrpc !== '2.0') return;
+    if (msg.id !== undefined && pending.has(msg.id) && ('result' in msg || 'error' in msg)) {
+      var entry = pending.get(msg.id);
+      pending.delete(msg.id);
+      clearTimeout(entry.timer);
+      if (msg.error) {
+        entry.reject(new Error(msg.error.message || 'JSON-RPC error'));
+      } else {
+        entry.resolve(msg.result);
+      }
+      return;
+    }
+    if (typeof msg.method !== 'string') return;
+    if (msg.method === 'ping' && msg.id !== undefined) {
+      postToHost({ jsonrpc: '2.0', id: msg.id, result: {} });
+      return;
+    }
+    if (msg.method === 'ui/notifications/host-context-changed') {
+      applyHostContext(msg.params);
+      return;
+    }
+    if (msg.method === 'ui/notifications/tool-input') {
+      var args = msg.params && (msg.params.arguments !== undefined ? msg.params.arguments : msg.params);
+      listeners.input.forEach(function (fn) { try { fn(args || {}); } catch (e) {} });
+      return;
+    }
+    if (msg.method === 'ui/notifications/tool-result') {
+      var rawRes = msg.params;
+      var isErr = !!(rawRes && (rawRes.isError || (rawRes.result && rawRes.result.isError)));
+      var payload = isErr
+        ? { ok: false, error: extractErrorText(rawRes && rawRes.result ? rawRes.result : rawRes), __isError: true }
+        : extractStructured(rawRes);
+      if (payload) {
+        if (payload.ok === false && typeof payload.error === 'string') payload.__isError = true;
+        listeners.result.forEach(function (fn) { try { fn(payload, rawRes); } catch (e) {} });
+      }
+    }
+  });
+
+  function notifySize() {
+    var root = document.documentElement;
+    var body = document.body;
+    var width = Math.ceil((body && body.scrollWidth) || root.scrollWidth || 320);
+    var height = Math.ceil((body && body.scrollHeight) || root.scrollHeight || 200);
+    postToHost({
+      jsonrpc: '2.0',
+      method: 'ui/notifications/size-changed',
+      params: { width: width, height: height }
+    });
+    if (window.openai && typeof window.openai.notifyIntrinsicHeight === 'function') {
+      try { window.openai.notifyIntrinsicHeight(height); } catch (e) {}
+    }
+  }
+
+  if (typeof ResizeObserver === 'function') {
+    var rafPending = false;
+    var lastH = 0;
+    var lastW = 0;
+    var ro = new ResizeObserver(function () {
+      if (rafPending) return;
+      rafPending = true;
+      requestAnimationFrame(function () {
+        rafPending = false;
+        var w = Math.ceil(document.documentElement.scrollWidth || 0);
+        var h = Math.ceil(document.body ? document.body.scrollHeight : document.documentElement.scrollHeight);
+        if (Math.abs(h - lastH) > 1 || Math.abs(w - lastW) > 1) {
+          lastH = h;
+          lastW = w;
+          notifySize();
+        }
+      });
+    });
+    if (document.body) ro.observe(document.body);
+    ro.observe(document.documentElement);
+  }
+
+  async function callTool(name, args) {
+    if (hostReady || !window.openai || typeof window.openai.callTool !== 'function') {
+      try {
+        var res = await sendRpc('tools/call', { name: name, arguments: args || {} }, 20000);
+        if (res && res.isError) throw new Error(extractErrorText(res));
+        return extractStructured(res);
+      } catch (err) {
+        if (window.openai && typeof window.openai.callTool === 'function') {
+          var oaRes = await window.openai.callTool(name, args || {});
+          if (oaRes && oaRes.isError) throw new Error(extractErrorText(oaRes));
+          return extractStructured(oaRes);
+        }
+        throw err;
+      }
+    }
+    var legacyRes = await window.openai.callTool(name, args || {});
+    if (legacyRes && legacyRes.isError) throw new Error(extractErrorText(legacyRes));
+    return extractStructured(legacyRes);
+  }
+
+  async function openLink(url) {
+    if (!url || !/^https?:\/\//i.test(url)) return;
+    if (hostReady || !window.openai || typeof window.openai.openExternal !== 'function') {
+      try {
+        await sendRpc('ui/open-link', { url: url }, 4000);
+        return;
+      } catch (e) {}
+    }
+    if (window.openai && typeof window.openai.openExternal === 'function') {
+      window.openai.openExternal({ href: url });
+      return;
+    }
+    window.open(url, '_blank', 'noopener,noreferrer');
+  }
+
+  function el(tag, props, children) {
+    var node = document.createElement(tag);
+    if (props && typeof props === 'object') {
+      Object.keys(props).forEach(function (k) {
+        var v = props[k];
+        if (v === undefined || v === null) return;
+        if (k === 'text') node.textContent = String(v);
+        else if (k === 'id') { node.id = String(v); node.setAttribute('id', String(v)); }
+        else if (k === 'className') node.className = String(v);
+        else if (k === 'style' && typeof v === 'object') {
+          Object.keys(v).forEach(function (sk) {
+            if (sk.indexOf('--') === 0 && typeof node.style.setProperty === 'function') {
+              node.style.setProperty(sk, String(v[sk]));
+            } else {
+              node.style[sk] = v[sk];
+            }
+          });
+        }
+        else if (k === 'dataset' && typeof v === 'object') {
+          Object.keys(v).forEach(function (dk) { node.dataset[dk] = String(v[dk]); });
+        } else if (k.indexOf('on') === 0 && typeof v === 'function') {
+          node.addEventListener(k.slice(2).toLowerCase(), v);
+        } else if (k === 'disabled' || k === 'checked' || k === 'readOnly' || k === 'value' || k === 'placeholder' || k === 'type' || k === 'title' || k === 'alt') {
+          node[k] = v;
+        } else {
+          node.setAttribute(k, String(v));
+        }
+      });
+    }
+    if (Array.isArray(children)) {
+      children.forEach(function (c) {
+        if (c === null || c === undefined || c === false) return;
+        node.appendChild(typeof c === 'string' || typeof c === 'number' ? document.createTextNode(String(c)) : c);
+      });
+    }
+    return node;
+  }
+
+  function fmtVnd(amount) {
+    var num = Number(amount || 0);
+    if (!Number.isFinite(num)) return '0 đ';
+    return new Intl.NumberFormat('vi-VN').format(Math.round(num)) + ' đ';
+  }
+
+  function fmtTime(iso) {
+    if (!iso) return '—';
+    var d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return String(iso).slice(0, 16);
+    return new Intl.DateTimeFormat('vi-VN', {
+      hour: '2-digit', minute: '2-digit', day: '2-digit', month: '2-digit'
+    }).format(d);
+  }
+
+  function copyText(text, btn) {
+    if (!text) return;
+    var done = function () {
+      if (!btn) return;
+      var orig = btn.textContent;
+      btn.textContent = 'Đã chép';
+      setTimeout(function () { btn.textContent = orig; }, 1400);
+    };
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+      navigator.clipboard.writeText(String(text)).then(done).catch(function () {
+        fallbackCopy(String(text));
+        done();
+      });
+    } else {
+      fallbackCopy(String(text));
+      done();
+    }
+  }
+
+  function fallbackCopy(val) {
+    var ta = document.createElement('textarea');
+    ta.value = val;
+    ta.style.position = 'fixed';
+    ta.style.opacity = '0';
+    document.body.appendChild(ta);
+    ta.focus();
+    ta.select();
+    try { document.execCommand('copy'); } catch (e) {}
+    document.body.removeChild(ta);
+  }
+
+  function dispatchToolOutput(rawOut) {
+    if (!rawOut) return;
+    var isErr = !!(rawOut && (rawOut.isError || (rawOut.result && rawOut.result.isError)));
+    var out = isErr
+      ? { ok: false, error: extractErrorText(rawOut.result ? rawOut.result : rawOut), __isError: true }
+      : extractStructured(rawOut);
+    if (out) {
+      if (out.ok === false && typeof out.error === 'string') out.__isError = true;
+      listeners.result.forEach(function (fn) { try { fn(out, rawOut); } catch (e) {} });
+    }
+  }
+
+  function init() {
+    if (window.openai) {
+      if (window.openai.theme) applyHostContext({ theme: window.openai.theme });
+      if (window.openai.toolInput) {
+        listeners.input.forEach(function (fn) { try { fn(window.openai.toolInput); } catch (e) {} });
+      }
+      if (window.openai.toolOutput) {
+        dispatchToolOutput(window.openai.toolOutput);
+      }
+      window.addEventListener('openai:set_globals', function () {
+        if (!window.openai) return;
+        if (window.openai.theme) applyHostContext({ theme: window.openai.theme });
+        if (window.openai.toolOutput) {
+          dispatchToolOutput(window.openai.toolOutput);
+        }
+      });
+    }
+
+    if (inIframe) {
+      sendRpc('ui/initialize', {
+        protocolVersion: '2025-03-26',
+        appInfo: { name: APP_NAME, version: '1.0.0' },
+        appCapabilities: {}
+      }, 6000).then(function (res) {
+        hostReady = true;
+        hostCapabilities = (res && res.hostCapabilities) || {};
+        if (res && res.hostContext) applyHostContext(res.hostContext);
+        postToHost({ jsonrpc: '2.0', method: 'ui/notifications/initialized', params: {} });
+        notifySize();
+      }).catch(function () {
+        notifySize();
+      });
+    } else {
+      notifySize();
+    }
+  }
+
+  window.McpAppBridge = {
+    callTool: callTool,
+    openLink: openLink,
+    notifySize: notifySize,
+    el: el,
+    fmtVnd: fmtVnd,
+    fmtTime: fmtTime,
+    copyText: copyText,
+    onToolInput: function (fn) { listeners.input.push(fn); },
+    onToolResult: function (fn) { listeners.result.push(fn); },
+    onHostContext: function (fn) { listeners.context.push(fn); },
+    getHostCapabilities: function () { return hostCapabilities; },
+    init: init
+  };
+})();
+
+(function () {
+  var B = window.McpAppBridge;
+  var el = B.el;
+
+  var state = {
+    today_credit: 0,
+    today_debit: 0,
+    today_count: 0,
+    webhook_success_rate: 100,
+    daily_series: [],
+    account_summaries: [],
+    transactions: [],
+    hasSummary: false,
+    filterType: 'all',
+    search: '',
+    loading: false,
+    error: ''
+  };
+
+  function applyPayload(data) {
+    if (!data || typeof data !== 'object') return;
+    if (data.__isError || (data.ok === false && typeof data.error === 'string')) {
+      state.error = String(data.error || 'Không tải được dữ liệu');
+      return;
+    }
+    state.error = '';
+
+    if (typeof data.today_credit === 'number') {
+      state.hasSummary = true;
+      state.today_credit = data.today_credit;
+      state.today_debit = Number(data.today_debit || 0);
+      state.today_count = Number(data.today_count || 0);
+      state.webhook_success_rate = Number(data.webhook_success_rate ?? 100);
+      if (Array.isArray(data.daily_series)) state.daily_series = data.daily_series;
+      if (Array.isArray(data.account_summaries)) state.account_summaries = data.account_summaries;
+      if (Array.isArray(data.recent_transactions)) state.transactions = data.recent_transactions;
+    }
+
+    if (Array.isArray(data.data)) {
+      state.transactions = data.data;
+    }
+  }
+
+  async function refreshAll() {
+    if (state.loading) return;
+    state.loading = true;
+    state.error = '';
+    render();
+    try {
+      var sumRes = await B.callTool('get_dashboard_summary', {});
+      applyPayload(sumRes);
+      if (state.filterType !== 'all' || state.search.trim()) {
+        await queryTransactions();
+      }
+    } catch (err) {
+      state.error = err && err.message ? err.message : 'Không thể làm mới dữ liệu';
+    } finally {
+      state.loading = false;
+      render();
+      B.notifySize();
+    }
+  }
+
+  async function queryTransactions() {
+    state.loading = true;
+    state.error = '';
+    render();
+    try {
+      var args = { limit: 20 };
+      if (state.filterType === 'credit' || state.filterType === 'debit') args.type = state.filterType;
+      if (state.search.trim()) args.search = state.search.trim();
+      var res = await B.callTool('list_transactions', args);
+      applyPayload(res);
+    } catch (err) {
+      state.error = err && err.message ? err.message : 'Không thể lọc giao dịch';
+    } finally {
+      state.loading = false;
+      render();
+      B.notifySize();
+    }
+  }
+
+  function filteredLocalTransactions() {
+    var q = state.search.trim().toLowerCase();
+    return state.transactions.filter(function (tx) {
+      if (state.filterType !== 'all' && tx.transaction_type !== state.filterType) return false;
+      if (!q) return true;
+      var hay = [tx.order_id, tx.description, tx.bank_code, tx.reference_code, tx.sender_name].join(' ').toLowerCase();
+      return hay.indexOf(q) !== -1;
+    });
+  }
+
+  function renderChart() {
+    var series = state.daily_series.slice(-7);
+    if (series.length === 0) {
+      return el('div', { className: 'subtle', text: 'Chưa có chuỗi dữ liệu 7 ngày.' });
+    }
+    var maxVal = 1;
+    series.forEach(function (d) {
+      maxVal = Math.max(maxVal, Number(d.credit || 0), Number(d.debit || 0));
+    });
+    return el('div', {}, [
+      el('div', { className: 'row', style: { marginBottom: '4px' } }, [
+        el('span', { className: 'section-title', style: { marginBottom: '0' }, text: 'Dòng tiền 7 ngày gần nhất' }),
+        el('div', { className: 'row', style: { gap: '10px', fontSize: '11.5px' } }, [
+          el('span', { className: 'badge ok', text: 'Tiền vào' }),
+          el('span', { className: 'badge err', text: 'Tiền ra' })
+        ])
+      ]),
+      el('div', { className: 'chart-wrap' }, series.map(function (d) {
+        var cH = d.credit > 0 ? Math.max(6, Math.round((Number(d.credit) / maxVal) * 90)) : 3;
+        var dH = d.debit > 0 ? Math.max(6, Math.round((Number(d.debit) / maxVal) * 90)) : 3;
+        var dayLabel = String(d.date || '').slice(5).split('-').reverse().join('/');
+        return el('div', {
+          className: 'bar-col',
+          title: (d.date || '') + ' · Thu ' + B.fmtVnd(d.credit) + ' · Chi ' + B.fmtVnd(d.debit)
+        }, [
+          el('div', { className: 'bar-pair' }, [
+            el('div', { className: 'bar credit', style: { height: cH + 'px' } }),
+            el('div', { className: 'bar debit', style: { height: dH + 'px' } })
+          ]),
+          el('div', { className: 'bar-day num', text: dayLabel })
+        ]);
+      }))
+    ]);
+  }
+
+  function render() {
+    var root = document.getElementById('app');
+    root.textContent = '';
+
+    var header = el('div', { className: 'row', style: { marginBottom: '10px' } }, [
+      el('div', {}, [
+        el('div', { style: { fontSize: '15px', fontWeight: '800' }, text: 'Pay Personal — Tổng quan Dòng tiền' }),
+        el('div', { className: 'subtle', style: { fontSize: '11.5px' }, text: 'Theo dõi thu chi hôm nay & biến động số dư' })
+      ]),
+      el('button', {
+        type: 'button',
+        className: 'btn primary sm',
+        disabled: state.loading,
+        text: state.loading ? 'Đang tải...' : 'Làm mới',
+        onClick: refreshAll
+      })
+    ]);
+
+    var kpis = el('div', { className: 'kpi-grid' }, [
+      el('div', { className: 'kpi-card' }, [
+        el('div', { className: 'kpi-label', text: 'Thu hôm nay' }),
+        el('div', { className: 'kpi-val credit num', text: B.fmtVnd(state.today_credit) })
+      ]),
+      el('div', { className: 'kpi-card' }, [
+        el('div', { className: 'kpi-label', text: 'Chi hôm nay' }),
+        el('div', { className: 'kpi-val debit num', text: B.fmtVnd(state.today_debit) })
+      ]),
+      el('div', { className: 'kpi-card' }, [
+        el('div', { className: 'kpi-label', text: 'Giao dịch hôm nay' }),
+        el('div', { className: 'kpi-val num', text: String(state.today_count) })
+      ]),
+      el('div', { className: 'kpi-card' }, [
+        el('div', { className: 'kpi-label', text: 'Tỷ lệ Webhook' }),
+        el('div', { className: 'kpi-val num', text: Math.round(state.webhook_success_rate) + '%' })
+      ])
+    ]);
+
+    var chartSec = state.daily_series.length > 0
+      ? el('div', { className: 'section-card' }, [renderChart()])
+      : null;
+
+    var accSec = state.account_summaries.length > 0
+      ? el('div', { className: 'section-card' }, [
+          el('div', { className: 'section-title', text: 'Số dư tài khoản ngân hàng' }),
+          el('div', { className: 'pills' }, state.account_summaries.map(function (acc) {
+            return el('div', { className: 'acc-pill' }, [
+              el('div', { className: 'row', style: { gap: '6px' } }, [
+                el('strong', { text: acc.bank_code || acc.bank_name }),
+                el('span', { className: 'subtle mono', style: { fontSize: '11px' }, text: acc.account_number || '' })
+              ]),
+              el('div', { className: 'num', style: { fontWeight: '700', color: 'var(--accent-strong)' }, text: acc.latest_balance !== null && acc.latest_balance !== undefined ? B.fmtVnd(acc.latest_balance) : 'Chưa có số dư' }),
+              el('div', { className: 'subtle', style: { fontSize: '11px' }, text: 'Hôm nay: ' + (acc.today_count || 0) + ' GD' })
+            ]);
+          }))
+        ])
+      : null;
+
+    var searchInput = el('input', {
+      type: 'text',
+      className: 'input',
+      value: state.search,
+      placeholder: 'Tìm mã đơn, nội dung...',
+      onInput: function (e) { state.search = e.target.value; },
+      onKeydown: function (e) { if (e.key === 'Enter') queryTransactions(); }
+    });
+
+    var rows = filteredLocalTransactions();
+    var txTable = el('div', { className: 'section-card' }, [
+      el('div', { className: 'toolbar' }, [
+        el('div', { className: 'filter-group' }, [
+          { id: 'all', label: 'Tất cả' },
+          { id: 'credit', label: 'Tiền vào' },
+          { id: 'debit', label: 'Tiền ra' }
+        ].map(function (f) {
+          return el('button', {
+            type: 'button',
+            className: 'btn sm' + (state.filterType === f.id ? ' active' : ''),
+            text: f.label,
+            onClick: function () {
+              state.filterType = f.id;
+              queryTransactions();
+            }
+          });
+        })),
+        el('div', { className: 'search-group' }, [
+          searchInput,
+          el('button', {
+            type: 'button',
+            className: 'btn sm',
+            text: 'Lọc',
+            onClick: queryTransactions
+          })
+        ])
+      ]),
+      rows.length === 0
+        ? el('div', { className: 'empty-box', text: 'Không có giao dịch nào phù hợp.' })
+        : el('div', { className: 'table-wrap' }, [
+            el('table', {}, [
+              el('thead', {}, [
+                el('tr', {}, [
+                  el('th', { text: 'Thời gian' }),
+                  el('th', { text: 'Ngân hàng' }),
+                  el('th', { text: 'Mã đơn / Nội dung' }),
+                  el('th', { text: 'Số tiền' })
+                ])
+              ]),
+              el('tbody', {}, rows.slice(0, 20).map(function (tx) {
+                var isDebit = tx.transaction_type === 'debit';
+                return el('tr', {}, [
+                  el('td', { className: 'subtle num', style: { whiteSpace: 'nowrap' }, text: B.fmtTime(tx.transaction_date || tx.created_at) }),
+                  el('td', {}, [el('span', { className: 'badge', text: tx.bank_code || 'BANK' })]),
+                  el('td', {}, [
+                    tx.order_id ? el('span', { className: 'badge info mono', style: { marginRight: '6px' }, text: tx.order_id }) : null,
+                    el('span', { text: tx.description || tx.sender_name || '—' })
+                  ]),
+                  el('td', { className: (isDebit ? 'amt-out' : 'amt-in') + ' num', text: (isDebit ? '-' : '+') + B.fmtVnd(tx.amount) })
+                ]);
+              }))
+            ])
+          ])
+    ]);
+
+    root.appendChild(header);
+    root.appendChild(kpis);
+    if (chartSec) root.appendChild(chartSec);
+    if (accSec) root.appendChild(accSec);
+    root.appendChild(txTable);
+    if (state.error) root.appendChild(el('div', { className: 'status-msg err', text: state.error }));
+  }
+
+  B.onToolResult(function (payload) {
+    applyPayload(payload);
+    render();
+    B.notifySize();
+  });
+
+  render();
+  B.init();
+})();
+</script>
+</body>
+</html>

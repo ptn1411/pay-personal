@@ -1,9 +1,14 @@
 {
   "$schema": "node_modules/wrangler/config-schema.json",
   "name": "pay-personal",
-  "main": "src/worker/index.ts",
+  "main": "crates/pay-worker/build/worker/shim.mjs",
   "compatibility_date": "2026-04-01",
   "compatibility_flags": ["nodejs_compat"],
+  "build": {
+    "command": "worker-build --release",
+    "cwd": "crates/pay-worker",
+    "watch_dir": ["crates/pay-core/src", "crates/pay-worker/src"]
+  },
   "placement": {
     "mode": "smart"
   },
@@ -28,7 +33,17 @@
     "directory": "./dist/client",
     "binding": "ASSETS",
     "not_found_handling": "single-page-application",
-    "run_worker_first": ["/api/*", "/userapi/*", "/mcp", "/mcp/*", "/.well-known/*", "/oauth/*", "/openapi.json", "/img", "/qr.png"]
+    "run_worker_first": [
+      "/api/*",
+      "/userapi/*",
+      "/mcp",
+      "/mcp/*",
+      "/.well-known/*",
+      "/oauth/*",
+      "/openapi.json",
+      "/img",
+      "/qr.png"
+    ]
   },
   "d1_databases": [
     {
@@ -53,5 +68,67 @@
   "vars": {
     "APP_TITLE": "Pay Personal",
     "ALLOW_LOCAL_WEBHOOKS": "false"
+  },
+  "env": {
+    "staging": {
+      "name": "pay-personal-rust-staging",
+      "ai": {
+        "binding": "AI"
+      },
+      "durable_objects": {
+        "bindings": [
+          {
+            "name": "REALTIME_HUB",
+            "class_name": "RealtimeHub"
+          }
+        ]
+      },
+      "migrations": [
+        {
+          "tag": "v1",
+          "new_sqlite_classes": ["RealtimeHub"]
+        }
+      ],
+      "assets": {
+        "directory": "./dist/client",
+        "binding": "ASSETS",
+        "not_found_handling": "single-page-application",
+        "run_worker_first": [
+          "/api/*",
+          "/userapi/*",
+          "/mcp",
+          "/mcp/*",
+          "/.well-known/*",
+          "/oauth/*",
+          "/openapi.json",
+          "/img",
+          "/qr.png"
+        ]
+      },
+      "d1_databases": [
+        {
+          "binding": "DB",
+          "database_name": "pay-personal-db",
+          "migrations_dir": "./migrations"
+        }
+      ],
+      "triggers": {
+        "crons": ["*/2 * * * *"]
+      },
+      "observability": {
+        "enabled": true,
+        "logs": {
+          "enabled": true,
+          "invocation_logs": true
+        },
+        "traces": {
+          "enabled": true
+        }
+      },
+      "vars": {
+        "APP_TITLE": "Pay Personal (Rust Staging)",
+        "ALLOW_LOCAL_WEBHOOKS": "false"
+      }
+    }
   }
 }

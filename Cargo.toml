@@ -1,0 +1,15 @@
+[workspace]
+resolver = "2"
+members = ["crates/pay-core", "crates/pay-worker"]
+
+[workspace.package]
+version = "1.3.7"
+edition = "2021"
+license = "MIT"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

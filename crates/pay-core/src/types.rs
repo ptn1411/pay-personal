@@ -1,0 +1,988 @@
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TransactionDirection {
+    Credit,
+    Debit,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WebhookPayloadFormat {
+    Sepay,
+    Standard,
+    Custom,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WebhookAuthType {
+    Hmac,
+    ApiKey,
+    Bearer,
+    None,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum InboundChannel {
+    Email,
+    Webhook,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ParsedTransactionResult {
+    pub is_transaction: bool,
+    pub bank_code: String,
+    pub bank_name: String,
+    pub amount: i64,
+    pub transaction_type: TransactionDirection,
+    pub order_id: Option<String>,
+    pub reference_code: Option<String>,
+    pub account_number: Option<String>,
+    pub sender_name: Option<String>,
+    pub sender_account: Option<String>,
+    pub sender_bank: Option<String>,
+    pub transaction_date: Option<String>,
+    pub balance_after: Option<i64>,
+    pub description: Option<String>,
+    pub raw_fields: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ForwardConfirmationResult {
+    pub is_confirmation: bool,
+    pub requested_by: Option<String>,
+    pub confirmation_code: Option<String>,
+    pub confirmation_link: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WebhookDeliveryRecord {
+    pub id: i64,
+    pub transaction_id: Option<i64>,
+    pub webhook_id: i64,
+    pub webhook_name: String,
+    pub url: String,
+    pub payload_json: String,
+    pub request_headers_json: Option<String>,
+    pub status: String,
+    pub response_code: Option<i64>,
+    pub response_body: Option<String>,
+    pub response_time_ms: Option<i64>,
+    pub error_code: Option<String>,
+    pub error_message: Option<String>,
+    pub attempt_number: i64,
+    pub next_attempt_at: String,
+    pub last_attempt_at: Option<String>,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TransactionRecord {
+    pub id: i64,
+    pub order_id: Option<String>,
+    pub reference_code: Option<String>,
+    pub amount: i64,
+    pub bank_code: String,
+    pub bank_name: String,
+    pub account_number: Option<String>,
+    pub sender_name: Option<String>,
+    pub transaction_type: TransactionDirection,
+    pub transaction_date: String,
+    pub description: Option<String>,
+    pub balance_after: Option<i64>,
+    pub source: String,
+    pub webhook_status: String,
+    pub raw_data: Option<String>,
+    pub created_at: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub deliveries: Option<Vec<WebhookDeliveryRecord>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BankAccountRecord {
+    pub id: i64,
+    pub bank_code: String,
+    pub bank_bin: String,
+    pub bank_name: String,
+    pub account_number: String,
+    pub account_holder: String,
+    pub default_prefix: String,
+    pub is_default: bool,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PaymentLinkStatus {
+    Pending,
+    Underpaid,
+    Paid,
+    Overpaid,
+    Expired,
+    Cancelled,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OrderLineItem {
+    pub name: String,
+    pub qty: i64,
+    pub price: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PaymentLinkRecord {
+    pub id: i64,
+    pub slug: String,
+    pub order_code: String,
+    pub title: String,
+    pub customer_name: Option<String>,
+    pub expected_amount: i64,
+    pub paid_amount: i64,
+    pub discount: i64,
+    pub items: Vec<OrderLineItem>,
+    pub status: PaymentLinkStatus,
+    pub bank_code: String,
+    pub bank_bin: String,
+    pub bank_name: String,
+    pub account_number: String,
+    pub account_holder: String,
+    pub matched_tx_id: Option<i64>,
+    pub expires_at: Option<String>,
+    pub paid_at: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PublicLegalFeatures {
+    pub ai_enabled: bool,
+    pub ai_custom_provider: bool,
+    pub telegram_enabled: bool,
+    pub google_auth_enabled: bool,
+    pub mcp_enabled: bool,
+    pub turnstile_enabled: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PublicLegalInfo {
+    pub app_title: String,
+    pub shop_name: String,
+    pub shop_tax_id: String,
+    pub shop_address: String,
+    pub shop_phone: String,
+    pub shop_email: String,
+    pub shop_refund_policy: String,
+    pub checkout_tax_note: String,
+    pub policy_version: String,
+    pub features: PublicLegalFeatures,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum QrStudioTemplate {
+    Sepay,
+    Standee,
+    Compact,
+    Qronly,
+    Halftone,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum HalftoneDitherMethod {
+    Floyd,
+    Atkinson,
+    Bayer,
+    Threshold,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum HalftoneColorMode {
+    Custom,
+    Bank,
+    Photo,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HalftonePreset {
+    pub preset_id: String,
+    pub name: String,
+    pub grid_w: u32,
+    pub dither: HalftoneDitherMethod,
+    pub contrast: f64,
+    pub brightness: f64,
+    pub color_mode: HalftoneColorMode,
+    pub fg: String,
+    pub bg: String,
+    pub bits_pack: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rgb_pack: Option<String>,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BillSeqMode {
+    DateRandom,
+    Counter,
+    Random,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CatalogItem {
+    pub id: String,
+    pub name: String,
+    pub price: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sku: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub category: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unit: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CatalogMappingPreset {
+    Auto,
+    Woocommerce,
+    Shopify,
+    Airtable,
+    Sheets,
+    Custom,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CatalogFieldMapping {
+    pub preset: CatalogMappingPreset,
+    pub items_path: String,
+    pub name_path: String,
+    pub price_path: String,
+    pub sku_path: String,
+    pub category_path: String,
+    pub unit_path: String,
+    pub price_multiplier: f64,
+}
+
+impl Default for CatalogFieldMapping {
+    fn default() -> Self {
+        Self {
+            preset: CatalogMappingPreset::Auto,
+            items_path: String::new(),
+            name_path: String::new(),
+            price_path: String::new(),
+            sku_path: String::new(),
+            category_path: String::new(),
+            unit_path: String::new(),
+            price_multiplier: 1.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReceiptTemplateId {
+    ClassicThermal,
+    ModernCard,
+    TicketStub,
+    VintageStamp,
+    LuxuryFrame,
+    MinimalNordic,
+    BoldStreet,
+    CorporateInvoice,
+    PastelRibbon,
+    DarkVip,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ReceiptFontStyle {
+    Sans,
+    Mono,
+    Serif,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ReceiptDividerStyle {
+    Dashed,
+    Dotted,
+    Solid,
+    Double,
+    Ornament,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ReceiptHeaderAlign {
+    Auto,
+    Center,
+    Left,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ReceiptDividerSetting {
+    Auto,
+    Dashed,
+    Dotted,
+    Solid,
+    Double,
+    Ornament,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ReceiptLogoShape {
+    Rounded,
+    Circle,
+    Square,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReceiptStyleConfig {
+    pub template: ReceiptTemplateId,
+    pub accent_color: String,
+    pub font_style: ReceiptFontStyle,
+    pub header_align: ReceiptHeaderAlign,
+    pub divider_style: ReceiptDividerSetting,
+    pub show_logo: bool,
+    pub logo_shape: ReceiptLogoShape,
+    pub logo_size: u32,
+    pub custom_tagline: String,
+    pub stamp_label: String,
+}
+
+impl Default for ReceiptStyleConfig {
+    fn default() -> Self {
+        Self {
+            template: ReceiptTemplateId::ClassicThermal,
+            accent_color: "#1d4ed8".to_string(),
+            font_style: ReceiptFontStyle::Sans,
+            header_align: ReceiptHeaderAlign::Auto,
+            divider_style: ReceiptDividerSetting::Auto,
+            show_logo: true,
+            logo_shape: ReceiptLogoShape::Rounded,
+            logo_size: 56,
+            custom_tagline: String::new(),
+            stamp_label: String::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AdminAuthMethod {
+    Password,
+    Google,
+    CfAccess,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AdminPasswordSource {
+    Env,
+    Custom,
+    Generated,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum McpToolGroupId {
+    Ledger,
+    PosQr,
+    Studio,
+    Ops,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AiProviderMode {
+    WorkersAi,
+    OpenaiCompatible,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdminSessionRecord {
+    pub id: i64,
+    pub session_id: String,
+    pub auth_method: AdminAuthMethod,
+    pub user_email: Option<String>,
+    pub ip_address: Option<String>,
+    pub user_agent: Option<String>,
+    pub created_at: String,
+    pub last_used_at: String,
+    pub expires_at: String,
+    pub is_current: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AppSettings {
+    pub ingest_api_key: String,
+    pub ingest_hmac_secret: String,
+    pub order_prefixes: Vec<String>,
+    pub strict_email_whitelist: bool,
+    pub allowed_email_senders: Vec<String>,
+    pub telegram_bot_token: String,
+    pub telegram_chat_id: String,
+    pub telegram_enabled: bool,
+    pub ai_fallback_enabled: bool,
+    pub ai_model: String,
+    pub ai_provider: AiProviderMode,
+    pub ai_custom_base_url: String,
+    pub ai_custom_api_key: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ai_custom_has_key: Option<bool>,
+    pub ai_custom_text_model: String,
+    pub ai_custom_vision_model: String,
+    pub ai_workers_fallback: bool,
+    pub staff_viewer_enabled: bool,
+    pub staff_viewer_token: String,
+    pub staff_allowed_banks: Vec<String>,
+    pub shop_name: String,
+    pub shop_phone: String,
+    pub shop_address: String,
+    pub shop_email: String,
+    pub shop_tax_id: String,
+    pub shop_refund_policy: String,
+    pub checkout_tax_note: String,
+    pub public_mask_customer_name: bool,
+    pub receipt_footer: String,
+    pub qr_subtitle: String,
+    pub qr_preset_tags: Vec<String>,
+    pub bill_prefix: String,
+    pub bill_seq_mode: BillSeqMode,
+    pub bill_next_seq: i64,
+    pub catalog_api_url: String,
+    pub catalog_api_key: String,
+    pub catalog_mapping: CatalogFieldMapping,
+    pub catalog_preset_items: Vec<CatalogItem>,
+    pub receipt_logo: String,
+    pub receipt_style: ReceiptStyleConfig,
+    pub halftone_presets: Vec<HalftonePreset>,
+    pub mcp_enabled: bool,
+    pub mcp_allow_write: bool,
+    pub mcp_api_key: String,
+    pub mcp_disabled_groups: Vec<McpToolGroupId>,
+    pub google_auth_enabled: bool,
+    pub google_client_id: String,
+    pub admin_allowed_emails: Vec<String>,
+    pub inbound_email_address: String,
+    pub email_backup_forward_to: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EdgeCapabilities {
+    pub ai_bound: bool,
+    pub realtime_bound: bool,
+    pub turnstile_configured: bool,
+    pub access_configured: bool,
+    pub google_tts_configured: bool,
+    pub smart_placement: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InboundEventRecord {
+    pub id: i64,
+    pub channel: String,
+    pub external_event_id: String,
+    pub status: String,
+    pub sender: Option<String>,
+    pub recipient: Option<String>,
+    pub subject: Option<String>,
+    pub preview: Option<String>,
+    pub payload_json: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub has_body: Option<bool>,
+    pub error_message: Option<String>,
+    pub transaction_id: Option<i64>,
+    pub received_at: String,
+    pub processed_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WebhookFilterType {
+    Credit,
+    Debit,
+    Both,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WebhookRule {
+    pub id: i64,
+    pub name: String,
+    pub url: String,
+    pub http_method: String,
+    pub payload_format: WebhookPayloadFormat,
+    pub auth_type: WebhookAuthType,
+    pub secret_key: Option<String>,
+    pub api_key: Option<String>,
+    pub extra_headers: Option<String>,
+    pub custom_template: Option<String>,
+    pub filter_type: WebhookFilterType,
+    pub filter_banks: Vec<String>,
+    pub filter_account: Option<String>,
+    pub code_prefixes: Vec<String>,
+    pub only_with_code: bool,
+    pub min_amount: i64,
+    pub require_sepay_ack: bool,
+    pub is_active: bool,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccountBalanceSummary {
+    pub bank_code: String,
+    pub bank_name: String,
+    pub account_number: String,
+    pub account_holder: Option<String>,
+    pub latest_balance: Option<i64>,
+    pub today_credit: i64,
+    pub today_debit: i64,
+    pub today_count: i64,
+    pub last_tx_at: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PublicPaymentCheckout {
+    pub slug: String,
+    pub order_code: String,
+    pub title: String,
+    pub customer_name: Option<String>,
+    pub expected_amount: i64,
+    pub paid_amount: i64,
+    pub remaining_amount: i64,
+    pub discount: i64,
+    pub items: Vec<OrderLineItem>,
+    pub status: PaymentLinkStatus,
+    pub bank_code: String,
+    pub bank_bin: String,
+    pub bank_name: String,
+    pub account_number: String,
+    pub account_holder: String,
+    pub expires_at: Option<String>,
+    pub paid_at: Option<String>,
+    pub app_title: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shop_phone: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shop_address: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shop_email: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shop_tax_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shop_refund_policy: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub checkout_tax_note: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub receipt_footer: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub receipt_logo: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub receipt_style: Option<ReceiptStyleConfig>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PublicPaymentLinkRealtimeSnapshot {
+    pub slug: String,
+    pub order_code: String,
+    pub status: PaymentLinkStatus,
+    pub expected_amount: i64,
+    pub paid_amount: i64,
+    pub remaining_amount: i64,
+    pub paid_at: Option<String>,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DailySeriesPoint {
+    pub date: String,
+    pub credit: i64,
+    pub debit: i64,
+    pub count: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DashboardSummary {
+    pub today_credit: i64,
+    pub today_debit: i64,
+    pub today_count: i64,
+    pub total_count: i64,
+    pub webhook_success_count: i64,
+    pub webhook_failed_count: i64,
+    pub webhook_success_rate: i64,
+    pub active_webhooks_count: i64,
+    pub daily_series: Vec<DailySeriesPoint>,
+    pub pending_confirmations: Vec<InboundEventRecord>,
+    pub recent_transactions: Vec<TransactionRecord>,
+    pub account_summaries: Vec<AccountBalanceSummary>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IngestOutcomeStatus {
+    Processed,
+    Duplicate,
+    Skipped,
+    ForwardConfirmation,
+    RejectedSpoof,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct IngestOutcome {
+    pub status: IngestOutcomeStatus,
+    pub message: String,
+    pub duplicate: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub event_id: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub transaction: Option<TransactionRecord>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parsed: Option<ParsedTransactionResult>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub batch_count: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub processed_count: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub duplicate_count: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub results: Option<Vec<IngestOutcome>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReceiptVerificationVerdict {
+    MatchedLedger,
+    PendingUnverified,
+    AccountMismatch,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ReceiptVerificationExtracted {
+    pub amount: Option<i64>,
+    pub bank_code: Option<String>,
+    pub recipient_account: Option<String>,
+    pub transfer_content: Option<String>,
+    pub reference_code: Option<String>,
+    pub transfer_time: Option<String>,
+    pub confidence: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReceiptVerificationMatchedAccount {
+    pub id: i64,
+    pub bank_code: String,
+    pub bank_name: String,
+    pub account_number: String,
+    pub account_holder: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReceiptVerificationMatchedTransaction {
+    pub id: String,
+    pub bank_code: String,
+    pub account_number: String,
+    pub amount: i64,
+    pub order_id: Option<String>,
+    pub content: String,
+    pub transaction_date: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ReceiptVerificationResult {
+    pub verdict: ReceiptVerificationVerdict,
+    pub verdict_label: String,
+    pub advisory_only: bool,
+    pub auto_credited: bool,
+    pub model_used: String,
+    pub extracted: ReceiptVerificationExtracted,
+    pub matched_account: Option<ReceiptVerificationMatchedAccount>,
+    pub matched_transaction: Option<ReceiptVerificationMatchedTransaction>,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScannedMenuItem {
+    pub name: String,
+    pub price: i64,
+    pub category: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScannedMenuResult {
+    pub model_used: String,
+    pub items: Vec<ScannedMenuItem>,
+    pub lines_text: String,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SystemVersionSource {
+    GithubRelease,
+    GithubPackageJson,
+    Fallback,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SystemVersionStatus {
+    pub current_version: String,
+    pub latest_version: String,
+    pub update_available: bool,
+    pub upstream_repo: String,
+    pub release_url: String,
+    pub release_name: Option<String>,
+    pub release_notes: Option<String>,
+    pub published_at: Option<String>,
+    pub checked_at: String,
+    pub cached: bool,
+    pub source: SystemVersionSource,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub check_error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CatalogInspectionResult {
+    pub items: Vec<CatalogItem>,
+    pub count: usize,
+    pub detected_array_paths: Vec<String>,
+    pub sample_keys: Vec<String>,
+    pub raw_sample: Vec<serde_json::Map<String, serde_json::Value>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MergedCatalogResult {
+    pub items: Vec<CatalogItem>,
+    pub remote_count: usize,
+    pub preset_count: usize,
+    pub api_configured: bool,
+    pub catalog_mapping: CatalogFieldMapping,
+    pub source_error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CatalogAiPromptTemplate {
+    pub id: String,
+    pub title: String,
+    pub subtitle: String,
+    pub prompt: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub script: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum OpenApiScope {
+    #[serde(rename = "events:stream")]
+    EventsStream,
+    #[serde(rename = "transactions:read")]
+    TransactionsRead,
+    #[serde(rename = "links:read")]
+    LinksRead,
+    #[serde(rename = "links:write")]
+    LinksWrite,
+}
+
+impl OpenApiScope {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::EventsStream => "events:stream",
+            Self::TransactionsRead => "transactions:read",
+            Self::LinksRead => "links:read",
+            Self::LinksWrite => "links:write",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim() {
+            "events:stream" => Some(Self::EventsStream),
+            "transactions:read" => Some(Self::TransactionsRead),
+            "links:read" => Some(Self::LinksRead),
+            "links:write" => Some(Self::LinksWrite),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OpenApiKeyRecord {
+    pub id: i64,
+    pub name: String,
+    pub key_prefix: String,
+    pub scopes: Vec<OpenApiScope>,
+    pub allowed_banks: Vec<String>,
+    pub order_prefixes: Vec<String>,
+    pub allowed_origins: Vec<String>,
+    pub allow_sensitive: bool,
+    pub is_active: bool,
+    pub online_sockets: usize,
+    pub last_used_at: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OpenApiKeysMeta {
+    pub total_online_sockets: usize,
+    pub latest_event_id: i64,
+    pub stream_url: String,
+    pub openapi_url: String,
+    pub docs_url: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OpenApiKeyFilterConfig {
+    pub id: i64,
+    pub name: String,
+    pub scopes: Vec<OpenApiScope>,
+    pub allowed_banks: Vec<String>,
+    pub order_prefixes: Vec<String>,
+    pub allowed_origins: Vec<String>,
+    pub allow_sensitive: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OpenApiErrorResponse {
+    pub error: String,
+    pub code: String,
+    pub status: u16,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retry_after: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OpenApiTransaction {
+    pub id: i64,
+    pub bank_code: String,
+    pub bank_name: String,
+    pub account_number: Option<String>,
+    pub amount: i64,
+    pub currency: String,
+    pub transaction_type: TransactionDirection,
+    pub order_code: Option<String>,
+    pub reference_code: Option<String>,
+    pub sender_name: Option<String>,
+    pub description: String,
+    pub transaction_date: String,
+    pub created_at: String,
+    pub balance_after: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OpenApiPaymentLink {
+    pub slug: String,
+    pub order_code: String,
+    pub title: String,
+    pub customer_name: Option<String>,
+    pub expected_amount: i64,
+    pub paid_amount: i64,
+    pub remaining_amount: i64,
+    pub discount: i64,
+    pub status: PaymentLinkStatus,
+    pub bank_code: String,
+    pub bank_bin: String,
+    pub bank_name: String,
+    pub account_number: String,
+    pub account_holder: String,
+    pub checkout_url: String,
+    pub qr_image_url: String,
+    pub vietqr_payload: String,
+    pub matched_tx_id: Option<i64>,
+    pub expires_at: Option<String>,
+    pub paid_at: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OpenApiPaymentLinkSnapshot {
+    pub slug: String,
+    pub order_code: String,
+    pub status: PaymentLinkStatus,
+    pub expected_amount: i64,
+    pub paid_amount: i64,
+    pub remaining_amount: i64,
+    pub bank_code: String,
+    pub paid_at: Option<String>,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OpenApiBankAccount {
+    pub id: i64,
+    pub bank_code: String,
+    pub bank_bin: String,
+    pub bank_name: String,
+    pub account_number: String,
+    pub account_holder: String,
+    pub default_prefix: String,
+    pub is_default: bool,
+    pub qr_image_url: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OpenApiEventEnvelope {
+    pub event_id: i64,
+    #[serde(rename = "type")]
+    pub event_type: String,
+    pub test: bool,
+    pub timestamp: String,
+    pub data: serde_json::Value,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TokenEndpointAuthMethod {
+    None,
+    ClientSecretPost,
+    ClientSecretBasic,
+}
+
+impl TokenEndpointAuthMethod {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::ClientSecretPost => "client_secret_post",
+            Self::ClientSecretBasic => "client_secret_basic",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "none" => Some(Self::None),
+            "client_secret_post" => Some(Self::ClientSecretPost),
+            "client_secret_basic" => Some(Self::ClientSecretBasic),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpOauthClientRecord {
+    pub client_id: String,
+    pub client_name: String,
+    pub redirect_uris: Vec<String>,
+    pub token_endpoint_auth_method: TokenEndpointAuthMethod,
+    pub active_tokens: i64,
+    pub last_used_at: Option<String>,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpOauthSessionRecord {
+    pub id: i64,
+    pub client_id: String,
+    pub client_name: String,
+    pub scope: String,
+    pub created_at: String,
+    pub expires_at: String,
+    pub last_used_at: Option<String>,
+}

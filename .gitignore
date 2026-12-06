@@ -18,3 +18,7 @@ output/
 *.log
 .DS_Store
 Thumbs.db
+
+# Rust & worker-build artifacts
+target/
+build/

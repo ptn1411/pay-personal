@@ -1,0 +1,230 @@
+use crate::banks::find_bank;
+use crate::parser::{extract_order_id, is_explicit_non_transaction_notice};
+use crate::types::{ParsedTransactionResult, TransactionDirection};
+use regex_lite::Regex;
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+use std::sync::OnceLock;
+
+pub const DEFAULT_AI_MODEL: &str = "@cf/meta/llama-3.1-8b-instruct-fp8";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AiClassifierProviderUsed {
+    OpenaiCompatible,
+    WorkersAi,
+    WorkersAiFallback,
+    None,
+}
+
+impl AiClassifierProviderUsed {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::OpenaiCompatible => "openai_compatible",
+            Self::WorkersAi => "workers_ai",
+            Self::WorkersAiFallback => "workers_ai_fallback",
+            Self::None => "none",
+        }
+    }
+}
+
+pub fn should_invoke_ai_fallback(
+    regex_result: &ParsedTransactionResult,
+    subject: &str,
+    text: &str,
+) -> bool {
+    let clean_text = text.trim();
+    if clean_text.is_empty() {
+        return false;
+    }
+    if is_explicit_non_transaction_notice(subject, clean_text) {
+        return false;
+    }
+
+    static SIGNED_NUM_RE: OnceLock<Regex> = OnceLock::new();
+    static COMPLETED_VERB_AMT_RE: OnceLock<Regex> = OnceLock::new();
+    let signed_re = SIGNED_NUM_RE.get_or_init(|| Regex::new(r"[+-]\s*[0-9]").unwrap());
+    let verb_re = COMPLETED_VERB_AMT_RE.get_or_init(|| {
+        Regex::new(
+            r"(?i)(?:(?:vừa|vua|đã|da)\s+nhận(?:\s+được|\s+duoc)?|nhận\s+tiền\s+thành\s+công|nhan\s+tien\s+thanh\s+cong|thanh\s+toán\s+thành\s+công|thanh\s+toan\s+thanh\s+cong|chuyển\s+tiền\s+thành\s+công|chuyen\s+tien\s+thanh\s+cong|giao\s+dịch\s+thành\s+công|giao\s+dich\s+thanh\s+cong)\s*:?\s*[+-]?\s*[0-9]",
+        )
+        .unwrap()
+    });
+
+    let has_structural_anchor = regex_result.balance_after.is_some()
+        || signed_re.is_match(clean_text)
+        || (regex_result.bank_code != "OTHER"
+            && (regex_result.account_number.is_some()
+                || regex_result.reference_code.is_some()
+                || verb_re.is_match(clean_text)));
+
+    if regex_result.is_transaction && has_structural_anchor {
+        return false;
+    }
+    if regex_result.is_transaction {
+        return true;
+    }
+
+    static CURRENCY_UNIT_RE: OnceLock<Regex> = OnceLock::new();
+    static PAYMENT_CUE_RE: OnceLock<Regex> = OnceLock::new();
+    let cur_re = CURRENCY_UNIT_RE
+        .get_or_init(|| Regex::new(r"(?i)\d[\d.,]*\s*(?:vnđ|vnd|k|đ|₫|d)").unwrap());
+    let has_currency_cue = cur_re.find_iter(clean_text).any(|m| {
+        let next = clean_text[m.end()..].chars().next();
+        next.is_none_or(|c| !c.is_ascii_alphanumeric() && c != '_')
+    });
+    if has_currency_cue {
+        return true;
+    }
+
+    let pay_re = PAYMENT_CUE_RE.get_or_init(|| {
+        Regex::new(
+            r"(?i)(?:nhận|nhan|chuyển|chuyen|thanh toán|thanh toan|nạp|nap|tiền|tien|số dư|so du|thu hộ|thu ho|giao dịch|giao dich|balance|credit|debit)",
+        )
+        .unwrap()
+    });
+    pay_re.is_match(clean_text)
+}
+
+pub fn build_classifier_prompts(sender: &str, subject: &str, text: &str) -> (String, String) {
+    let system_prompt = [
+        "You are a strict Vietnamese banking & e-wallet notification classifier.",
+        "Decide whether a notification represents an ACTUAL COMPLETED balance change (money received or money spent/transferred).",
+        "Return ONLY a JSON object with keys:",
+        r#"{"is_transaction":boolean,"transaction_type":"credit"|"debit","amount":number,"bank_code":string|null,"bank_name":string|null,"account_number":string|null,"order_id":string|null,"reference_code":string|null,"sender_name":string|null,"description":string|null,"reason":string}"#,
+        "Rules:",
+        "- Mark is_transaction=false for bill-due reminders (hóa đơn đến kỳ, chưa thanh toán, chạm để thanh toán), payment requests (yêu cầu chuyển tiền), promos/cashback/card ads (tặng quà, hoàn X% tối đa ...đ/tháng, hoàn tiền lên đến, ưu đãi, xài/mở thẻ Visa Debit nhận ưu đãi, khám phá ngay), OTP, or failed/cancelled transactions.",
+        r#"- Only mark is_transaction=true when money actually entered ("credit") or left ("debit") an account/wallet."#,
+        r#"- "amount" must be a positive integer in VND (no dots/commas)."#,
+    ]
+    .join("\n");
+
+    let clean_sender = if sender.trim().is_empty() {
+        "Unknown"
+    } else {
+        sender
+    };
+    let head_text: String = text.chars().take(1400).collect();
+    let mut lines = vec![format!("Sender: {clean_sender}")];
+    if !subject.is_empty() {
+        lines.push(format!("Subject: {subject}"));
+    }
+    lines.push(format!("Message: {head_text}"));
+    (system_prompt, lines.join("\n"))
+}
+
+pub struct AppliedClassifierOutput {
+    pub result: ParsedTransactionResult,
+    pub used_ai: bool,
+    pub ai_reason: Option<String>,
+}
+
+fn opt_non_empty_str(map: &Map<String, Value>, key: &str) -> Option<String> {
+    map.get(key)
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+}
+
+pub fn apply_classified_payload(
+    data: &Map<String, Value>,
+    text: &str,
+    custom_prefixes: &[String],
+    fallback: &ParsedTransactionResult,
+) -> Option<AppliedClassifierOutput> {
+    let is_tx = data.get("is_transaction")?.as_bool()?;
+    let ai_reason = data
+        .get("reason")
+        .and_then(|v| v.as_str())
+        .map(|s| s.chars().take(180).collect::<String>());
+
+    if !is_tx {
+        let mut res = fallback.clone();
+        res.is_transaction = false;
+        res.amount = 0;
+        res.order_id = None;
+        return Some(AppliedClassifierOutput {
+            result: res,
+            used_ai: true,
+            ai_reason,
+        });
+    }
+
+    let raw_amt = match data.get("amount") {
+        Some(Value::Number(n)) => n.as_f64().unwrap_or(0.0),
+        Some(Value::String(s)) => s.trim().parse::<f64>().unwrap_or(0.0),
+        _ => 0.0,
+    };
+    let numeric_amt = if raw_amt.is_finite() {
+        raw_amt.round() as i64
+    } else {
+        0
+    };
+    if numeric_amt <= 0 {
+        let mut res = fallback.clone();
+        res.is_transaction = false;
+        res.amount = 0;
+        return Some(AppliedClassifierOutput {
+            result: res,
+            used_ai: true,
+            ai_reason,
+        });
+    }
+
+    let direction = match data.get("transaction_type").and_then(|v| v.as_str()) {
+        Some("debit") => TransactionDirection::Debit,
+        _ => TransactionDirection::Credit,
+    };
+
+    let raw_bank_code = opt_non_empty_str(data, "bank_code");
+    let raw_bank_name = opt_non_empty_str(data, "bank_name");
+    let bank_hint = raw_bank_code
+        .as_deref()
+        .or(raw_bank_name.as_deref())
+        .unwrap_or(&fallback.bank_code);
+    let bank = find_bank(Some(bank_hint));
+
+    let desc = opt_non_empty_str(data, "description")
+        .or_else(|| fallback.description.clone())
+        .unwrap_or_else(|| {
+            text.split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .chars()
+                .take(240)
+                .collect()
+        });
+
+    let raw_order_id = opt_non_empty_str(data, "order_id");
+    let order_probe = if desc.is_empty() { text } else { desc.as_str() };
+    let resolved_order_id =
+        extract_order_id(Some(order_probe), custom_prefixes, raw_order_id.as_deref());
+
+    let mut res = fallback.clone();
+    res.is_transaction = true;
+    res.amount = numeric_amt;
+    res.transaction_type = direction;
+    res.bank_code = bank
+        .map(|b| b.code.to_string())
+        .or_else(|| raw_bank_code.map(|c| c.to_uppercase()))
+        .unwrap_or_else(|| fallback.bank_code.clone());
+    res.bank_name = bank
+        .map(|b| b.short_name.to_string())
+        .or(raw_bank_name)
+        .unwrap_or_else(|| fallback.bank_name.clone());
+    res.account_number =
+        opt_non_empty_str(data, "account_number").or_else(|| fallback.account_number.clone());
+    res.sender_name =
+        opt_non_empty_str(data, "sender_name").or_else(|| fallback.sender_name.clone());
+    res.reference_code =
+        opt_non_empty_str(data, "reference_code").or_else(|| fallback.reference_code.clone());
+    res.order_id = resolved_order_id;
+    res.description = Some(desc);
+
+    Some(AppliedClassifierOutput {
+        result: res,
+        used_ai: true,
+        ai_reason,
+    })
+}
