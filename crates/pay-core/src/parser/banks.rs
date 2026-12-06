@@ -326,7 +326,7 @@ pub fn parse_acb_email(
     }
 
     // ACB SMS / App Push header:
-    // "ACB: TK 26420041(VND) + 360,000 luc 11:27 06/12/2026. So du 32,784,325. GD: ..."
+    // "ACB: TK 10203040(VND) + 250,000 luc 09:15 03/12/2026. So du 15,250,000. GD: ..."
     static SMS_HDR_RE: OnceLock<Regex> = OnceLock::new();
     let sms_hdr_caps = SMS_HDR_RE
         .get_or_init(|| {

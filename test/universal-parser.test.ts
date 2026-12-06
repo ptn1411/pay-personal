@@ -29,15 +29,15 @@ describe('Universal Notification Parser Engine', () => {
   it('adapts Android MacroDroid, SMS, Telegram, Email, Webhook, and extensible custom sources', () => {
     const android = adaptInputSource({
       message:
-        'APP: ACB ONE\nTITLE: Biến động số dư\nBIG: ACB: TK 26420041(VND) + 360,000 luc 11:27 06/12/2026. So du 32,784,325. GD: AUTO9A4FEE\nTEXT: [not_text]',
+        'APP: ACB ONE\nTITLE: Biến động số dư\nBIG: ACB: TK 10203040(VND) + 250,000 luc 09:15 03/12/2026. So du 15,250,000. GD: AUTO1A2B3C\nTEXT: [not_text]',
     });
     expect(android.source).toBe('android_notification');
     expect(android.sender).toBe('ACB ONE');
-    expect(android.normalizedText).toContain('+ 360,000');
+    expect(android.normalizedText).toContain('+ 250,000');
 
     const sms = adaptInputSource({
       sms_from: 'ACB',
-      sms_body: 'ACB: TK 26420041(VND) + 360,000 luc 20:40 05/12/2026. So du 30,934,325. GD: DH100',
+      sms_body: 'ACB: TK 10203040(VND) + 250,000 luc 18:30 02/12/2026. So du 15,000,000. GD: DH100',
     });
     expect(sms.source).toBe('sms');
     expect(sms.sender).toBe('ACB');
@@ -60,10 +60,10 @@ describe('Universal Notification Parser Engine', () => {
     const email = adaptInputSource({
       from: 'mailalert@acb.com.vn',
       subject: 'Bien dong so du',
-      html: '<p>Tai khoan <b>26420041</b> +50,000 VND</p>',
+      html: '<p>Tai khoan <b>10203040</b> +50,000 VND</p>',
     });
     expect(email.source).toBe('email');
-    expect(email.normalizedText).toContain('26420041 +50,000 VND');
+    expect(email.normalizedText).toContain('10203040 +50,000 VND');
 
     const custom = adaptInputSource({ source: 'zalo_oa', sender: 'ZaloOA', message: '+100,000VND' });
     expect(custom.source).toBe('zalo_oa');
@@ -117,7 +117,7 @@ describe('Universal Notification Parser Engine', () => {
     const res1 = runUniversalParserEngine({
       payload: {
         message:
-          'ACB: TK 26420041(VND) + 360,000 luc 11:27 06/12/2026. So du 32,784,325. GD: CONG TY CO PHAN DICH VU DI DONG TRUC TUYEN CK, 160482132664-01638996391-AUTO9A4FEE',
+          'ACB: TK 10203040(VND) + 250,000 luc 09:15 03/12/2026. So du 15,250,000. GD: CONG TY CO PHAN CONG NGHE PHAN MEM MAU VIET CK, 990011223344-09001112223-AUTO1A2B3C',
       },
       source: 'sms',
       ownerId: 'owner_a',
@@ -127,19 +127,19 @@ describe('Universal Notification Parser Engine', () => {
     expect(res1.matched).toBe(true);
     expect(res1.validation.valid).toBe(true);
     expect(res1.normalized).toEqual({
-      amount: 360000,
+      amount: 250000,
       currency: 'VND',
       direction: 'IN',
       transactionId: null,
-      account: '26420041',
-      description: 'CONG TY CO PHAN DICH VU DI DONG TRUC TUYEN CK, 160482132664-01638996391-AUTO9A4FEE',
-      balance: 32784325,
-      occurredAt: '2026-12-06T11:27:00+07:00',
+      account: '10203040',
+      description: 'CONG TY CO PHAN CONG NGHE PHAN MEM MAU VIET CK, 990011223344-09001112223-AUTO1A2B3C',
+      balance: 15250000,
+      occurredAt: '2026-12-03T09:15:00+07:00',
       source: 'sms',
       rawMessage:
-        'ACB: TK 26420041(VND) + 360,000 luc 11:27 06/12/2026. So du 32,784,325. GD: CONG TY CO PHAN DICH VU DI DONG TRUC TUYEN CK, 160482132664-01638996391-AUTO9A4FEE',
+        'ACB: TK 10203040(VND) + 250,000 luc 09:15 03/12/2026. So du 15,250,000. GD: CONG TY CO PHAN CONG NGHE PHAN MEM MAU VIET CK, 990011223344-09001112223-AUTO1A2B3C',
     });
-    expect(res1.order_id).toBe('AUTO9A4FEE');
+    expect(res1.order_id).toBe('AUTO1A2B3C');
 
     // Builder mode test
     const builderPreset = UNIVERSAL_PARSER_PRESETS.find((p) => p.mode === 'builder')!;
@@ -240,13 +240,13 @@ describe('Universal Notification Parser Engine', () => {
 
     // Date & number normalizer sanity
     expect(parseFlexibleAmount('+ 1.500.000 đ').amount).toBe(1500000);
-    expect(parseFlexibleDateTime('11:27 06/12/2026')).toBe('2026-12-06T11:27:00+07:00');
-    expect(parseFlexibleDateTime('051226-20:40:24')).toBe('2026-12-05T20:40:24+07:00');
+    expect(parseFlexibleDateTime('09:15 03/12/2026')).toBe('2026-12-03T09:15:00+07:00');
+    expect(parseFlexibleDateTime('021226-18:30:45')).toBe('2026-12-02T18:30:45+07:00');
   });
 
   it('generates safe AI analysis prompts and parses markdown/JSON/regex replies from AI', () => {
     const prompt = buildAiRuleGeneratorPrompt({
-      sampleText: 'ACB: TK 26420041(VND) + 360,000 luc 11:27 06/12/2026',
+      sampleText: 'ACB: TK 10203040(VND) + 250,000 luc 09:15 03/12/2026',
       source: 'android_notification',
       sender: 'ACB ONE',
     });
@@ -450,7 +450,7 @@ describe('Universal Notification Parser HTTP API & Pipeline Integration', () => 
 
     // 6. Multi-source /api/ingest/universal (Android + SMS + ACB broken & working samples + dedupe)
     const acbBrokenMsg =
-      'ACB: TK 26420041(VND) + 360,000 luc 11:27 06/12/2026. So du 32,784,325. GD: CONG TY CO PHAN DICH VU DI DONG TRUC TUYEN CK, 160482132664-01638996391-AUTO9A4FEE';
+      'ACB: TK 10203040(VND) + 250,000 luc 09:15 03/12/2026. So du 15,250,000. GD: CONG TY CO PHAN CONG NGHE PHAN MEM MAU VIET CK, 990011223344-09001112223-AUTO1A2B3C';
     const acbBrokenIngest = await worker.fetch(
       new Request('http://localhost/api/ingest/universal?source=android_notification', {
         method: 'POST',
@@ -462,7 +462,7 @@ describe('Universal Notification Parser HTTP API & Pipeline Integration', () => 
           appName: 'ACB ONE',
           title: 'Biến động số dư',
           text: acbBrokenMsg,
-          postTime: '2026-12-06T04:27:00.000Z',
+          postTime: '2026-12-03T02:15:00.000Z',
         }),
       }),
       env,
@@ -474,9 +474,9 @@ describe('Universal Notification Parser HTTP API & Pipeline Integration', () => 
       universal: UniversalParserEngineResult;
     };
     expect(acbBrokenJson.status).toBe('processed');
-    expect(acbBrokenJson.transaction?.amount).toBe(360000);
-    expect(acbBrokenJson.transaction?.balance_after).toBe(32784325);
-    expect(acbBrokenJson.transaction?.order_id).toBe('AUTO9A4FEE');
+    expect(acbBrokenJson.transaction?.amount).toBe(250000);
+    expect(acbBrokenJson.transaction?.balance_after).toBe(15250000);
+    expect(acbBrokenJson.transaction?.order_id).toBe('AUTO1A2B3C');
 
     // Re-send same ACB payload -> dedupe!
     const dupIngest = await worker.fetch(
@@ -490,7 +490,7 @@ describe('Universal Notification Parser HTTP API & Pipeline Integration', () => 
           appName: 'ACB ONE',
           title: 'Biến động số dư',
           text: acbBrokenMsg,
-          postTime: '2026-12-06T04:27:00.000Z',
+          postTime: '2026-12-03T02:15:00.000Z',
         }),
       }),
       env,
@@ -499,7 +499,7 @@ describe('Universal Notification Parser HTTP API & Pipeline Integration', () => 
     expect(((await dupIngest.json()) as { duplicate: boolean }).duplicate).toBe(true);
 
     const acbGoodMsg =
-      'ACB: TK 26420041(VND) + 360,000 luc 20:40 05/12/2026. So du 30,934,325. GD: AUTOD44BA7D30F GD 6339IBT1fJU375YG 051226-20:40:24';
+      'ACB: TK 10203040(VND) + 250,000 luc 18:30 02/12/2026. So du 15,000,000. GD: AUTO9F8E7D6C5B GD 1122IBT9xYZ000AB 021226-18:30:45';
     const acbGoodIngest = await worker.fetch(
       new Request('http://localhost/api/ingest/universal', {
         method: 'POST',
@@ -517,8 +517,8 @@ describe('Universal Notification Parser HTTP API & Pipeline Integration', () => 
       transaction?: { amount: number; order_id: string | null; source: string };
     };
     expect(acbGoodJson.status).toBe('processed');
-    expect(acbGoodJson.transaction?.amount).toBe(360000);
-    expect(acbGoodJson.transaction?.order_id).toBe('AUTOD44BA7D30F');
+    expect(acbGoodJson.transaction?.amount).toBe(250000);
+    expect(acbGoodJson.transaction?.order_id).toBe('AUTO9F8E7D6C5B');
     expect(acbGoodJson.transaction?.source).toBe('sms');
 
     // 7. Invalid data blocked & logged in /api/parser/logs when builtin fallback disabled

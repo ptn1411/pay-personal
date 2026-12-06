@@ -293,7 +293,7 @@ export function extractOrderId(
     return builtinMatch[1].replace(/\s+/g, '').toUpperCase();
   }
 
-  // 3. Alphanumeric merchant order token starting with 2-8 letters and containing digits (e.g. ABC247XYZ, ORD5566, AUTO9A4FEE)
+  // 3. Alphanumeric merchant order token starting with 2-8 letters and containing digits (e.g. ABC247XYZ, ORD5566, AUTO1A2B3C)
   const tokenMatches = cleaned.matchAll(/\b([A-Za-z]{2,8}[-_]?(?:[0-9]{2,12}|[0-9][A-Za-z0-9]{2,20}))\b/g);
   for (const m of tokenMatches) {
     const candidate = m[1];
@@ -490,7 +490,7 @@ function parseAcbEmail(
   }
 
   // ACB SMS / App Push format:
-  // "ACB: TK 26420041(VND) + 360,000 luc 11:27 06/12/2026. So du 32,784,325. GD: ..."
+  // "ACB: TK 10203040(VND) + 250,000 luc 09:15 03/12/2026. So du 15,250,000. GD: ..."
   const smsHeaderMatch = cleanText.match(
     /(?:^|\bACB\s*:\s*)TK\s+([0-9xX*]{6,19})(?:\s*\(([A-Za-z]{3})\))?\s*([+-]\s*[0-9][0-9.,]*)\s*(?:VND|vnd|đ|Đ|₫)?(?:\s+(?:luc|lúc)\s+([^\r\n.]+))?/i,
   );

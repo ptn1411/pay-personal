@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
+  ChevronDown,
   Code2,
   Download,
   ExternalLink,
@@ -9,6 +10,7 @@ import {
   FlaskConical,
   History,
   Layers,
+  MinusCircle,
   Play,
   Plus,
   RefreshCw,
@@ -27,10 +29,10 @@ import type {
   ParsedTransactionResult,
   UniversalDirectionMode,
   UniversalFieldName,
+  UniversalParsedTransaction,
   UniversalParserConfig,
   UniversalParserEngineResult,
   UniversalParserRule,
-  UniversalParserSample,
   UniversalRuleMode,
 } from '../../shared/types';
 import {
@@ -39,13 +41,16 @@ import {
   compileTemplateToRegex,
   DEFAULT_UNIVERSAL_PARSER_CONFIG,
   parseAiGeneratedParserPayload,
+  runUniversalParserEngine,
+  sanitizeUniversalParserRuleInput,
   UNIVERSAL_PARSER_PRESETS,
   validateSafeRegex,
 } from '../../shared/universal-parser';
+import { formatVND } from '../../shared/vietqr';
 import { api } from '../api';
-import { CopyButton, useToast } from '../components/Toast';
+import { CopyButton, CopyChip, useToast } from '../components/Toast';
 
-type ParserSubTab = 'rules' | 'test' | 'logs';
+type ParserSubTab = 'rules' | 'ai' | 'test' | 'logs';
 
 interface UniversalParserViewProps {
   refreshTrigger: number;
@@ -53,12 +58,33 @@ interface UniversalParserViewProps {
 }
 
 const KNOWN_SOURCES: Array<{ id: string; label: string }> = [
-  { id: '*', label: 'Tất cả nguồn (*)' },
-  { id: 'android_notification', label: 'Android Notification' },
+  { id: '*', label: 'Tất cả nguồn' },
+  { id: 'android_notification', label: 'Android' },
   { id: 'sms', label: 'SMS' },
   { id: 'telegram', label: 'Telegram' },
   { id: 'email', label: 'Email' },
   { id: 'webhook', label: 'Webhook / API' },
+];
+
+const MODE_OPTIONS: Array<{ value: UniversalRuleMode; title: string; badge: string; desc: string }> = [
+  {
+    value: 'template',
+    title: 'Template dễ dùng',
+    badge: 'Khuyên dùng',
+    desc: 'Dùng biến {amount}, {account}, {description} không cần viết Regex',
+  },
+  {
+    value: 'builder',
+    title: 'Rule Builder',
+    badge: 'Theo nhãn',
+    desc: 'Cắt từng trường theo tiền tố / hậu tố trên thông báo nhiều dòng',
+  },
+  {
+    value: 'regex',
+    title: 'Regex nâng cao',
+    badge: 'Chuyên sâu',
+    desc: 'Dùng Named Capture Groups (?<amount>...) tuyến tính an toàn',
+  },
 ];
 
 const FIELD_OPTIONS: Array<{ value: UniversalFieldName; label: string }> = [
@@ -88,18 +114,28 @@ const TEMPLATE_TOKENS = [
   '{*}',
 ];
 
+const REGEX_SNIPPETS: Array<{ label: string; snippet: string }> = [
+  { label: '+amount', snippet: '(?<amount>[+-]?[\\d.,]+)' },
+  { label: '+currency', snippet: '(?<currency>VND|USD)' },
+  { label: '+account', snippet: '(?<account>\\d+)' },
+  { label: '+transactionId', snippet: '(?<transactionId>[A-Za-z0-9_-]+)' },
+  { label: '+balance', snippet: '(?<balance>[\\d.,]+)' },
+  { label: '+occurredAt', snippet: '(?<occurredAt>[^\\n]+)' },
+  { label: '+description', snippet: '(?<description>.+)' },
+];
+
 const BUILTIN_QUICK_SAMPLES: Array<{ label: string; source: string; sender: string; text: string }> = [
   {
-    label: 'ACB CK Có CTCP + AUTO9A4FEE',
+    label: 'ACB CK Doanh nghiệp (Mẫu test)',
     source: 'android_notification',
     sender: 'ACB ONE',
-    text: 'ACB: TK 26420041(VND) + 360,000 luc 11:27 06/12/2026. So du 32,784,325. GD: CONG TY CO PHAN DICH VU DI DONG TRUC TUYEN CK, 160482132664-01638996391-AUTO9A4FEE',
+    text: 'ACB: TK 10203040(VND) + 250,000 luc 09:15 03/12/2026. So du 15,250,000. GD: CONG TY CO PHAN CONG NGHE PHAN MEM MAU VIET CK, 990011223344-09001112223-AUTO1A2B3C',
   },
   {
-    label: 'ACB GD Nhanh AUTOD44BA7D30F',
+    label: 'ACB GD Nhanh IBT (Mẫu test)',
     source: 'sms',
     sender: 'ACB',
-    text: 'ACB: TK 26420041(VND) + 360,000 luc 20:40 05/12/2026. So du 30,934,325. GD: AUTOD44BA7D30F GD 6339IBT1fJU375YG 051226-20:40:24',
+    text: 'ACB: TK 10203040(VND) + 250,000 luc 18:30 02/12/2026. So du 15,000,000. GD: AUTO9F8E7D6C5B GD 1122IBT9xYZ000AB 021226-18:30:45',
   },
   {
     label: 'Telegram Bot Pay',
@@ -141,10 +177,11 @@ interface RuleDraftState {
 function emptyDraft(): RuleDraftState {
   return {
     name: '',
-    mode: 'regex',
+    mode: 'template',
     regex_pattern:
       'TK\\s*(?<account>\\d+)[^+-]*(?<amount>[+-]\\s*[\\d.,]+)\\s*(?<currency>VND|USD)?.*?(?:So du|SD)[:\\s]*(?<balance>[\\d.,]+).*?(?:ND|GD)[:\\s]*(?<description>.+)$',
-    template_pattern: 'TK {account} {amount} {currency} So du {balance} ND: {description}',
+    template_pattern:
+      'ACB: TK {account}({currency}) {amount} luc {occurredAt}. So du {balance}. GD: {description}',
     builder_fields: [
       { field: 'account', prefix: 'TK:', suffix: '\n', kind: 'token', required: false },
       { field: 'amount', prefix: 'Số tiền:', suffix: 'VND', kind: 'amount', required: true },
@@ -237,6 +274,121 @@ function draftToApiPayload(d: RuleDraftState): Record<string, unknown> {
   };
 }
 
+function previewOrderHint(desc: string | null): string | null {
+  if (!desc) return null;
+  const m = desc.match(/\b((?:TT|ORDER|BILL|INV|HD|DH|ORD|PAY|AUTO)[-_]?[0-9A-Za-z_-]{2,36})\b/i);
+  return m && /\d/.test(m[1]) ? m[1].toUpperCase() : null;
+}
+
+function formatMoney(amount: number | null, currency: string | null): string {
+  if (amount === null || !Number.isFinite(amount)) return '—';
+  const cur = (currency || 'VND').toUpperCase();
+  if (cur === 'VND') return formatVND(amount);
+  return `${new Intl.NumberFormat('vi-VN', { maximumFractionDigits: 2 }).format(amount)} ${cur}`;
+}
+
+function ExtractedSummaryGrid({
+  normalized,
+  orderId,
+}: {
+  normalized: UniversalParsedTransaction;
+  orderId: string | null;
+}) {
+  const isOut = normalized.direction === 'OUT';
+  const isIn = normalized.direction === 'IN';
+  const dirBadgeClass = isIn ? 'badge badge-success' : isOut ? 'badge badge-danger' : 'badge badge-neutral';
+  const dirLabel = isIn ? 'Tiền vào (IN)' : isOut ? 'Tiền ra (OUT)' : 'Chưa rõ (UNKNOWN)';
+
+  return (
+    <div className="up-kv-grid">
+      <div className="up-kv-cell">
+        <div className="up-kv-label">Số tiền giao dịch</div>
+        <div className={`up-kv-val ${isOut ? 'amount-debit' : isIn ? 'amount-credit' : 'mono'}`}>
+          {normalized.amount !== null
+            ? `${isOut ? '-' : isIn ? '+' : ''}${formatMoney(normalized.amount, normalized.currency)}`
+            : 'Chưa tách được'}
+        </div>
+      </div>
+
+      <div className="up-kv-cell">
+        <div className="up-kv-label">Loại giao dịch &amp; Nguồn</div>
+        <div className="up-inline-row" style={{ gap: 6 }}>
+          <span className={dirBadgeClass}>{dirLabel}</span>
+          <span className="badge badge-neutral">{normalized.source}</span>
+        </div>
+      </div>
+
+      <div className="up-kv-cell">
+        <div className="up-kv-label">Số tài khoản</div>
+        <div className={`up-kv-val mono${!normalized.account ? ' up-kv-empty' : ''}`}>
+          {normalized.account || '—'}
+        </div>
+      </div>
+
+      <div className="up-kv-cell">
+        <div className="up-kv-label">Mã đơn hàng nhận diện</div>
+        <div className={`up-kv-val mono${!orderId ? ' up-kv-empty' : ''}`}>
+          {orderId || '—'}
+        </div>
+      </div>
+
+      <div className="up-kv-cell">
+        <div className="up-kv-label">Mã giao dịch (Ref ID)</div>
+        <div className={`up-kv-val mono${!normalized.transactionId ? ' up-kv-empty' : ''}`}>
+          {normalized.transactionId || '—'}
+        </div>
+      </div>
+
+      <div className="up-kv-cell">
+        <div className="up-kv-label">Số dư sau GD</div>
+        <div className={`up-kv-val mono${normalized.balance === null ? ' up-kv-empty' : ''}`}>
+          {normalized.balance !== null ? formatMoney(normalized.balance, normalized.currency) : '—'}
+        </div>
+      </div>
+
+      <div className="up-kv-cell is-full">
+        <div className="up-kv-label">Thời gian giao dịch</div>
+        <div className={`up-kv-val mono${!normalized.occurredAt ? ' up-kv-empty' : ''}`}>
+          {normalized.occurredAt || '—'}
+        </div>
+      </div>
+
+      <div className="up-kv-cell is-full">
+        <div className="up-kv-label">Nội dung chuyển khoản</div>
+        <div className={`up-kv-val${!normalized.description ? ' up-kv-empty' : ''}`}>
+          {normalized.description || '—'}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function RuleSwitch({
+  checked,
+  disabled,
+  label,
+  onToggle,
+}: {
+  checked: boolean;
+  disabled?: boolean;
+  label: string;
+  onToggle: () => void;
+}) {
+  return (
+    <button
+      type="button"
+      role="switch"
+      aria-checked={checked}
+      aria-label={label}
+      disabled={disabled}
+      className="up-switch"
+      onClick={onToggle}
+    >
+      <span className="up-switch-thumb" aria-hidden="true" />
+    </button>
+  );
+}
+
 export const UniversalParserView: React.FC<UniversalParserViewProps> = ({
   refreshTrigger,
   onTransactionCreated,
@@ -249,29 +401,31 @@ export const UniversalParserView: React.FC<UniversalParserViewProps> = ({
   const [ownerId, setOwnerId] = useState('default');
   const [presets, setPresets] = useState<Array<Partial<UniversalParserRule>>>(UNIVERSAL_PARSER_PRESETS);
 
-  // Rule Editor State
+  // Rule Editor State + Inline Live Sample
   const [editingOpen, setEditingOpen] = useState(false);
   const [draft, setDraft] = useState<RuleDraftState>(emptyDraft);
+  const [editorSampleText, setEditorSampleText] = useState(BUILTIN_QUICK_SAMPLES[0].text);
+  const [editorSampleSource, setEditorSampleSource] = useState(BUILTIN_QUICK_SAMPLES[0].source);
+  const [editorSampleSender, setEditorSampleSender] = useState(BUILTIN_QUICK_SAMPLES[0].sender);
   const [newMapKey, setNewMapKey] = useState('1');
   const [newMapField, setNewMapField] = useState<UniversalFieldName>('amount');
   const [openVersionsRuleId, setOpenVersionsRuleId] = useState<string | null>(null);
 
-  // JSON Import / Export Modal State
+  // JSON Import Panel State
   const [importOpen, setImportOpen] = useState(false);
   const [importJsonText, setImportJsonText] = useState('');
 
   // On-Page AI Prompt & Apply Wizard State
-  const [aiWizardOpen, setAiWizardOpen] = useState(true);
   const [aiSampleText, setAiSampleText] = useState(BUILTIN_QUICK_SAMPLES[0].text);
-  const [aiSource, setAiSource] = useState('android_notification');
-  const [aiSender, setAiSender] = useState('ACB ONE');
+  const [aiSource, setAiSource] = useState(BUILTIN_QUICK_SAMPLES[0].source);
+  const [aiSender, setAiSender] = useState(BUILTIN_QUICK_SAMPLES[0].sender);
   const [aiReplyText, setAiReplyText] = useState('');
   const [applyingAi, setApplyingAi] = useState(false);
 
-  // Live Tester State
+  // Live Tester Lab State
   const [testRawMessage, setTestRawMessage] = useState(BUILTIN_QUICK_SAMPLES[0].text);
-  const [testSource, setTestSource] = useState<string>('android_notification');
-  const [testSender, setTestSender] = useState<string>('ACB ONE');
+  const [testSource, setTestSource] = useState<string>(BUILTIN_QUICK_SAMPLES[0].source);
+  const [testSender, setTestSender] = useState<string>(BUILTIN_QUICK_SAMPLES[0].sender);
   const [testMode, setTestMode] = useState<'all' | 'draft'>('all');
   const [sampleNameInput, setSampleNameInput] = useState('');
   const [testing, setTesting] = useState(false);
@@ -330,8 +484,12 @@ export const UniversalParserView: React.FC<UniversalParserViewProps> = ({
   }, [subTab, loadLogs]);
 
   const sortedRules = useMemo(
-    () =>
-      [...config.rules].sort((a, b) => b.priority - a.priority || a.name.localeCompare(b.name)),
+    () => [...config.rules].sort((a, b) => b.priority - a.priority || a.name.localeCompare(b.name)),
+    [config.rules],
+  );
+
+  const enabledRulesCount = useMemo(
+    () => config.rules.filter((r) => r.enabled).length,
     [config.rules],
   );
 
@@ -357,6 +515,28 @@ export const UniversalParserView: React.FC<UniversalParserViewProps> = ({
     return { safe: true, normalizedPattern: previewPat };
   }, [draft.mode, draft.regex_pattern, draft.template_pattern, draft.builder_fields]);
 
+  const draftLivePreview = useMemo(() => {
+    if (!editingOpen || !editorSampleText.trim()) return null;
+    const sanitized = sanitizeUniversalParserRuleInput(
+      { ...draftToApiPayload(draft), name: draft.name.trim() || 'Bản nháp đang soạn' },
+      null,
+      ownerId,
+    );
+    if (sanitized.error || !sanitized.rule) {
+      return { error: sanitized.error || 'Quy tắc chưa hợp lệ', result: null };
+    }
+    const result = runUniversalParserEngine({
+      payload: editorSampleText,
+      source: editorSampleSource,
+      sender: editorSampleSender,
+      ownerId,
+      config,
+      draftRule: sanitized.rule,
+      extractOrderFn: previewOrderHint,
+    });
+    return { error: null, result };
+  }, [editingOpen, editorSampleText, editorSampleSource, editorSampleSender, draft, ownerId, config]);
+
   const aiPromptText = useMemo(
     () =>
       buildAiRuleGeneratorPrompt({
@@ -372,7 +552,36 @@ export const UniversalParserView: React.FC<UniversalParserViewProps> = ({
     return parseAiGeneratedParserPayload(aiReplyText, ownerId);
   }, [aiReplyText, ownerId]);
 
-  const handleTestAiGeneratedRule = async () => {
+  const aiInstantDryRun = useMemo(() => {
+    if (!aiParsedPreview?.ok || aiParsedPreview.rules.length === 0 || !aiSampleText.trim()) {
+      return null;
+    }
+    return runUniversalParserEngine({
+      payload: aiSampleText,
+      source: aiSource,
+      sender: aiSender,
+      ownerId,
+      config: {
+        ...config,
+        builtin_fallback_enabled: false,
+        rules: aiParsedPreview.rules.map((r) => ({ ...r, enabled: true })),
+      },
+      extractOrderFn: previewOrderHint,
+    });
+  }, [aiParsedPreview, aiSampleText, aiSource, aiSender, ownerId, config]);
+
+  const handleLoadAiRuleIntoEditor = () => {
+    if (!aiParsedPreview?.ok || aiParsedPreview.rules.length === 0) return;
+    setDraft({ ...ruleToDraft(aiParsedPreview.rules[0]), id: undefined });
+    setEditorSampleText(aiSampleText);
+    setEditorSampleSource(aiSource);
+    setEditorSampleSender(aiSender);
+    setEditingOpen(true);
+    setSubTab('rules');
+    notify('Đã nạp cấu hình từ AI vào trình tạo quy tắc');
+  };
+
+  const handleTestAiOnServer = async () => {
     if (!aiParsedPreview?.ok || aiParsedPreview.rules.length === 0) return;
     const firstRule = aiParsedPreview.rules[0];
     const nextDraft = { ...ruleToDraft(firstRule), id: undefined };
@@ -395,8 +604,8 @@ export const UniversalParserView: React.FC<UniversalParserViewProps> = ({
       setTestResult(res.data);
       notify(
         res.data.engine.matched
-          ? 'Quy tắc từ AI đã khớp mẫu kiểm thử!'
-          : 'Quy tắc từ AI chưa khớp mẫu — hãy kiểm tra lại Regex hoặc nhờ AI chỉnh lại',
+          ? 'Đã đối chiếu server: quy tắc AI khớp mẫu kiểm thử!'
+          : 'Server chưa khớp mẫu — hãy kiểm tra lại Regex hoặc nhờ AI chỉnh lại',
         res.data.engine.matched ? 'ok' : 'info',
       );
     } catch (err) {
@@ -404,14 +613,6 @@ export const UniversalParserView: React.FC<UniversalParserViewProps> = ({
     } finally {
       setTesting(false);
     }
-  };
-
-  const handleLoadAiRuleIntoEditor = () => {
-    if (!aiParsedPreview?.ok || aiParsedPreview.rules.length === 0) return;
-    setDraft({ ...ruleToDraft(aiParsedPreview.rules[0]), id: undefined });
-    setEditingOpen(true);
-    setSubTab('rules');
-    notify('Đã nạp cấu hình từ AI vào form chỉnh sửa');
   };
 
   const handleApplyAiRulesNow = async () => {
@@ -425,7 +626,7 @@ export const UniversalParserView: React.FC<UniversalParserViewProps> = ({
       await loadConfig();
       setAiReplyText('');
       setSubTab('rules');
-      notify(`Đã áp dụng & lưu ${aiParsedPreview.rules.length} quy tắc từ AI thành công!`);
+      notify(`Đã áp dụng & lưu ${aiParsedPreview.rules.length} quy tắc từ AI!`);
     } catch (err) {
       notify(err instanceof Error ? err.message : 'Áp dụng quy tắc từ AI thất bại', 'error');
     } finally {
@@ -442,7 +643,7 @@ export const UniversalParserView: React.FC<UniversalParserViewProps> = ({
       setConfig(res.data);
       notify(
         res.data.builtin_fallback_enabled
-          ? 'Đã bật Fallback về bộ tách ngân hàng mặc định'
+          ? 'Đã bật Fallback về bộ tách ngân hàng VN mặc định'
           : 'Đã tắt Fallback mặc định (chỉ chạy bộ quy tắc tự tạo)',
       );
     } catch (err) {
@@ -467,7 +668,7 @@ export const UniversalParserView: React.FC<UniversalParserViewProps> = ({
       const payload = draftToApiPayload(draft);
       if (draft.id) {
         await api.updateParserRule(draft.id, payload);
-        notify(`Đã cập nhật quy tắc "${draft.name}" (tạo phiên bản mới)`);
+        notify(`Đã lưu "${draft.name}" (tạo phiên bản mới)`);
       } else {
         await api.createParserRule(payload);
         notify(`Đã tạo quy tắc "${draft.name}"`);
@@ -501,7 +702,7 @@ export const UniversalParserView: React.FC<UniversalParserViewProps> = ({
         ...prev,
         rules: prev.rules.map((r) => (r.id === ruleId ? res.data : r)),
       }));
-      notify(`Đã khôi phục cấu hình phiên bản v${version} (tạo v${res.data.version})`);
+      notify(`Đã khôi phục v${version} (tạo bản mới v${res.data.version})`);
     } catch (err) {
       notify(err instanceof Error ? err.message : 'Khôi phục phiên bản thất bại', 'error');
     }
@@ -558,8 +759,8 @@ export const UniversalParserView: React.FC<UniversalParserViewProps> = ({
     try {
       let draftPayload: Record<string, unknown> | null = null;
       if (testMode === 'draft') {
-        if (!draft.name.trim()) draft.name = 'Draft Rule Preview';
-        draftPayload = draftToApiPayload(draft);
+        const nextName = draft.name.trim() || 'Draft Rule Preview';
+        draftPayload = draftToApiPayload({ ...draft, name: nextName });
       }
       const res = await api.testParser({
         raw_message: testRawMessage,
@@ -571,7 +772,7 @@ export const UniversalParserView: React.FC<UniversalParserViewProps> = ({
       setTestResult(res.data);
       if (commit) {
         if (res.data.status === 'processed') {
-          notify('Đã lưu giao dịch vào sổ thành công!');
+          notify('Đã ghi nhận giao dịch vào sổ thành công!');
           onTransactionCreated();
         } else if (res.data.status === 'duplicate') {
           notify('Giao dịch trùng lặp (đã phát hiện dedupe)', 'info');
@@ -581,7 +782,7 @@ export const UniversalParserView: React.FC<UniversalParserViewProps> = ({
       } else {
         notify(
           res.data.engine.matched
-            ? 'Đã chạy kiểm thử: khớp cấu trúc giao dịch'
+            ? 'Đã kiểm thử: khớp cấu trúc giao dịch'
             : 'Chưa khớp quy tắc nào — kiểm tra lại mẫu/Regex',
           res.data.engine.matched ? 'ok' : 'info',
         );
@@ -636,7 +837,9 @@ export const UniversalParserView: React.FC<UniversalParserViewProps> = ({
           matched: res.data.engine.matched,
           amount: res.data.engine.normalized.amount,
           valid: res.data.engine.validation.valid,
-          rule: res.data.engine.matched_rule?.name || (res.data.engine.used_builtin_fallback ? 'Fallback Mặc định' : undefined),
+          rule:
+            res.data.engine.matched_rule?.name ||
+            (res.data.engine.used_builtin_fallback ? 'Fallback mặc định' : undefined),
         };
       }
       setBatchResults(next);
@@ -699,20 +902,40 @@ export const UniversalParserView: React.FC<UniversalParserViewProps> = ({
     });
   };
 
+  const openPresetDraft = (p: Partial<UniversalParserRule>) => {
+    setDraft(ruleToDraft(p));
+    if (p.mode === 'builder') {
+      setEditorSampleText(BUILTIN_QUICK_SAMPLES[3].text);
+      setEditorSampleSource('android_notification');
+      setEditorSampleSender('VCB Digibank');
+    } else if (p.sources?.includes('telegram')) {
+      setEditorSampleText(BUILTIN_QUICK_SAMPLES[2].text);
+      setEditorSampleSource('telegram');
+      setEditorSampleSender('PayBot');
+    } else {
+      setEditorSampleText(BUILTIN_QUICK_SAMPLES[0].text);
+      setEditorSampleSource('android_notification');
+      setEditorSampleSender('ACB ONE');
+    }
+    setEditingOpen(true);
+    setSubTab('rules');
+  };
+
   const origin = typeof window !== 'undefined' ? window.location.origin : '';
-  const universalIngestCurl = `curl -X POST "${origin}/api/ingest/universal?source=telegram" \\\n  -H "Content-Type: application/json" \\\n  -H "X-Api-Key: <INGEST_API_KEY>" \\\n  -d '{"sender":"PayBot","message":"TG PAY +250,000 VND ID:TG998811 ND:DH1024 thanh toan"}'`;
+  const universalEndpointUrl = `${origin}/api/ingest/universal`;
+  const universalIngestCurl = `curl -X POST "${universalEndpointUrl}?source=telegram" \\\n  -H "Content-Type: application/json" \\\n  -H "X-Api-Key: <INGEST_API_KEY>" \\\n  -d '{"sender":"PayBot","message":"TG PAY +250,000 VND ID:TG998811 ND:DH1024 thanh toan"}'`;
 
   return (
     <div>
+      {/* Page Header & 4-Mode Navigation */}
       <header className="page-header">
         <div>
           <h1>Universal Notification Parser</h1>
           <p>
-            Tự cấu hình Regex Pattern, Template hoặc Rule Builder để trích xuất biến động số dư từ Android, SMS,
-            Telegram, Email và Webhook mà không cần sửa mã nguồn.
+            Cấu hình quy tắc tách tin nhắn ngân hàng từ Android, SMS, Telegram, Email hoặc Webhook bằng Template, Rule Builder, Regex hoặc nhờ AI sinh cấu hình.
           </p>
         </div>
-        <div className="segmented" role="tablist" aria-label="Chế độ Universal Parser">
+        <div className="segmented up-tab-nav" role="tablist" aria-label="Chế độ Universal Parser">
           <button
             type="button"
             role="tab"
@@ -726,12 +949,22 @@ export const UniversalParserView: React.FC<UniversalParserViewProps> = ({
           <button
             type="button"
             role="tab"
+            aria-selected={subTab === 'ai'}
+            className={subTab === 'ai' ? 'is-active' : ''}
+            onClick={() => setSubTab('ai')}
+          >
+            <Wand2 size={14} aria-hidden="true" />
+            <span>Trợ lý AI tạo nhanh</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
             aria-selected={subTab === 'test'}
             className={subTab === 'test' ? 'is-active' : ''}
             onClick={() => setSubTab('test')}
           >
             <FlaskConical size={14} aria-hidden="true" />
-            <span>Kiểm thử Trực tiếp</span>
+            <span>Phòng Kiểm thử</span>
           </button>
           <button
             type="button"
@@ -741,80 +974,24 @@ export const UniversalParserView: React.FC<UniversalParserViewProps> = ({
             onClick={() => setSubTab('logs')}
           >
             <History size={14} aria-hidden="true" />
-            <span>Mẫu lưu &amp; Nhật ký lỗi</span>
+            <span>Mẫu lưu &amp; Nhật ký</span>
           </button>
         </div>
       </header>
 
-      {/* Top Toolbar */}
-      <section className="panel" style={{ marginBottom: 16 }}>
-        <div
-          style={{
-            display: 'flex',
-            flexWrap: 'wrap',
-            gap: 12,
-            alignItems: 'center',
-            justifyContent: 'space-between',
-          }}
-        >
-          <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
-            <span className="pill">
-              <ShieldCheck size={14} aria-hidden="true" />
-              <span>ReDoS Guard: tuyến tính · ≤ 1024 ký tự · ≤ 25ms</span>
+      {/* Top 3-Cell Status & Actions Strip */}
+      <section className="pipeline-strip up-toolbar-strip" aria-label="Trạng thái bộ tách tin đa nguồn">
+        <div className="pipeline-step">
+          <div className="pipeline-step-head">
+            <span>
+              <strong className="tabular">{enabledRulesCount}</strong> / {config.rules.length} quy tắc đang bật
             </span>
-            <span className="pill">Owner: {ownerId}</span>
-            <label
-              style={{
-                display: 'inline-flex',
-                alignItems: 'center',
-                gap: 8,
-                cursor: 'pointer',
-                fontSize: 13,
-                fontWeight: 600,
-              }}
-            >
-              <input
-                type="checkbox"
-                checked={config.builtin_fallback_enabled}
-                disabled={saving}
-                onChange={() => void handleToggleBuiltinFallback()}
-              />
-              <span>Fallback về bộ tách ngân hàng Việt Nam mặc định</span>
-            </label>
+            <span className="badge badge-info">
+              <ShieldCheck size={12} aria-hidden="true" />
+              ReDoS ≤ 25ms
+            </span>
           </div>
-          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-            <button
-              type="button"
-              className="btn btn-sm"
-              onClick={() => void loadConfig()}
-              disabled={loading}
-            >
-              <RefreshCw size={14} aria-hidden="true" />
-              <span>Làm mới</span>
-            </button>
-            <button type="button" className="btn btn-sm" onClick={handleExportConfigJson}>
-              <Download size={14} aria-hidden="true" />
-              <span>Xuất JSON</span>
-            </button>
-            <button
-              type="button"
-              className="btn btn-sm"
-              onClick={() => {
-                setImportJsonText(JSON.stringify(config, null, 2));
-                setImportOpen((v) => !v);
-              }}
-            >
-              <Upload size={14} aria-hidden="true" />
-              <span>Nhập JSON</span>
-            </button>
-            <button
-              type="button"
-              className={`btn btn-sm${aiWizardOpen ? ' btn-primary' : ''}`}
-              onClick={() => setAiWizardOpen((v) => !v)}
-            >
-              <Wand2 size={14} aria-hidden="true" />
-              <span>Câu lệnh AI phân tích</span>
-            </button>
+          <div className="up-action-cluster">
             <button
               type="button"
               className="btn btn-primary btn-sm"
@@ -825,26 +1002,98 @@ export const UniversalParserView: React.FC<UniversalParserViewProps> = ({
               }}
             >
               <Plus size={14} aria-hidden="true" />
-              <span>Tạo quy tắc mới</span>
+              <span>Tạo quy tắc</span>
+            </button>
+            <button
+              type="button"
+              className="btn btn-sm"
+              onClick={() => setSubTab('ai')}
+            >
+              <Wand2 size={14} aria-hidden="true" />
+              <span>Phân tích bằng AI</span>
             </button>
           </div>
         </div>
 
-        {importOpen && (
-          <div style={{ marginTop: 14, paddingTop: 14, borderTop: '1px solid var(--border, #e5e7eb)' }}>
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
-              <strong>Nhập / Khôi phục cấu hình Universal Parser từ JSON</strong>
-              <button type="button" className="btn btn-sm" onClick={() => setImportOpen(false)}>
-                <X size={14} /> Đóng
-              </button>
-            </div>
-            <textarea
-              rows={8}
-              value={importJsonText}
-              onChange={(e) => setImportJsonText(e.target.value)}
-              style={{ width: '100%', fontFamily: 'monospace', fontSize: 12, padding: 10 }}
+        <div className="pipeline-step">
+          <div className="pipeline-step-head">
+            <span>Fallback Ngân hàng VN</span>
+            <RuleSwitch
+              checked={config.builtin_fallback_enabled}
+              disabled={saving}
+              label="Bật hoặc tắt Fallback ngân hàng VN mặc định"
+              onToggle={() => void handleToggleBuiltinFallback()}
             />
-            <div style={{ display: 'flex', gap: 8, marginTop: 8 }}>
+          </div>
+          <div className="pipeline-step-meta">
+            <span>
+              {config.builtin_fallback_enabled
+                ? 'Tự thử ACB, VCB, TCB, MB... khi quy tắc riêng không khớp'
+                : 'Chỉ chạy danh sách quy tắc tùy chỉnh của bạn'}
+            </span>
+            <span className="badge badge-neutral">Owner: {ownerId}</span>
+          </div>
+        </div>
+
+        <div className="pipeline-step">
+          <div className="pipeline-step-head">
+            <span>Cổng nhận đa nguồn</span>
+            <CopyChip value={universalEndpointUrl} displayValue="/api/ingest/universal" label="URL cổng nhận" />
+          </div>
+          <div className="up-action-cluster">
+            <button type="button" className="btn btn-sm" onClick={handleExportConfigJson}>
+              <Download size={13} aria-hidden="true" />
+              <span>Xuất JSON</span>
+            </button>
+            <button
+              type="button"
+              className="btn btn-sm"
+              onClick={() => {
+                setImportJsonText(JSON.stringify(config, null, 2));
+                setImportOpen((v) => !v);
+              }}
+            >
+              <Upload size={13} aria-hidden="true" />
+              <span>Nhập JSON</span>
+            </button>
+            <button
+              type="button"
+              className="btn btn-ghost btn-sm"
+              title="Làm mới cấu hình"
+              aria-label="Làm mới cấu hình"
+              onClick={() => void loadConfig()}
+              disabled={loading}
+            >
+              <RefreshCw size={13} aria-hidden="true" />
+            </button>
+          </div>
+        </div>
+      </section>
+
+      {/* JSON Import Drawer Panel */}
+      {importOpen && (
+        <section className="panel up-toolbar-strip">
+          <div className="panel-header">
+            <div>
+              <h2>Nhập / Khôi phục cấu hình từ JSON</h2>
+              <p className="panel-sub">Dán nội dung file backup `universal-parser-*.json` để khôi phục đồng bộ quy tắc và mẫu test.</p>
+            </div>
+            <button type="button" className="btn btn-sm" onClick={() => setImportOpen(false)}>
+              <X size={14} aria-hidden="true" />
+              <span>Đóng</span>
+            </button>
+          </div>
+          <div className="panel-body up-stack-sm">
+            <label className="field">
+              <span className="field-label">Dữ liệu JSON cấu hình</span>
+              <textarea
+                rows={8}
+                className="textarea mono"
+                value={importJsonText}
+                onChange={(e) => setImportJsonText(e.target.value)}
+              />
+            </label>
+            <div className="up-action-cluster">
               <button
                 type="button"
                 className="btn btn-primary btn-sm"
@@ -856,90 +1105,834 @@ export const UniversalParserView: React.FC<UniversalParserViewProps> = ({
               </button>
             </div>
           </div>
-        )}
-      </section>
+        </section>
+      )}
 
-      {/* ON-PAGE AI PROMPT & APPLY WIZARD */}
-      {aiWizardOpen && (
-        <section
-          className="panel"
-          style={{
-            marginBottom: 16,
-            borderColor: 'var(--accent, #2563eb)',
-            display: 'grid',
-            gap: 14,
-          }}
-        >
-          <div className="panel-header">
-            <div>
-              <h2>Trợ lý Câu lệnh AI Phân tích Thông báo &amp; Áp dụng Ngay</h2>
-              <p className="panel-sub">
-                Bước 1: Dán thông báo mẫu và chép câu lệnh gửi ChatGPT / Claude / Gemini. Bước 2: Dán kết quả AI trả về để test thử và áp dụng một chạm.
-              </p>
+      {/* TAB 1: RULES & SIDE-BY-SIDE BUILDER WORKBENCH */}
+      {subTab === 'rules' && (
+        <div className="up-stack">
+          {/* Quick Presets Strip */}
+          <div className="up-preset-strip">
+            <div className="up-inline-row">
+              <span className="field-label">Mẫu quy tắc nhanh:</span>
+              <div className="chip-group">
+                {presets.map((p, idx) => (
+                  <button
+                    key={`${p.name || 'preset'}-${idx}`}
+                    type="button"
+                    className="filter-chip"
+                    onClick={() => openPresetDraft(p)}
+                  >
+                    <Sparkles size={12} aria-hidden="true" />
+                    <span>{p.name}</span>
+                  </button>
+                ))}
+              </div>
             </div>
-            <button type="button" className="btn btn-sm" onClick={() => setAiWizardOpen(false)}>
-              <X size={14} aria-hidden="true" />
-              <span>Thu gọn</span>
-            </button>
+            {!editingOpen && (
+              <button
+                type="button"
+                className="btn btn-primary btn-sm"
+                onClick={() => {
+                  setDraft(emptyDraft());
+                  setEditingOpen(true);
+                }}
+              >
+                <Plus size={14} aria-hidden="true" />
+                <span>Mở trình tạo quy tắc</span>
+              </button>
+            )}
           </div>
 
-          <div
-            style={{
-              display: 'grid',
-              gridTemplateColumns: 'repeat(auto-fit, minmax(330px, 1fr))',
-              gap: 16,
-            }}
-          >
-            {/* Step 1: Build & copy prompt */}
-            <div
-              style={{
-                display: 'grid',
-                gap: 10,
-                padding: 12,
-                borderRadius: 10,
-                border: '1px solid var(--border, #e2e8f0)',
-                alignContent: 'start',
-              }}
-            >
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 6 }}>
-                <strong style={{ fontSize: 13.5 }}>Bước 1: Dán mẫu &amp; Sao chép câu lệnh gửi AI</strong>
-                <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-                  <a
-                    href="https://chatgpt.com/"
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="btn btn-sm"
-                    style={{ textDecoration: 'none' }}
+          {/* Rule Editor + Live Side-by-Side Preview */}
+          {editingOpen && (
+            <div className="up-workbench">
+              <section className="panel">
+                <div className="panel-header">
+                  <div>
+                    <h2>{draft.id ? `Chỉnh sửa: ${draft.name}` : 'Tạo quy tắc Parser mới'}</h2>
+                    <p className="panel-sub">
+                      Gõ bên trái, kết quả tách dữ liệu cập nhật tức thì ở cột bên phải.
+                    </p>
+                  </div>
+                  <button type="button" className="btn btn-sm" onClick={() => setEditingOpen(false)}>
+                    <X size={14} aria-hidden="true" />
+                    <span>Đóng</span>
+                  </button>
+                </div>
+
+                <form className="panel-body up-stack" onSubmit={(e) => void handleSaveRule(e)}>
+                  <div className="form-grid">
+                    <label className="field">
+                      <span className="field-label">Tên quy tắc *</span>
+                      <input
+                        type="text"
+                        required
+                        className="input"
+                        value={draft.name}
+                        onChange={(e) => setDraft({ ...draft, name: e.target.value })}
+                        placeholder="VD: ACB App Push Biến động"
+                      />
+                    </label>
+                    <label className="field">
+                      <span className="field-label">Loại giao dịch (Chiều tiền)</span>
+                      <select
+                        className="select"
+                        value={draft.direction_mode}
+                        onChange={(e) =>
+                          setDraft({
+                            ...draft,
+                            direction_mode: e.target.value as UniversalDirectionMode,
+                          })
+                        }
+                      >
+                        <option value="auto">Tự động nhận diện (+/-, nhận/chi)</option>
+                        <option value="in">Tiền vào (IN)</option>
+                        <option value="out">Tiền ra (OUT)</option>
+                      </select>
+                    </label>
+                  </div>
+
+                  {/* Sources Selection */}
+                  <div className="field">
+                    <span className="field-label">Nguồn thông báo áp dụng</span>
+                    <div className="chip-group">
+                      {KNOWN_SOURCES.map((src) => {
+                        const active = draft.sources.includes(src.id);
+                        return (
+                          <button
+                            key={src.id}
+                            type="button"
+                            className={`filter-chip${active ? ' is-active' : ''}`}
+                            aria-pressed={active}
+                            onClick={() => toggleSource(src.id)}
+                          >
+                            {src.label}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  {/* 3 Parser Mode Cards */}
+                  <div className="field">
+                    <span className="field-label">Cách trích xuất dữ liệu</span>
+                    <div className="up-mode-grid" role="radiogroup" aria-label="Chế độ trích xuất">
+                      {MODE_OPTIONS.map((opt) => {
+                        const active = draft.mode === opt.value;
+                        return (
+                          <button
+                            key={opt.value}
+                            type="button"
+                            role="radio"
+                            aria-checked={active}
+                            className={`up-mode-card${active ? ' is-active' : ''}`}
+                            onClick={() => setDraft({ ...draft, mode: opt.value })}
+                          >
+                            <div className="up-mode-card-head">
+                              <span>{opt.title}</span>
+                              <span className={`badge ${active ? 'badge-brand' : 'badge-neutral'}`}>{opt.badge}</span>
+                            </div>
+                            <div className="up-mode-card-desc">{opt.desc}</div>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  {/* Mode: Template */}
+                  {draft.mode === 'template' && (
+                    <div className="up-stack-sm">
+                      <label className="field">
+                        <span className="field-label">Mẫu thông báo (chèn biến vào đúng vị trí dữ liệu thay đổi)</span>
+                        <textarea
+                          rows={3}
+                          className="textarea mono"
+                          value={draft.template_pattern}
+                          onChange={(e) => setDraft({ ...draft, template_pattern: e.target.value })}
+                          placeholder="VD: ACB: TK {account}({currency}) {amount} luc {occurredAt}. So du {balance}. GD: {description}"
+                        />
+                      </label>
+                      <div className="up-token-bar">
+                        <span className="field-hint">Chèn nhanh biến:</span>
+                        {TEMPLATE_TOKENS.map((tok) => (
+                          <button
+                            key={tok}
+                            type="button"
+                            className="up-token-btn"
+                            onClick={() =>
+                              setDraft((prev) => ({
+                                ...prev,
+                                template_pattern: `${prev.template_pattern}${tok}`,
+                              }))
+                            }
+                          >
+                            {tok}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Mode: Rule Builder */}
+                  {draft.mode === 'builder' && (
+                    <div className="up-stack-sm">
+                      <div className="up-inline-row" style={{ justifyContent: 'space-between' }}>
+                        <span className="field-label">Danh sách trường cắt theo nhãn tiền tố / hậu tố</span>
+                        <button
+                          type="button"
+                          className="btn btn-sm"
+                          onClick={() =>
+                            setDraft((prev) => ({
+                              ...prev,
+                              builder_fields: [
+                                ...prev.builder_fields,
+                                { field: 'description', prefix: 'ND:', suffix: '\n', kind: 'line', required: false },
+                              ],
+                            }))
+                          }
+                        >
+                          <Plus size={13} aria-hidden="true" />
+                          <span>Thêm dòng</span>
+                        </button>
+                      </div>
+                      {draft.builder_fields.map((row, idx) => (
+                        <div key={idx} className="up-builder-row">
+                          <select
+                            className="select"
+                            aria-label="Trường dữ liệu"
+                            value={row.field}
+                            onChange={(e) =>
+                              updateBuilderRow(idx, { field: e.target.value as UniversalFieldName })
+                            }
+                          >
+                            {FIELD_OPTIONS.map((f) => (
+                              <option key={f.value} value={f.value}>
+                                {f.label}
+                              </option>
+                            ))}
+                          </select>
+                          <input
+                            type="text"
+                            className="input"
+                            aria-label="Tiền tố"
+                            value={row.prefix}
+                            onChange={(e) => updateBuilderRow(idx, { prefix: e.target.value })}
+                            placeholder="Tiền tố (Số tiền:)"
+                          />
+                          <input
+                            type="text"
+                            className="input"
+                            aria-label="Hậu tố"
+                            value={row.suffix}
+                            onChange={(e) => updateBuilderRow(idx, { suffix: e.target.value })}
+                            placeholder="Hậu tố (VND)"
+                          />
+                          <select
+                            className="select"
+                            aria-label="Kiểu giá trị"
+                            value={row.kind}
+                            onChange={(e) =>
+                              updateBuilderRow(idx, {
+                                kind: e.target.value as BuilderFieldExtractor['kind'],
+                              })
+                            }
+                          >
+                            <option value="amount">Số tiền</option>
+                            <option value="digits">Chỉ chữ số</option>
+                            <option value="token">Mã / Số</option>
+                            <option value="datetime">Ngày giờ</option>
+                            <option value="line">Hết dòng</option>
+                          </select>
+                          <button
+                            type="button"
+                            className="btn btn-danger btn-sm"
+                            onClick={() =>
+                              setDraft((prev) => ({
+                                ...prev,
+                                builder_fields: prev.builder_fields.filter((_, i) => i !== idx),
+                              }))
+                            }
+                            aria-label="Xóa dòng trích xuất"
+                          >
+                            <Trash2 size={13} aria-hidden="true" />
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+
+                  {/* Mode: Regex */}
+                  {draft.mode === 'regex' && (
+                    <div className="up-stack-sm">
+                      <label className="field">
+                        <span className="field-label">Biểu thức Regex (dùng Named Capture Groups `(?&lt;amount&gt;...)`)</span>
+                        <textarea
+                          rows={3}
+                          className="textarea mono"
+                          value={draft.regex_pattern}
+                          onChange={(e) => setDraft({ ...draft, regex_pattern: e.target.value })}
+                          placeholder="VD: PAY\s+(?<amount>[+-]?[\d.,]+)\s+(?<currency>VND|USD)\s+ID:(?<transactionId>[A-Z0-9]+)"
+                        />
+                      </label>
+                      <div className="up-token-bar">
+                        <span className="field-hint">Chèn nhóm chuẩn:</span>
+                        {REGEX_SNIPPETS.map((item) => (
+                          <button
+                            key={item.label}
+                            type="button"
+                            className="up-token-btn"
+                            onClick={() =>
+                              setDraft((prev) => ({
+                                ...prev,
+                                regex_pattern: prev.regex_pattern
+                                  ? `${prev.regex_pattern}${item.snippet}`
+                                  : item.snippet,
+                              }))
+                            }
+                          >
+                            {item.label}
+                          </button>
+                        ))}
+                      </div>
+
+                      <details className="up-details">
+                        <summary>Ánh xạ nhóm thủ công (`1`, `2` hoặc tên nhóm riêng sang trường chuẩn)</summary>
+                        <div className="up-details-body">
+                          <div className="up-inline-row">
+                            <input
+                              type="text"
+                              className="input"
+                              value={newMapKey}
+                              onChange={(e) => setNewMapKey(e.target.value)}
+                              placeholder="Số/tên nhóm (VD: 1)"
+                              style={{ width: 150 }}
+                            />
+                            <select
+                              className="select"
+                              value={newMapField}
+                              onChange={(e) => setNewMapField(e.target.value as UniversalFieldName)}
+                              style={{ flex: 1, minWidth: 180 }}
+                            >
+                              {FIELD_OPTIONS.map((f) => (
+                                <option key={f.value} value={f.value}>
+                                  {f.label}
+                                </option>
+                              ))}
+                            </select>
+                            <button type="button" className="btn btn-sm" onClick={addMappingPair}>
+                              <Plus size={13} aria-hidden="true" />
+                              <span>Thêm ánh xạ</span>
+                            </button>
+                          </div>
+                          {Object.keys(draft.field_mappings).length > 0 && (
+                            <div className="chip-group">
+                              {Object.entries(draft.field_mappings).map(([k, v]) => (
+                                <span key={k} className="badge badge-neutral">
+                                  <code>{k}</code> → <strong>{v}</strong>
+                                  <button
+                                    type="button"
+                                    className="btn-ghost"
+                                    style={{ border: 0, cursor: 'pointer', padding: '0 2px', display: 'inline-flex' }}
+                                    onClick={() =>
+                                      setDraft((prev) => {
+                                        const copy = { ...prev.field_mappings };
+                                        delete copy[k];
+                                        return { ...prev, field_mappings: copy };
+                                      })
+                                    }
+                                    aria-label={`Xóa ánh xạ ${k}`}
+                                  >
+                                    <X size={12} aria-hidden="true" />
+                                  </button>
+                                </span>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+                      </details>
+                    </div>
+                  )}
+
+                  {/* ReDoS & Rust Engine Validation Bar */}
+                  <div
+                    className={`notice ${regexSafetyPreview.safe ? 'notice-success' : 'notice-danger'}`}
+                    style={{ marginBottom: 0, flexDirection: 'column', gap: 6 }}
                   >
-                    ChatGPT <ExternalLink size={12} aria-hidden="true" />
-                  </a>
-                  <a
-                    href="https://claude.ai/"
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="btn btn-sm"
-                    style={{ textDecoration: 'none' }}
+                    <div className="up-inline-row" style={{ gap: 6, fontWeight: 600, fontSize: 13 }}>
+                      {regexSafetyPreview.safe ? (
+                        <>
+                          <CheckCircle2 size={15} aria-hidden="true" />
+                          <span>Biểu thức an toàn ReDoS &amp; tương thích JavaScript + Rust WASM</span>
+                        </>
+                      ) : (
+                        <>
+                          <AlertTriangle size={15} aria-hidden="true" />
+                          <span>{regexSafetyPreview.error}</span>
+                        </>
+                      )}
+                    </div>
+                    {regexSafetyPreview.normalizedPattern && (
+                      <code style={{ fontSize: 11.5, wordBreak: 'break-all', opacity: 0.9 }}>
+                        {regexSafetyPreview.normalizedPattern}
+                      </code>
+                    )}
+                  </div>
+
+                  {/* Advanced Filters & Required Fields Accordion */}
+                  <details className="up-details">
+                    <summary>
+                      <span>Tùy chọn lọc từ khóa, độ ưu tiên &amp; trường bắt buộc</span>
+                      <span className="badge badge-neutral">Ưu tiên #{draft.priority} · {draft.currency}</span>
+                    </summary>
+                    <div className="up-details-body">
+                      <div className="form-grid-3">
+                        <label className="field">
+                          <span className="field-label">Độ ưu tiên (lớn chạy trước)</span>
+                          <input
+                            type="number"
+                            className="input"
+                            min={-1000}
+                            max={10000}
+                            value={draft.priority}
+                            onChange={(e) => setDraft({ ...draft, priority: Number(e.target.value) })}
+                          />
+                        </label>
+                        <label className="field">
+                          <span className="field-label">Tiền tệ mặc định</span>
+                          <input
+                            type="text"
+                            className="input"
+                            maxLength={8}
+                            value={draft.currency}
+                            onChange={(e) => setDraft({ ...draft, currency: e.target.value })}
+                            placeholder="VND"
+                          />
+                        </label>
+                        <label className="field">
+                          <span className="field-label">Lọc người gửi (Sender contains)</span>
+                          <input
+                            type="text"
+                            className="input"
+                            maxLength={80}
+                            value={draft.sender_filter}
+                            onChange={(e) => setDraft({ ...draft, sender_filter: e.target.value })}
+                            placeholder="VD: ACB hoặc PayBot"
+                          />
+                        </label>
+                      </div>
+
+                      <div className="form-grid-3">
+                        <label className="field">
+                          <span className="field-label">Mã ngân hàng (tuỳ chọn)</span>
+                          <input
+                            type="text"
+                            className="input"
+                            maxLength={16}
+                            value={draft.bank_code}
+                            onChange={(e) => setDraft({ ...draft, bank_code: e.target.value })}
+                            placeholder="ACB / VCB / MOMO..."
+                          />
+                        </label>
+                        <label className="field">
+                          <span className="field-label">Tên hiển thị ngân hàng / kênh</span>
+                          <input
+                            type="text"
+                            className="input"
+                            maxLength={60}
+                            value={draft.bank_name}
+                            onChange={(e) => setDraft({ ...draft, bank_name: e.target.value })}
+                            placeholder="ACB / Telegram Bot..."
+                          />
+                        </label>
+                        <label className="field">
+                          <span className="field-label">Nguồn mở rộng khác</span>
+                          <input
+                            type="text"
+                            className="input"
+                            value={draft.custom_source}
+                            onChange={(e) => setDraft({ ...draft, custom_source: e.target.value })}
+                            placeholder="zalo_oa, slack..."
+                          />
+                        </label>
+                      </div>
+
+                      <div className="form-grid">
+                        <label className="field">
+                          <span className="field-label">Từ khóa bắt buộc phải chứa (dấu phẩy)</span>
+                          <input
+                            type="text"
+                            className="input"
+                            value={draft.include_keywords}
+                            onChange={(e) => setDraft({ ...draft, include_keywords: e.target.value })}
+                            placeholder="VD: TK, So du"
+                          />
+                        </label>
+                        <label className="field">
+                          <span className="field-label">Từ khóa loại trừ / bỏ qua (dấu phẩy)</span>
+                          <input
+                            type="text"
+                            className="input"
+                            value={draft.exclude_keywords}
+                            onChange={(e) => setDraft({ ...draft, exclude_keywords: e.target.value })}
+                            placeholder="VD: OTP, khuyen mai"
+                          />
+                        </label>
+                      </div>
+
+                      <div className="up-inline-row" style={{ justifyContent: 'space-between' }}>
+                        <div className="chip-group">
+                          <span className="field-label">Trường bắt buộc:</span>
+                          {(['amount', 'transactionId', 'account', 'description', 'balance'] as UniversalFieldName[]).map(
+                            (f) => {
+                              const active = draft.required_fields.includes(f);
+                              return (
+                                <button
+                                  key={f}
+                                  type="button"
+                                  className={`filter-chip${active ? ' is-active' : ''}`}
+                                  aria-pressed={active}
+                                  onClick={() => toggleRequiredField(f)}
+                                >
+                                  {f}
+                                </button>
+                              );
+                            },
+                          )}
+                        </div>
+                        <label className="up-switch-row" style={{ fontSize: 13 }}>
+                          <input
+                            type="checkbox"
+                            checked={draft.case_insensitive}
+                            onChange={(e) => setDraft({ ...draft, case_insensitive: e.target.checked })}
+                          />
+                          <span>Không phân biệt hoa/thường (`i`)</span>
+                        </label>
+                      </div>
+                    </div>
+                  </details>
+
+                  <div className="up-action-cluster">
+                    <button
+                      type="submit"
+                      className="btn btn-primary"
+                      disabled={saving || !regexSafetyPreview.safe}
+                    >
+                      <Save size={15} aria-hidden="true" />
+                      <span>{draft.id ? 'Lưu phiên bản mới' : 'Tạo quy tắc'}</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="btn"
+                      onClick={() => {
+                        setTestRawMessage(editorSampleText);
+                        setTestSource(editorSampleSource);
+                        setTestSender(editorSampleSender);
+                        setTestMode('draft');
+                        setSubTab('test');
+                      }}
+                    >
+                      <FlaskConical size={15} aria-hidden="true" />
+                      <span>Mở trong Phòng Kiểm thử</span>
+                    </button>
+                  </div>
+                </form>
+              </section>
+
+              {/* Sticky Right Column: Instant Live Preview while typing */}
+              <section className="panel studio-preview-sticky">
+                <div className="panel-header">
+                  <div>
+                    <h2>Xem trước bóc tách tức thì</h2>
+                    <p className="panel-sub">Thử trực tiếp bản nháp trên tin nhắn mẫu ngay khi bạn chỉnh sửa.</p>
+                  </div>
+                  {draftLivePreview?.result && (
+                    <span
+                      className={`badge ${
+                        draftLivePreview.result.matched && draftLivePreview.result.validation.valid
+                          ? 'badge-success'
+                          : 'badge-danger'
+                      }`}
+                    >
+                      {draftLivePreview.result.matched && draftLivePreview.result.validation.valid
+                        ? 'Khớp & Hợp lệ'
+                        : 'Chưa khớp mẫu'}
+                    </span>
+                  )}
+                </div>
+
+                <div className="panel-body up-stack-sm">
+                  <div className="chip-group">
+                    {BUILTIN_QUICK_SAMPLES.map((s) => (
+                      <button
+                        key={`prev-${s.label}`}
+                        type="button"
+                        className={`filter-chip${editorSampleText === s.text ? ' is-active' : ''}`}
+                        onClick={() => {
+                          setEditorSampleText(s.text);
+                          setEditorSampleSource(s.source);
+                          setEditorSampleSender(s.sender);
+                        }}
+                      >
+                        {s.label}
+                      </button>
+                    ))}
+                  </div>
+
+                  <label className="field">
+                    <span className="field-label">Thông báo dùng để thử nhanh ({editorSampleSource})</span>
+                    <textarea
+                      rows={3}
+                      className="textarea mono"
+                      value={editorSampleText}
+                      onChange={(e) => setEditorSampleText(e.target.value)}
+                      placeholder="Dán tin nhắn thực tế để xem từng trường tách ra..."
+                    />
+                  </label>
+
+                  {draftLivePreview?.error ? (
+                    <div className="notice notice-danger" style={{ marginBottom: 0 }}>
+                      <span>{draftLivePreview.error}</span>
+                    </div>
+                  ) : draftLivePreview?.result ? (
+                    <>
+                      <ExtractedSummaryGrid
+                        normalized={draftLivePreview.result.normalized}
+                        orderId={draftLivePreview.result.order_id}
+                      />
+                      {!draftLivePreview.result.validation.valid && (
+                        <div className="notice notice-warning" style={{ marginBottom: 0 }}>
+                          <span>
+                            Thiếu / chưa hợp lệ:{' '}
+                            <code>
+                              {[
+                                ...draftLivePreview.result.validation.missing_fields,
+                                ...draftLivePreview.result.validation.invalid_fields,
+                              ].join(', ') || 'Không khớp biểu thức'}
+                            </code>
+                          </span>
+                        </div>
+                      )}
+                    </>
+                  ) : (
+                    <p className="field-hint">Nhập thông báo mẫu phía trên để xem kết quả tách dữ liệu.</p>
+                  )}
+                </div>
+              </section>
+            </div>
+          )}
+
+          {/* Rules List Table */}
+          <section className="panel">
+            <div className="panel-header">
+              <div>
+                <h2>Danh sách quy tắc đang quản lý ({sortedRules.length})</h2>
+                <p className="panel-sub">
+                  Chạy theo thứ tự ưu tiên từ cao xuống thấp; tự động chuyển sang quy tắc kế tiếp nếu không khớp hoặc thiếu trường.
+                </p>
+              </div>
+              <button
+                type="button"
+                className="btn btn-sm"
+                onClick={() => setSubTab('ai')}
+              >
+                <Wand2 size={13} aria-hidden="true" />
+                <span>Tạo thêm bằng AI</span>
+              </button>
+            </div>
+
+            {loading ? (
+              <div className="panel-body up-stack-sm">
+                <div className="skeleton" style={{ height: 42 }} />
+                <div className="skeleton" style={{ height: 42 }} />
+              </div>
+            ) : sortedRules.length === 0 ? (
+              <div className="empty-state">
+                <div className="empty-state-icon">
+                  <Layers size={20} aria-hidden="true" />
+                </div>
+                <h3>Chưa có quy tắc tùy chỉnh nào</h3>
+                <p>
+                  Hệ thống vẫn đang dùng bộ tách ngân hàng Việt Nam mặc định (nếu bật Fallback). Bạn có thể tạo quy tắc riêng cho Telegram, SMS, Email hoặc dán mẫu để AI tạo giúp.
+                </p>
+                <div className="up-action-cluster" style={{ justifyContent: 'center' }}>
+                  <button
+                    type="button"
+                    className="btn btn-primary"
+                    onClick={() => {
+                      setDraft(emptyDraft());
+                      setEditingOpen(true);
+                    }}
                   >
-                    Claude <ExternalLink size={12} aria-hidden="true" />
-                  </a>
-                  <a
-                    href="https://gemini.google.com/"
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="btn btn-sm"
-                    style={{ textDecoration: 'none' }}
-                  >
-                    Gemini <ExternalLink size={12} aria-hidden="true" />
-                  </a>
+                    <Plus size={15} aria-hidden="true" />
+                    <span>Tạo quy tắc đầu tiên</span>
+                  </button>
+                  <button type="button" className="btn" onClick={() => setSubTab('ai')}>
+                    <Wand2 size={15} aria-hidden="true" />
+                    <span>Dùng Trợ lý AI</span>
+                  </button>
                 </div>
               </div>
+            ) : (
+              <div className="table-wrap">
+                <table className="data-table">
+                  <thead>
+                    <tr>
+                      <th>Ưu tiên</th>
+                      <th>Tên quy tắc &amp; Nguồn</th>
+                      <th>Chế độ &amp; Mẫu bóc tách</th>
+                      <th>Trạng thái</th>
+                      <th className="align-right">Thao tác</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {sortedRules.map((r) => (
+                      <React.Fragment key={r.id}>
+                        <tr className={!r.enabled ? 'up-rule-row-disabled' : ''}>
+                          <td className="mono tabular">
+                            <span className="badge badge-neutral">#{r.priority}</span>
+                          </td>
+                          <td>
+                            <div style={{ fontWeight: 600, color: 'var(--ink-primary)' }}>{r.name}</div>
+                            <div className="chip-group" style={{ marginTop: 4 }}>
+                              <span className="badge badge-brand">v{r.version}</span>
+                              <span className="badge badge-neutral">
+                                {r.direction_mode.toUpperCase()} · {r.currency}
+                              </span>
+                              {r.sources.map((s) => (
+                                <span key={s} className="badge badge-neutral">
+                                  {s}
+                                </span>
+                              ))}
+                            </div>
+                          </td>
+                          <td>
+                            <span className="badge badge-info" style={{ marginBottom: 4 }}>
+                              {r.mode.toUpperCase()}
+                            </span>
+                            <div className="up-sample-msg">
+                              {r.mode === 'regex' && r.regex_pattern}
+                              {r.mode === 'template' && r.template_pattern}
+                              {r.mode === 'builder' &&
+                                r.builder_fields.map((bf) => `${bf.prefix}[${bf.field}]`).join(' · ')}
+                            </div>
+                          </td>
+                          <td>
+                            <div className="up-inline-row" style={{ gap: 8 }}>
+                              <RuleSwitch
+                                checked={r.enabled}
+                                label={`Bật hoặc tắt quy tắc ${r.name}`}
+                                onToggle={() => void handleToggleRule(r)}
+                              />
+                              <span className={`badge ${r.enabled ? 'badge-success' : 'badge-neutral'}`}>
+                                {r.enabled ? 'Đang bật' : 'Đã tắt'}
+                              </span>
+                            </div>
+                          </td>
+                          <td className="align-right">
+                            <div className="up-action-cluster" style={{ justifyContent: 'flex-end' }}>
+                              <button
+                                type="button"
+                                className="btn btn-sm"
+                                onClick={() => {
+                                  setDraft(ruleToDraft(r));
+                                  setTestMode('draft');
+                                  setSubTab('test');
+                                }}
+                              >
+                                <Play size={13} aria-hidden="true" />
+                                <span>Thử</span>
+                              </button>
+                              <button
+                                type="button"
+                                className="btn btn-sm"
+                                onClick={() => {
+                                  setDraft(ruleToDraft(r));
+                                  setEditingOpen(true);
+                                }}
+                              >
+                                <Code2 size={13} aria-hidden="true" />
+                                <span>Sửa</span>
+                              </button>
+                              {r.previous_versions.length > 0 && (
+                                <button
+                                  type="button"
+                                  className="btn btn-sm"
+                                  onClick={() =>
+                                    setOpenVersionsRuleId((cur) => (cur === r.id ? null : r.id))
+                                  }
+                                >
+                                  <RotateCcw size={13} aria-hidden="true" />
+                                  <span>v ({r.previous_versions.length})</span>
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                className="btn btn-danger btn-sm"
+                                aria-label={`Xóa quy tắc ${r.name}`}
+                                onClick={() => void handleDeleteRule(r)}
+                              >
+                                <Trash2 size={13} aria-hidden="true" />
+                              </button>
+                            </div>
+                          </td>
+                        </tr>
+                        {openVersionsRuleId === r.id && r.previous_versions.length > 0 && (
+                          <tr>
+                            <td colSpan={5} style={{ background: 'var(--bg-subtle)' }}>
+                              <div className="field-label" style={{ marginBottom: 6 }}>
+                                Lịch sử phiên bản của "{r.name}"
+                              </div>
+                              <div className="up-version-list">
+                                {r.previous_versions.map((ver) => (
+                                  <div key={ver.version} className="up-version-item">
+                                    <span>
+                                      <strong>v{ver.version}</strong> · {ver.name} · <code>{ver.mode}</code> (ưu tiên {ver.priority})
+                                    </span>
+                                    <button
+                                      type="button"
+                                      className="btn btn-sm"
+                                      onClick={() => void handleRestoreVersion(r.id, ver.version)}
+                                    >
+                                      <RotateCcw size={12} aria-hidden="true" />
+                                      <span>Khôi phục v{ver.version}</span>
+                                    </button>
+                                  </div>
+                                ))}
+                              </div>
+                            </td>
+                          </tr>
+                        )}
+                      </React.Fragment>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </section>
+        </div>
+      )}
 
-              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+      {/* TAB 2: AI ASSISTANT WIZARD */}
+      {subTab === 'ai' && (
+        <div className="up-workbench-even">
+          {/* Step 1: Sample & Copy AI Prompt */}
+          <section className="panel">
+            <div className="panel-header">
+              <div>
+                <h2>Bước 1: Dán mẫu tin nhắn &amp; Chép câu lệnh gửi AI</h2>
+                <p className="panel-sub">
+                  Chọn mẫu thử có sẵn hoặc dán thông báo thật, sau đó gửi câu lệnh đã đóng gói sẵn quy chuẩn ReDoS cho ChatGPT / Claude / Gemini.
+                </p>
+              </div>
+            </div>
+            <div className="panel-body up-stack">
+              <div className="chip-group">
                 {BUILTIN_QUICK_SAMPLES.map((s) => (
                   <button
                     key={`ai-${s.label}`}
                     type="button"
-                    className="btn btn-sm"
+                    className={`filter-chip${aiSampleText === s.text ? ' is-active' : ''}`}
                     onClick={() => {
                       setAiSampleText(s.text);
                       setAiSource(s.source);
@@ -951,10 +1944,10 @@ export const UniversalParserView: React.FC<UniversalParserViewProps> = ({
                 ))}
               </div>
 
-              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
+              <div className="form-grid">
                 <label className="field">
-                  <span>Nguồn thông báo</span>
-                  <select value={aiSource} onChange={(e) => setAiSource(e.target.value)}>
+                  <span className="field-label">Nguồn thông báo</span>
+                  <select className="select" value={aiSource} onChange={(e) => setAiSource(e.target.value)}>
                     <option value="android_notification">android_notification</option>
                     <option value="sms">sms</option>
                     <option value="telegram">telegram</option>
@@ -963,9 +1956,10 @@ export const UniversalParserView: React.FC<UniversalParserViewProps> = ({
                   </select>
                 </label>
                 <label className="field">
-                  <span>Người gửi / App / Bot</span>
+                  <span className="field-label">Người gửi / App / Bot</span>
                   <input
                     type="text"
+                    className="input"
                     value={aiSender}
                     onChange={(e) => setAiSender(e.target.value)}
                     placeholder="ACB ONE / PayBot..."
@@ -974,1044 +1968,460 @@ export const UniversalParserView: React.FC<UniversalParserViewProps> = ({
               </div>
 
               <label className="field">
-                <span>Thông báo mẫu cần AI phân tích</span>
+                <span className="field-label">Thông báo mẫu cần AI phân tích</span>
                 <textarea
-                  rows={3}
+                  rows={4}
+                  className="textarea mono"
                   value={aiSampleText}
                   onChange={(e) => setAiSampleText(e.target.value)}
-                  style={{ fontFamily: 'monospace', fontSize: 12 }}
-                  placeholder="Dán 1–3 tin nhắn/thông báo giao dịch thực tế..."
+                  placeholder="Dán 1–3 tin nhắn hoặc thông báo giao dịch mẫu..."
                 />
               </label>
 
-              <label className="field">
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 4 }}>
-                  <span style={{ fontWeight: 600 }}>Câu lệnh chuẩn gửi cho AI (tự cập nhật theo mẫu):</span>
-                  <CopyButton
-                    value={aiPromptText}
-                    label="câu lệnh phân tích cho AI"
-                    text="Sao chép câu lệnh"
-                    size="sm"
-                  />
-                </div>
-                <textarea
-                  rows={7}
-                  readOnly
+              <div className="up-action-cluster" style={{ justifyContent: 'space-between' }}>
+                <CopyButton
                   value={aiPromptText}
-                  style={{
-                    fontFamily: 'monospace',
-                    fontSize: 11.5,
-                    background: 'rgba(15,23,42,0.04)',
-                  }}
+                  label="câu lệnh phân tích cho AI"
+                  text="Sao chép câu lệnh gửi AI"
                 />
-              </label>
-            </div>
+                <div className="up-action-cluster">
+                  <a
+                    href="https://chatgpt.com/"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="btn btn-sm"
+                    style={{ textDecoration: 'none' }}
+                  >
+                    <span>ChatGPT</span>
+                    <ExternalLink size={12} aria-hidden="true" />
+                  </a>
+                  <a
+                    href="https://claude.ai/"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="btn btn-sm"
+                    style={{ textDecoration: 'none' }}
+                  >
+                    <span>Claude</span>
+                    <ExternalLink size={12} aria-hidden="true" />
+                  </a>
+                  <a
+                    href="https://gemini.google.com/"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="btn btn-sm"
+                    style={{ textDecoration: 'none' }}
+                  >
+                    <span>Gemini</span>
+                    <ExternalLink size={12} aria-hidden="true" />
+                  </a>
+                </div>
+              </div>
 
-            {/* Step 2: Paste AI output & apply */}
-            <div
-              style={{
-                display: 'grid',
-                gap: 10,
-                padding: 12,
-                borderRadius: 10,
-                border: '1px solid var(--border, #e2e8f0)',
-                alignContent: 'start',
-              }}
-            >
-              <strong style={{ fontSize: 13.5 }}>Bước 2: Dán kết quả AI trả về để Test &amp; Áp dụng</strong>
+              <details className="up-details">
+                <summary>
+                  <span>Xem toàn văn câu lệnh sẽ gửi cho AI</span>
+                  <ChevronDown size={15} aria-hidden="true" />
+                </summary>
+                <div className="up-details-body">
+                  <pre className="up-code-block">{aiPromptText}</pre>
+                </div>
+              </details>
+            </div>
+          </section>
+
+          {/* Step 2: Paste AI Output & Live Verification + One-Click Save */}
+          <section className="panel">
+            <div className="panel-header">
+              <div>
+                <h2>Bước 2: Dán kết quả AI &amp; Áp dụng 1 chạm</h2>
+                <p className="panel-sub">
+                  Dán nguyên đoạn trả lời từ AI (JSON, Markdown code block hoặc Regex). Hệ thống tự kiểm tra ReDoS và chạy thử ngay với mẫu ở Bước 1.
+                </p>
+              </div>
+            </div>
+            <div className="panel-body up-stack">
               <label className="field">
-                <span>Dán toàn bộ câu trả lời hoặc JSON/Regex từ AI</span>
+                <span className="field-label">Phản hồi từ ChatGPT / Claude / Gemini</span>
                 <textarea
-                  rows={8}
+                  rows={6}
+                  className="textarea mono"
                   value={aiReplyText}
                   onChange={(e) => setAiReplyText(e.target.value)}
-                  style={{ fontFamily: 'monospace', fontSize: 12 }}
-                  placeholder={'Dán đoạn ```json { "rules": [...] } ``` hoặc biểu thức Regex chứa (?<amount>...) mà AI trả về...'}
+                  placeholder={'Dán ```json { "rules": [...] } ``` hoặc Regex chứa (?<amount>...) tại đây...'}
                 />
               </label>
 
               {aiParsedPreview && (
                 <div
-                  style={{
-                    padding: 10,
-                    borderRadius: 8,
-                    border: aiParsedPreview.ok
-                      ? '1px solid rgba(16,185,129,0.45)'
-                      : '1px solid rgba(239,68,68,0.5)',
-                    background: aiParsedPreview.ok
-                      ? 'rgba(16,185,129,0.06)'
-                      : 'rgba(239,68,68,0.06)',
-                    display: 'grid',
-                    gap: 6,
-                    fontSize: 12.5,
-                  }}
+                  className={`notice ${aiParsedPreview.ok ? 'notice-success' : 'notice-danger'}`}
+                  style={{ marginBottom: 0, flexDirection: 'column', gap: 6 }}
                 >
                   {aiParsedPreview.ok ? (
                     <>
-                      <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontWeight: 700, color: '#059669' }}>
-                        <CheckCircle2 size={14} />
+                      <div className="up-inline-row" style={{ gap: 6, fontWeight: 700, fontSize: 13 }}>
+                        <CheckCircle2 size={15} aria-hidden="true" />
                         <span>Nhận diện {aiParsedPreview.rules.length} quy tắc hợp lệ &amp; an toàn ReDoS:</span>
                       </div>
                       {aiParsedPreview.rules.map((r, i) => (
-                        <div key={`${r.name}-${i}`} style={{ fontSize: 12 }}>
-                          • <strong>{r.name}</strong> ({r.mode}, ưu tiên #{r.priority}, nguồn: {r.sources.join(', ')})
+                        <div key={`${r.name}-${i}`} style={{ fontSize: 12.5 }}>
+                          <strong>{r.name}</strong> · <code>{r.mode}</code> · ưu tiên #{r.priority} · nguồn:{' '}
+                          {r.sources.join(', ')}
                         </div>
                       ))}
                     </>
                   ) : (
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 6, color: '#dc2626', fontWeight: 600 }}>
-                      <AlertTriangle size={14} />
+                    <div className="up-inline-row" style={{ gap: 6, fontWeight: 600, fontSize: 13 }}>
+                      <AlertTriangle size={15} aria-hidden="true" />
                       <span>{aiParsedPreview.error}</span>
                     </div>
                   )}
                 </div>
               )}
 
-              <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+              {aiInstantDryRun && (
+                <div className="up-stack-sm">
+                  <div className="up-inline-row" style={{ justifyContent: 'space-between' }}>
+                    <span className="field-label">Kết quả tách thử tự động trên mẫu Bước 1:</span>
+                    <span
+                      className={`badge ${
+                        aiInstantDryRun.matched && aiInstantDryRun.validation.valid
+                          ? 'badge-success'
+                          : 'badge-warning'
+                      }`}
+                    >
+                      {aiInstantDryRun.matched && aiInstantDryRun.validation.valid
+                        ? 'Khớp & Đầy đủ dữ liệu'
+                        : 'Chưa khớp mẫu Bước 1'}
+                    </span>
+                  </div>
+                  <ExtractedSummaryGrid
+                    normalized={aiInstantDryRun.normalized}
+                    orderId={aiInstantDryRun.order_id}
+                  />
+                </div>
+              )}
+
+              <div className="up-action-cluster">
                 <button
                   type="button"
-                  className="btn btn-sm"
-                  disabled={!aiParsedPreview?.ok || testing}
-                  onClick={() => void handleTestAiGeneratedRule()}
-                >
-                  <FlaskConical size={14} aria-hidden="true" />
-                  <span>Test thử với mẫu Bước 1</span>
-                </button>
-                <button
-                  type="button"
-                  className="btn btn-sm"
-                  disabled={!aiParsedPreview?.ok}
-                  onClick={handleLoadAiRuleIntoEditor}
-                >
-                  <Code2 size={14} aria-hidden="true" />
-                  <span>Nạp vào Form chỉnh sửa</span>
-                </button>
-                <button
-                  type="button"
-                  className="btn btn-primary btn-sm"
+                  className="btn btn-primary"
                   disabled={!aiParsedPreview?.ok || applyingAi}
                   onClick={() => void handleApplyAiRulesNow()}
                 >
-                  <Save size={14} aria-hidden="true" />
+                  <Save size={15} aria-hidden="true" />
                   <span>Áp dụng &amp; Lưu ngay</span>
                 </button>
-              </div>
-            </div>
-          </div>
-        </section>
-      )}
-
-      {/* TAB 1: RULES */}
-      {subTab === 'rules' && (
-        <div style={{ display: 'grid', gap: 16 }}>
-          {/* Preset Quick Add */}
-          <section className="panel">
-            <div className="panel-header">
-              <div>
-                <h2>Thư viện mẫu quy tắc nhanh (Presets)</h2>
-                <p className="panel-sub">Chọn mẫu có sẵn để mở nhanh trong trình tạo quy tắc và tùy biến theo nhu cầu.</p>
-              </div>
-            </div>
-            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
-              {presets.map((p, idx) => (
                 <button
-                  key={`${p.name || 'preset'}-${idx}`}
                   type="button"
-                  className="btn btn-sm"
-                  onClick={() => {
-                    setDraft(ruleToDraft(p));
-                    setEditingOpen(true);
-                  }}
+                  className="btn"
+                  disabled={!aiParsedPreview?.ok}
+                  onClick={handleLoadAiRuleIntoEditor}
                 >
-                  <Sparkles size={13} aria-hidden="true" />
-                  <span>{p.name} ({p.mode})</span>
+                  <Code2 size={15} aria-hidden="true" />
+                  <span>Chỉnh sửa chi tiết</span>
                 </button>
-              ))}
-            </div>
-          </section>
-
-          {/* Rule Form Drawer/Panel */}
-          {editingOpen && (
-            <section className="panel" style={{ borderColor: 'var(--accent, #2563eb)' }}>
-              <div className="panel-header">
-                <div>
-                  <h2>{draft.id ? `Chỉnh sửa: ${draft.name}` : 'Tạo quy tắc Parser mới'}</h2>
-                  <p className="panel-sub">
-                    Hỗ trợ Regex (Named Capture Groups), Template đơn giản, hoặc Rule Builder trực quan.
-                  </p>
-                </div>
-                <button type="button" className="btn btn-sm" onClick={() => setEditingOpen(false)}>
-                  <X size={14} aria-hidden="true" />
-                  <span>Đóng</span>
+                <button
+                  type="button"
+                  className="btn"
+                  disabled={!aiParsedPreview?.ok || testing}
+                  onClick={() => void handleTestAiOnServer()}
+                >
+                  <FlaskConical size={15} aria-hidden="true" />
+                  <span>Mở Phòng Kiểm thử</span>
                 </button>
               </div>
-
-              <form onSubmit={(e) => void handleSaveRule(e)} style={{ display: 'grid', gap: 14 }}>
-                <div
-                  style={{
-                    display: 'grid',
-                    gridTemplateColumns: 'repeat(auto-fit, minmax(210px, 1fr))',
-                    gap: 12,
-                  }}
-                >
-                  <label className="field">
-                    <span>Tên quy tắc *</span>
-                    <input
-                      type="text"
-                      required
-                      value={draft.name}
-                      onChange={(e) => setDraft({ ...draft, name: e.target.value })}
-                      placeholder="VD: ACB SMS Biến động"
-                    />
-                  </label>
-                  <label className="field">
-                    <span>Chế độ Parser</span>
-                    <select
-                      value={draft.mode}
-                      onChange={(e) =>
-                        setDraft({ ...draft, mode: e.target.value as UniversalRuleMode })
-                      }
-                    >
-                      <option value="regex">Regex Pattern (Named Capture Groups)</option>
-                      <option value="template">Template Parser (Không cần viết Regex)</option>
-                      <option value="builder">Rule Builder (Trực quan theo nhãn)</option>
-                    </select>
-                  </label>
-                  <label className="field">
-                    <span>Độ ưu tiên (số lớn chạy trước)</span>
-                    <input
-                      type="number"
-                      min={-1000}
-                      max={10000}
-                      value={draft.priority}
-                      onChange={(e) => setDraft({ ...draft, priority: Number(e.target.value) })}
-                    />
-                  </label>
-                  <label className="field">
-                    <span>Loại giao dịch (Direction)</span>
-                    <select
-                      value={draft.direction_mode}
-                      onChange={(e) =>
-                        setDraft({
-                          ...draft,
-                          direction_mode: e.target.value as UniversalDirectionMode,
-                        })
-                      }
-                    >
-                      <option value="auto">Tự động nhận diện (+/-, nhận/chi)</option>
-                      <option value="in">Tiền vào (IN)</option>
-                      <option value="out">Tiền ra (OUT)</option>
-                    </select>
-                  </label>
-                  <label className="field">
-                    <span>Đơn vị tiền tệ</span>
-                    <input
-                      type="text"
-                      maxLength={8}
-                      value={draft.currency}
-                      onChange={(e) => setDraft({ ...draft, currency: e.target.value })}
-                      placeholder="VND"
-                    />
-                  </label>
-                  <label className="field">
-                    <span>Mã ngân hàng / Nguồn (tuỳ chọn)</span>
-                    <input
-                      type="text"
-                      maxLength={16}
-                      value={draft.bank_code}
-                      onChange={(e) => setDraft({ ...draft, bank_code: e.target.value })}
-                      placeholder="ACB / VCB / MOMO..."
-                    />
-                  </label>
-                  <label className="field">
-                    <span>Tên hiển thị ngân hàng / kênh</span>
-                    <input
-                      type="text"
-                      maxLength={60}
-                      value={draft.bank_name}
-                      onChange={(e) => setDraft({ ...draft, bank_name: e.target.value })}
-                      placeholder="ACB / Telegram Bot..."
-                    />
-                  </label>
-                  <label className="field">
-                    <span>Lọc người gửi (Sender contains)</span>
-                    <input
-                      type="text"
-                      maxLength={80}
-                      value={draft.sender_filter}
-                      onChange={(e) => setDraft({ ...draft, sender_filter: e.target.value })}
-                      placeholder="VD: ACB hoặc BotPay"
-                    />
-                  </label>
-                </div>
-
-                {/* Sources & Keywords */}
-                <div style={{ display: 'grid', gap: 10 }}>
-                  <div style={{ fontSize: 13, fontWeight: 600 }}>Nguồn thông báo áp dụng</div>
-                  <div style={{ display: 'flex', flexWrap: 'wrap', gap: 10, alignItems: 'center' }}>
-                    {KNOWN_SOURCES.map((src) => (
-                      <label key={src.id} style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 13 }}>
-                        <input
-                          type="checkbox"
-                          checked={draft.sources.includes(src.id)}
-                          onChange={() => toggleSource(src.id)}
-                        />
-                        <span>{src.label}</span>
-                      </label>
-                    ))}
-                    <input
-                      type="text"
-                      value={draft.custom_source}
-                      onChange={(e) => setDraft({ ...draft, custom_source: e.target.value })}
-                      placeholder="Nguồn mở rộng khác (zalo, slack...)"
-                      style={{ minWidth: 220, fontSize: 13 }}
-                    />
-                  </div>
-                </div>
-
-                <div
-                  style={{
-                    display: 'grid',
-                    gridTemplateColumns: 'repeat(auto-fit, minmax(260px, 1fr))',
-                    gap: 12,
-                  }}
-                >
-                  <label className="field">
-                    <span>Từ khóa bắt buộc phải chứa (cách nhau dấu phẩy)</span>
-                    <input
-                      type="text"
-                      value={draft.include_keywords}
-                      onChange={(e) => setDraft({ ...draft, include_keywords: e.target.value })}
-                      placeholder="VD: TK, So du"
-                    />
-                  </label>
-                  <label className="field">
-                    <span>Từ khóa loại trừ / bỏ qua (cách nhau dấu phẩy)</span>
-                    <input
-                      type="text"
-                      value={draft.exclude_keywords}
-                      onChange={(e) => setDraft({ ...draft, exclude_keywords: e.target.value })}
-                      placeholder="VD: OTP, khuyen mai"
-                    />
-                  </label>
-                </div>
-
-                {/* Mode-specific Pattern Editors */}
-                {draft.mode === 'regex' && (
-                  <div style={{ display: 'grid', gap: 10 }}>
-                    <label className="field">
-                      <span>Regex Pattern (hỗ trợ Named Capture Groups `(?&lt;amount&gt;...)`)</span>
-                      <textarea
-                        rows={3}
-                        value={draft.regex_pattern}
-                        onChange={(e) => setDraft({ ...draft, regex_pattern: e.target.value })}
-                        style={{ fontFamily: 'monospace', fontSize: 13 }}
-                        placeholder="VD: PAY\s+(?<amount>[+-]?[\d.,]+)\s+(?<currency>VND|USD)\s+ID:(?<transactionId>[A-Z0-9]+)"
-                      />
-                    </label>
-                    <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, alignItems: 'center' }}>
-                      <span style={{ fontSize: 12, opacity: 0.75 }}>Chèn nhanh nhóm đặt tên:</span>
-                      {[
-                        '(?<amount>[+-]?[\\d.,]+)',
-                        '(?<currency>VND|USD)',
-                        '(?<account>\\d+)',
-                        '(?<transactionId>[A-Za-z0-9_-]+)',
-                        '(?<balance>[\\d.,]+)',
-                        '(?<occurredAt>[^\\n]+)',
-                        '(?<description>.+)',
-                      ].map((snippet) => (
-                        <button
-                          key={snippet}
-                          type="button"
-                          className="btn btn-sm"
-                          style={{ fontFamily: 'monospace', fontSize: 11 }}
-                          onClick={() =>
-                            setDraft((prev) => ({
-                              ...prev,
-                              regex_pattern: prev.regex_pattern ? `${prev.regex_pattern}${snippet}` : snippet,
-                            }))
-                          }
-                        >
-                          +{snippet.match(/\?<([^>]+)>/)?.[1]}
-                        </button>
-                      ))}
-                    </div>
-
-                    {/* Custom field_mappings for unnamed capture groups or renamed groups */}
-                    <div style={{ padding: 10, borderRadius: 8, background: 'rgba(148,163,184,0.08)' }}>
-                      <div style={{ fontSize: 12, fontWeight: 600, marginBottom: 6 }}>
-                        Ánh xạ nhóm thủ công (`1`, `2` hoặc tên nhóm riêng → trường chuẩn)
-                      </div>
-                      <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
-                        <input
-                          type="text"
-                          value={newMapKey}
-                          onChange={(e) => setNewMapKey(e.target.value)}
-                          placeholder="Số/tên nhóm (VD: 1)"
-                          style={{ width: 130 }}
-                        />
-                        <select
-                          value={newMapField}
-                          onChange={(e) => setNewMapField(e.target.value as UniversalFieldName)}
-                        >
-                          {FIELD_OPTIONS.map((f) => (
-                            <option key={f.value} value={f.value}>
-                              {f.label}
-                            </option>
-                          ))}
-                        </select>
-                        <button type="button" className="btn btn-sm" onClick={addMappingPair}>
-                          <Plus size={13} /> Thêm ánh xạ
-                        </button>
-                      </div>
-                      {Object.keys(draft.field_mappings).length > 0 && (
-                        <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, marginTop: 8 }}>
-                          {Object.entries(draft.field_mappings).map(([k, v]) => (
-                            <span key={k} className="pill" style={{ gap: 6 }}>
-                              <code>{k}</code> → <strong>{v}</strong>
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  setDraft((prev) => {
-                                    const copy = { ...prev.field_mappings };
-                                    delete copy[k];
-                                    return { ...prev, field_mappings: copy };
-                                  })
-                                }
-                                aria-label={`Xóa ánh xạ ${k}`}
-                                style={{ background: 'none', border: 0, cursor: 'pointer', padding: 0 }}
-                              >
-                                <X size={12} />
-                              </button>
-                            </span>
-                          ))}
-                        </div>
-                      )}
-                    </div>
-                  </div>
-                )}
-
-                {draft.mode === 'template' && (
-                  <div style={{ display: 'grid', gap: 10 }}>
-                    <label className="field">
-                      <span>Mẫu thông báo đơn giản (Template Pattern)</span>
-                      <textarea
-                        rows={3}
-                        value={draft.template_pattern}
-                        onChange={(e) => setDraft({ ...draft, template_pattern: e.target.value })}
-                        style={{ fontFamily: 'monospace', fontSize: 13 }}
-                        placeholder="VD: ACB: TK {account}({currency}) {amount} luc {occurredAt}. So du {balance}. GD: {description}"
-                      />
-                    </label>
-                    <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, alignItems: 'center' }}>
-                      <span style={{ fontSize: 12, opacity: 0.75 }}>Bấm để chèn biến:</span>
-                      {TEMPLATE_TOKENS.map((tok) => (
-                        <button
-                          key={tok}
-                          type="button"
-                          className="btn btn-sm"
-                          style={{ fontFamily: 'monospace', fontSize: 11 }}
-                          onClick={() =>
-                            setDraft((prev) => ({
-                              ...prev,
-                              template_pattern: `${prev.template_pattern}${tok}`,
-                            }))
-                          }
-                        >
-                          {tok}
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-                )}
-
-                {draft.mode === 'builder' && (
-                  <div style={{ display: 'grid', gap: 8 }}>
-                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                      <strong style={{ fontSize: 13 }}>Rule Builder (Cắt trường theo tiền tố / hậu tố)</strong>
-                      <button
-                        type="button"
-                        className="btn btn-sm"
-                        onClick={() =>
-                          setDraft((prev) => ({
-                            ...prev,
-                            builder_fields: [
-                              ...prev.builder_fields,
-                              { field: 'description', prefix: 'ND:', suffix: '\n', kind: 'line', required: false },
-                            ],
-                          }))
-                        }
-                      >
-                        <Plus size={13} /> Thêm trường trích xuất
-                      </button>
-                    </div>
-                    {draft.builder_fields.map((row, idx) => (
-                      <div
-                        key={idx}
-                        style={{
-                          display: 'grid',
-                          gridTemplateColumns: '1.2fr 1.2fr 1fr 0.9fr auto',
-                          gap: 8,
-                          alignItems: 'center',
-                        }}
-                      >
-                        <select
-                          value={row.field}
-                          onChange={(e) =>
-                            updateBuilderRow(idx, { field: e.target.value as UniversalFieldName })
-                          }
-                        >
-                          {FIELD_OPTIONS.map((f) => (
-                            <option key={f.value} value={f.value}>
-                              {f.label}
-                            </option>
-                          ))}
-                        </select>
-                        <input
-                          type="text"
-                          value={row.prefix}
-                          onChange={(e) => updateBuilderRow(idx, { prefix: e.target.value })}
-                          placeholder="Tiền tố (VD: Số tiền:)"
-                        />
-                        <input
-                          type="text"
-                          value={row.suffix}
-                          onChange={(e) => updateBuilderRow(idx, { suffix: e.target.value })}
-                          placeholder="Hậu tố (VD: VND)"
-                        />
-                        <select
-                          value={row.kind}
-                          onChange={(e) =>
-                            updateBuilderRow(idx, {
-                              kind: e.target.value as BuilderFieldExtractor['kind'],
-                            })
-                          }
-                        >
-                          <option value="amount">Số tiền</option>
-                          <option value="digits">Chỉ chữ số</option>
-                          <option value="token">Mã / Số</option>
-                          <option value="datetime">Ngày giờ</option>
-                          <option value="line">Hết dòng</option>
-                        </select>
-                        <button
-                          type="button"
-                          className="btn btn-sm"
-                          onClick={() =>
-                            setDraft((prev) => ({
-                              ...prev,
-                              builder_fields: prev.builder_fields.filter((_, i) => i !== idx),
-                            }))
-                          }
-                          aria-label="Xóa dòng"
-                        >
-                          <Trash2 size={13} />
-                        </button>
-                      </div>
-                    ))}
-                  </div>
-                )}
-
-                {/* Regex Preview + ReDoS Status */}
-                <div
-                  style={{
-                    padding: 10,
-                    borderRadius: 8,
-                    border: regexSafetyPreview.safe
-                      ? '1px solid rgba(16,185,129,0.4)'
-                      : '1px solid rgba(239,68,68,0.5)',
-                    background: regexSafetyPreview.safe
-                      ? 'rgba(16,185,129,0.06)'
-                      : 'rgba(239,68,68,0.06)',
-                  }}
-                >
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12, fontWeight: 700 }}>
-                    {regexSafetyPreview.safe ? (
-                      <>
-                        <CheckCircle2 size={14} color="#10b981" />
-                        <span>Regex an toàn &amp; hợp lệ trên cả JavaScript và Rust WASM</span>
-                      </>
-                    ) : (
-                      <>
-                        <AlertTriangle size={14} color="#ef4444" />
-                        <span>{regexSafetyPreview.error}</span>
-                      </>
-                    )}
-                  </div>
-                  {regexSafetyPreview.normalizedPattern && (
-                    <div
-                      style={{
-                        marginTop: 6,
-                        fontFamily: 'monospace',
-                        fontSize: 11,
-                        wordBreak: 'break-all',
-                        opacity: 0.85,
-                      }}
-                    >
-                      {regexSafetyPreview.normalizedPattern}
-                    </div>
-                  )}
-                </div>
-
-                {/* Required fields & Flags */}
-                <div style={{ display: 'flex', flexWrap: 'wrap', gap: 12, alignItems: 'center' }}>
-                  <span style={{ fontSize: 13, fontWeight: 600 }}>Trường bắt buộc:</span>
-                  {(['amount', 'transactionId', 'account', 'description', 'balance'] as UniversalFieldName[]).map(
-                    (f) => (
-                      <label key={f} style={{ display: 'inline-flex', alignItems: 'center', gap: 5, fontSize: 13 }}>
-                        <input
-                          type="checkbox"
-                          checked={draft.required_fields.includes(f)}
-                          onChange={() => toggleRequiredField(f)}
-                        />
-                        <code>{f}</code>
-                      </label>
-                    ),
-                  )}
-                  <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 13, marginLeft: 'auto' }}>
-                    <input
-                      type="checkbox"
-                      checked={draft.case_insensitive}
-                      onChange={(e) => setDraft({ ...draft, case_insensitive: e.target.checked })}
-                    />
-                    <span>Không phân biệt hoa/thường (`i`)</span>
-                  </label>
-                </div>
-
-                <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-                  <button
-                    type="submit"
-                    className="btn btn-primary"
-                    disabled={saving || !regexSafetyPreview.safe}
-                  >
-                    <Save size={15} aria-hidden="true" />
-                    <span>{draft.id ? 'Lưu phiên bản mới' : 'Tạo quy tắc'}</span>
-                  </button>
-                  <button
-                    type="button"
-                    className="btn"
-                    onClick={() => {
-                      setTestMode('draft');
-                      setSubTab('test');
-                    }}
-                  >
-                    <FlaskConical size={15} aria-hidden="true" />
-                    <span>Chuyển sang Test nháp quy tắc này</span>
-                  </button>
-                </div>
-              </form>
-            </section>
-          )}
-
-          {/* Rules List */}
-          <section className="panel">
-            <div className="panel-header">
-              <div>
-                <h2>Danh sách quy tắc đang quản lý ({sortedRules.length})</h2>
-                <p className="panel-sub">
-                  Chạy theo thứ tự ưu tiên từ cao xuống thấp; tự động fallback sang quy tắc kế tiếp nếu không khớp.
-                </p>
-              </div>
             </div>
-            {loading ? (
-              <p>Đang tải danh sách quy tắc...</p>
-            ) : sortedRules.length === 0 ? (
-              <div style={{ padding: 20, textAlign: 'center', opacity: 0.75 }}>
-                Chưa có quy tắc tùy chỉnh nào. Hãy tạo quy tắc mới hoặc chọn từ Preset ở trên!
-              </div>
-            ) : (
-              <div style={{ display: 'grid', gap: 10 }}>
-                {sortedRules.map((r) => (
-                  <div
-                    key={r.id}
-                    style={{
-                      padding: 12,
-                      borderRadius: 10,
-                      border: '1px solid var(--border, #e2e8f0)',
-                      opacity: r.enabled ? 1 : 0.65,
-                      display: 'grid',
-                      gap: 8,
-                    }}
-                  >
-                    <div
-                      style={{
-                        display: 'flex',
-                        justifyContent: 'space-between',
-                        gap: 10,
-                        flexWrap: 'wrap',
-                        alignItems: 'center',
-                      }}
-                    >
-                      <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-                        <span className="pill">#{r.priority}</span>
-                        <strong>{r.name}</strong>
-                        <span className="pill">{r.mode.toUpperCase()}</span>
-                        <span className="pill">v{r.version}</span>
-                        <span className="pill">{r.direction_mode.toUpperCase()} · {r.currency}</span>
-                        {r.sources.map((s) => (
-                          <span key={s} className="pill">
-                            {s}
-                          </span>
-                        ))}
-                      </div>
-                      <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
-                        <label style={{ display: 'inline-flex', alignItems: 'center', gap: 5, fontSize: 12, cursor: 'pointer' }}>
-                          <input
-                            type="checkbox"
-                            checked={r.enabled}
-                            onChange={() => void handleToggleRule(r)}
-                          />
-                          <span>{r.enabled ? 'Đang bật' : 'Đã tắt'}</span>
-                        </label>
-                        <button
-                          type="button"
-                          className="btn btn-sm"
-                          onClick={() => {
-                            setDraft(ruleToDraft(r));
-                            setEditingOpen(true);
-                          }}
-                        >
-                          <Code2 size={13} /> Sửa
-                        </button>
-                        {r.previous_versions.length > 0 && (
-                          <button
-                            type="button"
-                            className="btn btn-sm"
-                            onClick={() =>
-                              setOpenVersionsRuleId((cur) => (cur === r.id ? null : r.id))
-                            }
-                          >
-                            <RotateCcw size={13} /> Lịch sử ({r.previous_versions.length})
-                          </button>
-                        )}
-                        <button
-                          type="button"
-                          className="btn btn-sm"
-                          onClick={() => void handleDeleteRule(r)}
-                        >
-                          <Trash2 size={13} /> Xóa
-                        </button>
-                      </div>
-                    </div>
-
-                    <div style={{ fontFamily: 'monospace', fontSize: 12, opacity: 0.8, wordBreak: 'break-all' }}>
-                      {r.mode === 'regex' && r.regex_pattern}
-                      {r.mode === 'template' && r.template_pattern}
-                      {r.mode === 'builder' &&
-                        r.builder_fields.map((bf) => `${bf.prefix}[${bf.field}]`).join(' · ')}
-                    </div>
-
-                    {openVersionsRuleId === r.id && r.previous_versions.length > 0 && (
-                      <div style={{ marginTop: 4, paddingTop: 8, borderTop: '1px dashed var(--border, #cbd5e1)' }}>
-                        <div style={{ fontSize: 12, fontWeight: 600, marginBottom: 6 }}>
-                          Các phiên bản trước đây của "{r.name}"
-                        </div>
-                        <div style={{ display: 'grid', gap: 6 }}>
-                          {r.previous_versions.map((ver) => (
-                            <div
-                              key={ver.version}
-                              style={{
-                                display: 'flex',
-                                justifyContent: 'space-between',
-                                alignItems: 'center',
-                                gap: 8,
-                                fontSize: 12,
-                              }}
-                            >
-                              <span>
-                                <strong>v{ver.version}</strong> · {ver.name} ·{' '}
-                                <code>{ver.mode}</code> (ưu tiên {ver.priority})
-                              </span>
-                              <button
-                                type="button"
-                                className="btn btn-sm"
-                                onClick={() => void handleRestoreVersion(r.id, ver.version)}
-                              >
-                                <RotateCcw size={12} /> Khôi phục v{ver.version}
-                              </button>
-                            </div>
-                          ))}
-                        </div>
-                      </div>
-                    )}
-                  </div>
-                ))}
-              </div>
-            )}
           </section>
         </div>
       )}
 
-      {/* TAB 2: LIVE PARSER TESTING */}
+      {/* TAB 3: LIVE PARSER TESTING LAB */}
       {subTab === 'test' && (
-        <div
-          style={{
-            display: 'grid',
-            gridTemplateColumns: 'repeat(auto-fit, minmax(340px, 1fr))',
-            gap: 16,
-          }}
-        >
-          <section className="panel" style={{ display: 'grid', gap: 12, alignContent: 'start' }}>
+        <div className="up-workbench-even">
+          <section className="panel">
             <div className="panel-header">
               <div>
-                <h2>Kiểm thử trích xuất &amp; Regex trực tiếp</h2>
+                <h2>Dữ liệu đầu vào kiểm thử</h2>
                 <p className="panel-sub">
-                  Dán tin nhắn ngân hàng hoặc JSON thông báo, kiểm tra dữ liệu đầu ra chuẩn trước khi lưu.
+                  Dán tin nhắn ngân hàng, Telegram hoặc JSON bất kỳ để chạy thử toàn bộ Engine mà chưa lưu vào sổ.
                 </p>
               </div>
             </div>
+            <div className="panel-body up-stack">
+              <div className="chip-group">
+                {BUILTIN_QUICK_SAMPLES.map((s) => (
+                  <button
+                    key={s.label}
+                    type="button"
+                    className={`filter-chip${testRawMessage === s.text ? ' is-active' : ''}`}
+                    onClick={() => {
+                      setTestRawMessage(s.text);
+                      setTestSource(s.source);
+                      setTestSender(s.sender);
+                    }}
+                  >
+                    {s.label}
+                  </button>
+                ))}
+              </div>
 
-            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
-              {BUILTIN_QUICK_SAMPLES.map((s) => (
+              <div className="form-grid">
+                <label className="field">
+                  <span className="field-label">Nguồn (Source)</span>
+                  <select className="select" value={testSource} onChange={(e) => setTestSource(e.target.value)}>
+                    <option value="android_notification">android_notification</option>
+                    <option value="sms">sms</option>
+                    <option value="telegram">telegram</option>
+                    <option value="email">email</option>
+                    <option value="webhook">webhook</option>
+                  </select>
+                </label>
+                <label className="field">
+                  <span className="field-label">Người gửi / App / Bot</span>
+                  <input
+                    type="text"
+                    className="input"
+                    value={testSender}
+                    onChange={(e) => setTestSender(e.target.value)}
+                    placeholder="ACB ONE / PayBot..."
+                  />
+                </label>
+              </div>
+
+              <label className="field">
+                <span className="field-label">Nội dung thông báo mẫu *</span>
+                <textarea
+                  rows={5}
+                  className="textarea mono"
+                  value={testRawMessage}
+                  onChange={(e) => setTestRawMessage(e.target.value)}
+                  placeholder="Dán SMS, Email, Telegram text hoặc chuỗi MacroDroid..."
+                />
+              </label>
+
+              <div className="segmented" role="radiogroup" aria-label="Phạm vi chạy kiểm thử">
                 <button
-                  key={s.label}
                   type="button"
-                  className="btn btn-sm"
+                  role="radio"
+                  aria-checked={testMode === 'all'}
+                  className={testMode === 'all' ? 'is-active' : ''}
+                  onClick={() => setTestMode('all')}
+                >
+                  Chạy toàn bộ quy tắc đã lưu + Fallback
+                </button>
+                <button
+                  type="button"
+                  role="radio"
+                  aria-checked={testMode === 'draft'}
+                  className={testMode === 'draft' ? 'is-active' : ''}
+                  onClick={() => setTestMode('draft')}
+                >
+                  Thử riêng bản nháp trong Editor
+                </button>
+              </div>
+
+              <div className="up-action-cluster">
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  disabled={testing}
+                  onClick={() => void handleRunTest(false)}
+                >
+                  <Play size={14} aria-hidden="true" />
+                  <span>Chạy kiểm thử</span>
+                </button>
+                <button
+                  type="button"
+                  className="btn"
+                  disabled={testing}
+                  onClick={() => void handleRunTest(true)}
+                >
+                  <Save size={14} aria-hidden="true" />
+                  <span>Ghi giao dịch thật</span>
+                </button>
+                <button
+                  type="button"
+                  className="btn"
                   onClick={() => {
-                    setTestRawMessage(s.text);
-                    setTestSource(s.source);
-                    setTestSender(s.sender);
+                    setAiSampleText(testRawMessage);
+                    setAiSource(testSource);
+                    setAiSender(testSender);
+                    setSubTab('ai');
                   }}
                 >
-                  <Wand2 size={12} /> {s.label}
+                  <Wand2 size={14} aria-hidden="true" />
+                  <span>Phân tích mẫu này bằng AI</span>
                 </button>
-              ))}
-            </div>
+              </div>
 
-            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
-              <label className="field">
-                <span>Nguồn (Source)</span>
-                <select value={testSource} onChange={(e) => setTestSource(e.target.value)}>
-                  <option value="android_notification">android_notification</option>
-                  <option value="sms">sms</option>
-                  <option value="telegram">telegram</option>
-                  <option value="email">email</option>
-                  <option value="webhook">webhook</option>
-                </select>
-              </label>
-              <label className="field">
-                <span>Người gửi / App / Bot</span>
+              <div className="section-divider" style={{ margin: '4px 0' }} />
+
+              <div className="up-inline-row">
                 <input
                   type="text"
-                  value={testSender}
-                  onChange={(e) => setTestSender(e.target.value)}
-                  placeholder="ACB ONE / PayBot..."
+                  className="input"
+                  value={sampleNameInput}
+                  onChange={(e) => setSampleNameInput(e.target.value)}
+                  placeholder="Đặt tên để lưu mẫu test hồi quy..."
+                  style={{ flex: 1, minWidth: 180 }}
                 />
-              </label>
-            </div>
-
-            <label className="field">
-              <span>Nội dung thông báo mẫu *</span>
-              <textarea
-                rows={6}
-                value={testRawMessage}
-                onChange={(e) => setTestRawMessage(e.target.value)}
-                style={{ fontFamily: 'monospace', fontSize: 12.5 }}
-                placeholder="Dán SMS, Email, Telegram text hoặc chuỗi MacroDroid vào đây..."
-              />
-            </label>
-
-            <div style={{ display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap', fontSize: 13 }}>
-              <label style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
-                <input
-                  type="radio"
-                  checked={testMode === 'all'}
-                  onChange={() => setTestMode('all')}
-                />
-                <span>Chạy toàn bộ quy tắc đã lưu + fallback</span>
-              </label>
-              <label style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
-                <input
-                  type="radio"
-                  checked={testMode === 'draft'}
-                  onChange={() => setTestMode('draft')}
-                />
-                <span>Thử riêng bản nháp trong Editor</span>
-              </label>
-            </div>
-
-            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-              <button
-                type="button"
-                className="btn btn-primary"
-                disabled={testing}
-                onClick={() => void handleRunTest(false)}
-              >
-                <Play size={14} aria-hidden="true" />
-                <span>Chạy kiểm thử</span>
-              </button>
-              <button
-                type="button"
-                className="btn"
-                disabled={testing}
-                onClick={() => void handleRunTest(true)}
-              >
-                <Save size={14} aria-hidden="true" />
-                <span>Tạo giao dịch thật</span>
-              </button>
-              <button
-                type="button"
-                className="btn"
-                onClick={() => {
-                  setAiSampleText(testRawMessage);
-                  setAiSource(testSource);
-                  setAiSender(testSender);
-                  setAiWizardOpen(true);
-                }}
-              >
-                <Wand2 size={14} aria-hidden="true" />
-                <span>Tạo quy tắc bằng Câu lệnh AI</span>
-              </button>
-            </div>
-
-            <div
-              style={{
-                display: 'flex',
-                gap: 8,
-                paddingTop: 10,
-                borderTop: '1px solid var(--border, #e5e7eb)',
-              }}
-            >
-              <input
-                type="text"
-                value={sampleNameInput}
-                onChange={(e) => setSampleNameInput(e.target.value)}
-                placeholder="Tên để lưu mẫu (tuỳ chọn)"
-                style={{ flex: 1 }}
-              />
-              <button type="button" className="btn btn-sm" onClick={() => void handleSaveSample()}>
-                <Plus size={13} /> Lưu mẫu
-              </button>
+                <button type="button" className="btn btn-sm" onClick={() => void handleSaveSample()}>
+                  <Plus size={13} aria-hidden="true" />
+                  <span>Lưu mẫu</span>
+                </button>
+              </div>
             </div>
           </section>
 
-          <section className="panel" style={{ display: 'grid', gap: 12, alignContent: 'start' }}>
+          <section className="panel">
             <div className="panel-header">
               <div>
-                <h2>Kết quả chuẩn hóa đầu ra (JSON)</h2>
-                <p className="panel-sub">Xem trước toàn bộ trường trích xuất, trạng thái hợp lệ và vết thực thi.</p>
+                <h2>Kết quả chuẩn hóa đầu ra (10 trường)</h2>
+                <p className="panel-sub">Xem trường đã tách, cảnh báo hợp lệ và vết chạy từng quy tắc trên Worker.</p>
               </div>
               {testResult && (
                 <CopyButton
                   value={JSON.stringify(testResult.engine.normalized, null, 2)}
                   label="JSON chuẩn"
+                  size="sm"
                 />
               )}
             </div>
 
-            {!testResult ? (
-              <div style={{ padding: 24, textAlign: 'center', opacity: 0.7 }}>
-                Bấm <strong>Chạy kiểm thử</strong> để xem dữ liệu trích xuất và từng bước khớp quy tắc.
-              </div>
-            ) : (
-              <>
-                <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center' }}>
-                  {testResult.engine.matched ? (
-                    <span className="pill" style={{ background: 'rgba(16,185,129,0.14)', color: '#059669' }}>
-                      <CheckCircle2 size={13} />
-                      <span>
-                        {testResult.engine.matched_rule
-                          ? `Khớp quy tắc: ${testResult.engine.matched_rule.name} (v${testResult.engine.matched_rule.version})`
-                          : 'Khớp bộ tách Ngân hàng VN mặc định (Fallback)'}
-                      </span>
-                    </span>
-                  ) : (
-                    <span className="pill" style={{ background: 'rgba(239,68,68,0.14)', color: '#dc2626' }}>
-                      <AlertTriangle size={13} />
-                      <span>Không khớp quy tắc nào</span>
-                    </span>
-                  )}
-                  <span className="pill">Bank: {testResult.engine.bank_code}</span>
-                  {testResult.engine.order_id && (
-                    <span className="pill">Order: {testResult.engine.order_id}</span>
-                  )}
+            <div className="panel-body up-stack">
+              {!testResult ? (
+                <div className="empty-state" style={{ padding: '28px 14px' }}>
+                  <div className="empty-state-icon">
+                    <FlaskConical size={20} aria-hidden="true" />
+                  </div>
+                  <h3>Sẵn sàng chạy kiểm thử</h3>
+                  <p>
+                    Bấm <strong>Chạy kiểm thử</strong> bên trái để đối chiếu kết quả trên Engine thực tế (hỗ trợ cả quy tắc tùy chỉnh lẫn Fallback ngân hàng VN).
+                  </p>
                 </div>
-
-                {(!testResult.engine.validation.valid ||
-                  testResult.engine.validation.missing_fields.length > 0 ||
-                  testResult.engine.validation.invalid_fields.length > 0) && (
-                  <div className="notice notice-warning" style={{ display: 'grid', gap: 4 }}>
-                    <strong>Cảnh báo trường dữ liệu:</strong>
-                    {testResult.engine.validation.missing_fields.length > 0 && (
-                      <div>
-                        Thiếu trường: <code>{testResult.engine.validation.missing_fields.join(', ')}</code>
-                      </div>
+              ) : (
+                <>
+                  <div className="chip-group">
+                    {testResult.engine.matched ? (
+                      <span className="badge badge-success">
+                        <CheckCircle2 size={13} aria-hidden="true" />
+                        <span>
+                          {testResult.engine.matched_rule
+                            ? `Khớp: ${testResult.engine.matched_rule.name} (v${testResult.engine.matched_rule.version})`
+                            : 'Khớp bộ tách Ngân hàng VN mặc định'}
+                        </span>
+                      </span>
+                    ) : (
+                      <span className="badge badge-danger">
+                        <AlertTriangle size={13} aria-hidden="true" />
+                        <span>Không khớp quy tắc nào</span>
+                      </span>
                     )}
-                    {testResult.engine.validation.invalid_fields.length > 0 && (
-                      <div>
-                        Không hợp lệ: <code>{testResult.engine.validation.invalid_fields.join(', ')}</code>
-                      </div>
+                    <span className="badge badge-neutral">Bank: {testResult.engine.bank_code}</span>
+                    {testResult.engine.order_id && (
+                      <span className="badge badge-brand">Order: {testResult.engine.order_id}</span>
                     )}
-                    {testResult.engine.validation.warnings.map((w, i) => (
-                      <div key={i}>{w}</div>
-                    ))}
                   </div>
-                )}
 
-                <pre
-                  style={{
-                    margin: 0,
-                    padding: 12,
-                    borderRadius: 8,
-                    background: 'rgba(15,23,42,0.06)',
-                    fontSize: 12,
-                    overflowX: 'auto',
-                  }}
-                >
-                  {JSON.stringify(testResult.engine.normalized, null, 2)}
-                </pre>
-
-                {testResult.engine.rule_traces.length > 0 && (
-                  <div style={{ display: 'grid', gap: 6 }}>
-                    <strong style={{ fontSize: 13 }}>Nhật ký chạy từng quy tắc:</strong>
-                    {testResult.engine.rule_traces.map((tr) => (
-                      <div
-                        key={tr.rule_id}
-                        style={{
-                          padding: 8,
-                          borderRadius: 6,
-                          border: '1px solid var(--border, #e2e8f0)',
-                          fontSize: 12,
-                        }}
-                      >
-                        <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8 }}>
-                          <span>
-                            #{tr.priority} <strong>{tr.rule_name}</strong> ({tr.mode})
-                          </span>
-                          <span>
-                            {tr.skipped_reason
-                              ? `Bỏ qua (${tr.skipped_reason})`
-                              : tr.matched && tr.valid
-                                ? '✓ Khớp & Hợp lệ'
-                                : tr.matched
-                                  ? '⚠ Khớp nhưng thiếu/lỗi trường'
-                                  : '— Không khớp'}{' '}
-                            · {tr.elapsed_ms}ms
-                          </span>
+                  {(!testResult.engine.validation.valid ||
+                    testResult.engine.validation.missing_fields.length > 0 ||
+                    testResult.engine.validation.invalid_fields.length > 0) && (
+                    <div className="notice notice-warning" style={{ marginBottom: 0, flexDirection: 'column', gap: 4 }}>
+                      <strong>Cảnh báo trường dữ liệu</strong>
+                      {testResult.engine.validation.missing_fields.length > 0 && (
+                        <div>
+                          Thiếu trường: <code>{testResult.engine.validation.missing_fields.join(', ')}</code>
                         </div>
-                        {tr.validation_errors.length > 0 && (
-                          <div style={{ color: '#dc2626', marginTop: 4 }}>
-                            {tr.validation_errors.join(' · ')}
+                      )}
+                      {testResult.engine.validation.invalid_fields.length > 0 && (
+                        <div>
+                          Không hợp lệ: <code>{testResult.engine.validation.invalid_fields.join(', ')}</code>
+                        </div>
+                      )}
+                      {testResult.engine.validation.warnings.map((w, i) => (
+                        <div key={i}>{w}</div>
+                      ))}
+                    </div>
+                  )}
+
+                  <ExtractedSummaryGrid
+                    normalized={testResult.engine.normalized}
+                    orderId={testResult.engine.order_id}
+                  />
+
+                  <details className="up-details" open>
+                    <summary>
+                      <span>JSON chuẩn 10 trường đầu ra</span>
+                      <ChevronDown size={15} aria-hidden="true" />
+                    </summary>
+                    <div className="up-details-body">
+                      <pre className="up-code-block">{JSON.stringify(testResult.engine.normalized, null, 2)}</pre>
+                    </div>
+                  </details>
+
+                  {testResult.engine.rule_traces.length > 0 && (
+                    <div className="up-stack-sm">
+                      <span className="field-label">Vết chạy từng quy tắc ({testResult.engine.rule_traces.length})</span>
+                      <div className="up-trace-list">
+                        {testResult.engine.rule_traces.map((tr) => (
+                          <div key={tr.rule_id} className="up-trace-row">
+                            <div className="up-trace-top">
+                              <span>
+                                <strong>#{tr.priority}</strong> {tr.rule_name}{' '}
+                                <span className="badge badge-neutral">{tr.mode}</span>
+                              </span>
+                              <span className="up-trace-status">
+                                {tr.skipped_reason ? (
+                                  <>
+                                    <MinusCircle size={13} className="up-icon-muted" aria-hidden="true" />
+                                    <span className="up-icon-muted">Bỏ qua ({tr.skipped_reason})</span>
+                                  </>
+                                ) : tr.matched && tr.valid ? (
+                                  <>
+                                    <CheckCircle2 size={13} className="up-icon-success" aria-hidden="true" />
+                                    <span className="up-icon-success">Khớp &amp; Hợp lệ</span>
+                                  </>
+                                ) : tr.matched ? (
+                                  <>
+                                    <AlertTriangle size={13} className="up-icon-warning" aria-hidden="true" />
+                                    <span className="up-icon-warning">Khớp nhưng thiếu/lỗi trường</span>
+                                  </>
+                                ) : (
+                                  <>
+                                    <MinusCircle size={13} className="up-icon-muted" aria-hidden="true" />
+                                    <span className="up-icon-muted">Không khớp</span>
+                                  </>
+                                )}
+                                <span className="mono up-icon-muted">· {tr.elapsed_ms}ms</span>
+                              </span>
+                            </div>
+                            {tr.validation_errors.length > 0 && (
+                              <div className="up-icon-danger" style={{ fontSize: 12 }}>
+                                {tr.validation_errors.join(' · ')}
+                              </div>
+                            )}
                           </div>
-                        )}
+                        ))}
                       </div>
-                    ))}
-                  </div>
-                )}
-              </>
-            )}
+                    </div>
+                  )}
+                </>
+              )}
+            </div>
           </section>
         </div>
       )}
 
-      {/* TAB 3: SAVED SAMPLES & ERROR LOGS */}
+      {/* TAB 4: SAVED SAMPLES, API ENDPOINT & ERROR LOGS */}
       {subTab === 'logs' && (
-        <div style={{ display: 'grid', gap: 16 }}>
+        <div className="up-stack">
           <section className="panel">
             <div className="panel-header">
               <div>
                 <h2>Thông báo mẫu đã lưu ({config.saved_samples.length})</h2>
                 <p className="panel-sub">
-                  Chạy thử lại hàng loạt các mẫu thực tế mỗi khi bạn nâng cấp hoặc chỉnh sửa bộ quy tắc.
+                  Chạy kiểm tra lại hàng loạt mỗi khi bạn thêm mới hoặc cập nhật bộ quy tắc.
                 </p>
               </div>
               <button
@@ -2024,75 +2434,96 @@ export const UniversalParserView: React.FC<UniversalParserViewProps> = ({
                 <span>Chạy thử tất cả mẫu</span>
               </button>
             </div>
+
             {config.saved_samples.length === 0 ? (
-              <p style={{ opacity: 0.75 }}>
-                Chưa có mẫu nào. Vào tab <strong>Kiểm thử Trực tiếp</strong> và bấm <strong>Lưu mẫu</strong>.
-              </p>
+              <div className="empty-state" style={{ padding: '32px 16px' }}>
+                <div className="empty-state-icon">
+                  <FlaskConical size={20} aria-hidden="true" />
+                </div>
+                <h3>Chưa có mẫu kiểm thử nào</h3>
+                <p>
+                  Vào tab <strong>Phòng Kiểm thử</strong>, dán thông báo mẫu và bấm <strong>Lưu mẫu</strong> để tạo bộ test tự động.
+                </p>
+                <button type="button" className="btn btn-sm" onClick={() => setSubTab('test')}>
+                  <FlaskConical size={14} aria-hidden="true" />
+                  <span>Mở Phòng Kiểm thử</span>
+                </button>
+              </div>
             ) : (
-              <div style={{ display: 'grid', gap: 8 }}>
-                {config.saved_samples.map((s) => {
-                  const br = batchResults[s.id];
-                  return (
-                    <div
-                      key={s.id}
-                      style={{
-                        padding: 10,
-                        borderRadius: 8,
-                        border: '1px solid var(--border, #e2e8f0)',
-                        display: 'flex',
-                        justifyContent: 'space-between',
-                        gap: 10,
-                        flexWrap: 'wrap',
-                        alignItems: 'center',
-                      }}
-                    >
-                      <div style={{ flex: 1, minWidth: 240 }}>
-                        <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
-                          <strong>{s.name}</strong>
-                          <span className="pill">{s.source}</span>
-                          {s.sender && <span className="pill">{s.sender}</span>}
-                          {br && (
-                            <span
-                              className="pill"
-                              style={{
-                                color: br.matched && br.valid ? '#059669' : '#dc2626',
-                              }}
-                            >
-                              {br.matched && br.valid
-                                ? `✓ ${br.amount ?? 0} (${br.rule})`
-                                : '✕ Lỗi / Không khớp'}
-                            </span>
-                          )}
-                        </div>
-                        <div style={{ fontSize: 12, fontFamily: 'monospace', opacity: 0.8, marginTop: 4 }}>
-                          {s.rawMessage}
-                        </div>
-                      </div>
-                      <div style={{ display: 'flex', gap: 6 }}>
-                        <button
-                          type="button"
-                          className="btn btn-sm"
-                          onClick={() => {
-                            setTestRawMessage(s.rawMessage);
-                            setTestSource(s.source);
-                            setTestSender(s.sender);
-                            setTestMode('all');
-                            setSubTab('test');
-                          }}
-                        >
-                          Mở kiểm thử
-                        </button>
-                        <button
-                          type="button"
-                          className="btn btn-sm"
-                          onClick={() => void handleDeleteSample(s.id)}
-                        >
-                          <Trash2 size={13} />
-                        </button>
-                      </div>
-                    </div>
-                  );
-                })}
+              <div className="table-wrap">
+                <table className="data-table">
+                  <thead>
+                    <tr>
+                      <th>Tên mẫu &amp; Nguồn</th>
+                      <th>Nội dung thông báo</th>
+                      <th>Kết quả chạy thử</th>
+                      <th className="align-right">Thao tác</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {config.saved_samples.map((s) => {
+                      const br = batchResults[s.id];
+                      return (
+                        <tr key={s.id}>
+                          <td>
+                            <div style={{ fontWeight: 600 }}>{s.name}</div>
+                            <div className="chip-group" style={{ marginTop: 4 }}>
+                              <span className="badge badge-neutral">{s.source}</span>
+                              {s.sender && <span className="badge badge-brand">{s.sender}</span>}
+                            </div>
+                          </td>
+                          <td>
+                            <div className="up-sample-msg">{s.rawMessage}</div>
+                          </td>
+                          <td>
+                            {br ? (
+                              <span className={`badge ${br.matched && br.valid ? 'badge-success' : 'badge-danger'}`}>
+                                {br.matched && br.valid ? (
+                                  <CheckCircle2 size={12} aria-hidden="true" />
+                                ) : (
+                                  <AlertTriangle size={12} aria-hidden="true" />
+                                )}
+                                <span>
+                                  {br.matched && br.valid
+                                    ? `${formatVND(br.amount ?? 0)} (${br.rule || 'Matched'})`
+                                    : 'Lỗi / Không khớp'}
+                                </span>
+                              </span>
+                            ) : (
+                              <span className="field-hint">Chưa chạy</span>
+                            )}
+                          </td>
+                          <td className="align-right">
+                            <div className="up-action-cluster" style={{ justifyContent: 'flex-end' }}>
+                              <button
+                                type="button"
+                                className="btn btn-sm"
+                                onClick={() => {
+                                  setTestRawMessage(s.rawMessage);
+                                  setTestSource(s.source);
+                                  setTestSender(s.sender);
+                                  setTestMode('all');
+                                  setSubTab('test');
+                                }}
+                              >
+                                <Play size={13} aria-hidden="true" />
+                                <span>Mở kiểm thử</span>
+                              </button>
+                              <button
+                                type="button"
+                                className="btn btn-danger btn-sm"
+                                aria-label={`Xóa mẫu ${s.name}`}
+                                onClick={() => void handleDeleteSample(s.id)}
+                              >
+                                <Trash2 size={13} aria-hidden="true" />
+                              </button>
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
               </div>
             )}
           </section>
@@ -2102,67 +2533,99 @@ export const UniversalParserView: React.FC<UniversalParserViewProps> = ({
               <div>
                 <h2>API nhận thông báo đa nguồn (`/api/ingest/universal`)</h2>
                 <p className="panel-sub">
-                  Hỗ trợ Telegram Bot, Android MacroDroid, SMS Gateway, Webhook và Email đi chung một Parser Engine.
+                  Dùng chung một điểm cuối cho Android MacroDroid, Telegram Bot, SMS Gateway, Email và Webhook.
                 </p>
               </div>
-              <CopyButton value={universalIngestCurl} label="lệnh cURL" />
+              <CopyButton value={universalIngestCurl} label="lệnh cURL" text="Chép cURL" size="sm" />
             </div>
-            <pre style={{ margin: 0, padding: 12, borderRadius: 8, background: 'rgba(15,23,42,0.06)', fontSize: 12, overflowX: 'auto' }}>
-              {universalIngestCurl}
-            </pre>
+            <div className="panel-body">
+              <pre className="up-code-block">{universalIngestCurl}</pre>
+            </div>
           </section>
 
           <section className="panel">
             <div className="panel-header">
               <div>
                 <h2>Lịch sử xử lý &amp; Lỗi Parser gần đây</h2>
-                <p className="panel-sub">Theo dõi mọi thông báo bị bỏ qua, thiếu trường bắt buộc hoặc đã ghi nhận.</p>
+                <p className="panel-sub">Theo dõi mọi thông báo bị bỏ qua, thiếu trường bắt buộc hoặc đã ghi nhận vào sổ.</p>
               </div>
-              <div style={{ display: 'flex', gap: 8 }}>
-                <select
-                  value={logsStatusFilter}
-                  onChange={(e) => setLogsStatusFilter(e.target.value)}
-                >
-                  <option value="all">Tất cả trạng thái</option>
-                  <option value="skipped">Chỉ lỗi / Bị bỏ qua</option>
-                  <option value="processed">Thành công</option>
-                  <option value="duplicate">Trùng lặp</option>
-                </select>
+              <div className="up-action-cluster">
+                <div className="segmented" role="tablist" aria-label="Lọc trạng thái log">
+                  {[
+                    { id: 'all', label: 'Tất cả' },
+                    { id: 'skipped', label: 'Lỗi / Bỏ qua' },
+                    { id: 'processed', label: 'Thành công' },
+                    { id: 'duplicate', label: 'Trùng lặp' },
+                  ].map((opt) => (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      className={logsStatusFilter === opt.id ? 'is-active' : ''}
+                      onClick={() => setLogsStatusFilter(opt.id)}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
                 <button type="button" className="btn btn-sm" onClick={() => void loadLogs()} disabled={loadingLogs}>
-                  <RefreshCw size={13} /> Làm mới
+                  <RefreshCw size={13} aria-hidden="true" />
+                  <span>Làm mới</span>
                 </button>
               </div>
             </div>
+
             {logs.length === 0 ? (
-              <p style={{ opacity: 0.75 }}>Chưa có bản ghi log nào.</p>
+              <div className="empty-state" style={{ padding: '28px 16px' }}>
+                <div className="empty-state-icon">
+                  <History size={20} aria-hidden="true" />
+                </div>
+                <h3>Chưa có bản ghi nhật ký nào</h3>
+                <p>Các thông báo đi qua `/api/ingest/universal` hoặc được lưu từ Phòng Kiểm thử sẽ hiển thị tại đây.</p>
+              </div>
             ) : (
-              <div style={{ display: 'grid', gap: 8 }}>
-                {logs.map((ev) => (
-                  <div
-                    key={ev.id}
-                    style={{
-                      padding: 10,
-                      borderRadius: 8,
-                      border: '1px solid var(--border, #e2e8f0)',
-                      fontSize: 12.5,
-                    }}
-                  >
-                    <div style={{ display: 'flex', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
-                      <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
-                        <span className="pill">{ev.channel}</span>
-                        <span className="pill">{ev.status}</span>
-                        <strong>{ev.sender || '(không rõ nguồn gửi)'}</strong>
-                      </div>
-                      <span style={{ opacity: 0.7 }}>{ev.received_at}</span>
-                    </div>
-                    {ev.preview && <div style={{ marginTop: 4, opacity: 0.85 }}>{ev.preview}</div>}
-                    {ev.error_message && (
-                      <div style={{ marginTop: 4, color: '#dc2626', fontWeight: 600 }}>
-                        Lỗi Parser: {ev.error_message}
-                      </div>
-                    )}
-                  </div>
-                ))}
+              <div className="table-wrap">
+                <table className="data-table">
+                  <thead>
+                    <tr>
+                      <th>Nguồn &amp; Trạng thái</th>
+                      <th>Người gửi</th>
+                      <th>Nội dung / Chi tiết lỗi</th>
+                      <th>Thời gian</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {logs.map((ev) => {
+                      const statusClass =
+                        ev.status === 'processed'
+                          ? 'badge-success'
+                          : ev.status === 'duplicate'
+                            ? 'badge-info'
+                            : 'badge-danger';
+                      return (
+                        <tr key={ev.id}>
+                          <td>
+                            <div className="chip-group">
+                              <span className="badge badge-neutral">{ev.channel}</span>
+                              <span className={`badge ${statusClass}`}>{ev.status}</span>
+                            </div>
+                          </td>
+                          <td style={{ fontWeight: 600 }}>{ev.sender || '—'}</td>
+                          <td>
+                            {ev.preview && <div className="up-sample-msg">{ev.preview}</div>}
+                            {ev.error_message && (
+                              <div className="up-icon-danger" style={{ fontSize: 12, fontWeight: 600, marginTop: 4 }}>
+                                {ev.error_message}
+                              </div>
+                            )}
+                          </td>
+                          <td className="mono tabular" style={{ fontSize: 12, color: 'var(--ink-muted)', whiteSpace: 'nowrap' }}>
+                            {ev.received_at}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
               </div>
             )}
           </section>

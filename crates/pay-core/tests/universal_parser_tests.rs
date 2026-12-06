@@ -20,14 +20,14 @@ fn universal_parser_adapters_redos_template_builder_and_priority_fallback() {
     // 1. Input Source Adapters
     let android = adapt_input_source(
         &json!({
-            "message": "APP: ACB ONE\nTITLE: Biến động số dư\nBIG: ACB: TK 26420041(VND) + 360,000 luc 11:27 06/12/2026. So du 32,784,325. GD: AUTO9A4FEE\nTEXT: [not_text]"
+            "message": "APP: ACB ONE\nTITLE: Biến động số dư\nBIG: ACB: TK 10203040(VND) + 250,000 luc 09:15 03/12/2026. So du 15,250,000. GD: AUTO1A2B3C\nTEXT: [not_text]"
         }),
         None,
         None,
     );
     assert_eq!(android.source, "android_notification");
     assert_eq!(android.sender, "ACB ONE");
-    assert!(android.normalized_text.contains("+ 360,000"));
+    assert!(android.normalized_text.contains("+ 250,000"));
 
     let tg = adapt_input_source(
         &json!({
@@ -92,7 +92,7 @@ fn universal_parser_adapters_redos_template_builder_and_priority_fallback() {
     ];
     let res = run_universal_parser_engine(
         &json!({
-            "message": "ACB: TK 26420041(VND) + 360,000 luc 11:27 06/12/2026. So du 32,784,325. GD: CONG TY CO PHAN DICH VU DI DONG TRUC TUYEN CK, 160482132664-01638996391-AUTO9A4FEE"
+            "message": "ACB: TK 10203040(VND) + 250,000 luc 09:15 03/12/2026. So du 15,250,000. GD: CONG TY CO PHAN CONG NGHE PHAN MEM MAU VIET CK, 990011223344-09001112223-AUTO1A2B3C"
         }),
         Some("sms"),
         None,
@@ -104,16 +104,16 @@ fn universal_parser_adapters_redos_template_builder_and_priority_fallback() {
     );
     assert!(res.matched);
     assert!(res.validation.valid);
-    assert_eq!(res.normalized.amount, Some(360000.0));
+    assert_eq!(res.normalized.amount, Some(250000.0));
     assert_eq!(res.normalized.currency.as_deref(), Some("VND"));
     assert_eq!(res.normalized.direction, UniversalDirection::In);
-    assert_eq!(res.normalized.account.as_deref(), Some("26420041"));
-    assert_eq!(res.normalized.balance, Some(32784325.0));
+    assert_eq!(res.normalized.account.as_deref(), Some("10203040"));
+    assert_eq!(res.normalized.balance, Some(15250000.0));
     assert_eq!(
         res.normalized.occurred_at.as_deref(),
-        Some("2026-12-06T11:27:00+07:00")
+        Some("2026-12-03T09:15:00+07:00")
     );
-    assert_eq!(res.order_id.as_deref(), Some("AUTO9A4FEE"));
+    assert_eq!(res.order_id.as_deref(), Some("AUTO1A2B3C"));
 
     // 4. Priority fallback when high-priority rule fails validation
     let high_map: Map<String, Value> = serde_json::from_value(json!({
@@ -206,8 +206,8 @@ fn universal_parser_adapters_redos_template_builder_and_priority_fallback() {
 
     assert_eq!(parse_flexible_amount(Some("+ 1.500.000 đ")).0, Some(1500000.0));
     assert_eq!(
-        parse_flexible_datetime(Some("051226-20:40:24")).as_deref(),
-        Some("2026-12-05T20:40:24+07:00")
+        parse_flexible_datetime(Some("021226-18:30:45")).as_deref(),
+        Some("2026-12-02T18:30:45+07:00")
     );
 }
 
@@ -309,7 +309,7 @@ fn universal_parser_db_and_pipeline_integration() {
         assert_eq!(r2.outcome.status, IngestOutcomeStatus::Duplicate);
 
         // 2. Both ACB samples via built-in fallback in ingest_universal_payload
-        let acb_broken = "ACB: TK 26420041(VND) + 360,000 luc 11:27 06/12/2026. So du 32,784,325. GD: CONG TY CO PHAN DICH VU DI DONG TRUC TUYEN CK, 160482132664-01638996391-AUTO9A4FEE";
+        let acb_broken = "ACB: TK 10203040(VND) + 250,000 luc 09:15 03/12/2026. So du 15,250,000. GD: CONG TY CO PHAN CONG NGHE PHAN MEM MAU VIET CK, 990011223344-09001112223-AUTO1A2B3C";
         let r_acb1 = ingest_universal_payload(
             &db,
             &env_cfg,
@@ -327,13 +327,13 @@ fn universal_parser_db_and_pipeline_integration() {
         .await
         .expect("ingest acb1");
         assert_eq!(r_acb1.outcome.status, IngestOutcomeStatus::Processed);
-        assert_eq!(r_acb1.outcome.transaction.as_ref().unwrap().amount, 360_000);
+        assert_eq!(r_acb1.outcome.transaction.as_ref().unwrap().amount, 250_000);
         assert_eq!(
             r_acb1.outcome.transaction.as_ref().unwrap().order_id.as_deref(),
-            Some("AUTO9A4FEE")
+            Some("AUTO1A2B3C")
         );
 
-        let acb_good = "ACB: TK 26420041(VND) + 360,000 luc 20:40 05/12/2026. So du 30,934,325. GD: AUTOD44BA7D30F GD 6339IBT1fJU375YG 051226-20:40:24";
+        let acb_good = "ACB: TK 10203040(VND) + 250,000 luc 18:30 02/12/2026. So du 15,000,000. GD: AUTO9F8E7D6C5B GD 1122IBT9xYZ000AB 021226-18:30:45";
         let r_acb2 = ingest_universal_payload(
             &db,
             &env_cfg,
@@ -351,10 +351,10 @@ fn universal_parser_db_and_pipeline_integration() {
         .await
         .expect("ingest acb2");
         assert_eq!(r_acb2.outcome.status, IngestOutcomeStatus::Processed);
-        assert_eq!(r_acb2.outcome.transaction.as_ref().unwrap().amount, 360_000);
+        assert_eq!(r_acb2.outcome.transaction.as_ref().unwrap().amount, 250_000);
         assert_eq!(
             r_acb2.outcome.transaction.as_ref().unwrap().order_id.as_deref(),
-            Some("AUTOD44BA7D30F")
+            Some("AUTO9F8E7D6C5B")
         );
 
         // 3. Invalid payload logs error_message in inbound_events and does not create transaction
