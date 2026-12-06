@@ -19,7 +19,7 @@ use pay_core::universal_parser::{
 };
 use serde::Deserialize;
 use serde_json::{Map, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::d1::D1Executor;
 use crate::js_shims::{fill_random_bytes, now_iso, now_ms};
@@ -52,23 +52,15 @@ fn resolve_parser_owner(
             return sanitize_owner_id(Some(email));
         }
     }
-    let query_owner = uri.query().and_then(|q| {
-        q.split('&').find_map(|pair| {
-            let (k, v) = pair.split_once('=')?;
-            (k == "owner").then_some(v)
-        })
-    });
-    sanitize_owner_id(body_owner.or(query_owner))
+    let query_owner = query_param(uri, "owner");
+    sanitize_owner_id(body_owner.or(query_owner.as_deref()))
 }
 
 fn query_param(uri: &Uri, name: &str) -> Option<String> {
     let q = uri.query()?;
-    for pair in q.split('&') {
-        if let Some((k, v)) = pair.split_once('=') {
-            if k == name {
-                let decoded = v.replace('+', " ");
-                return Some(decoded);
-            }
+    for (k, v) in url::form_urlencoded::parse(q.as_bytes()) {
+        if k == name {
+            return Some(v.into_owned());
         }
     }
     None
@@ -224,14 +216,22 @@ pub async fn put_parser_config(
     let iso = now_iso();
     let ts = now_ms();
 
-    if let Some(fb) = obj.get("builtin_fallback_enabled").and_then(|v| v.as_bool()) {
-        current.builtin_fallback_enabled = fb;
+    if owner_id == "default" {
+        if let Some(fb) = obj.get("builtin_fallback_enabled").and_then(|v| v.as_bool()) {
+            current.builtin_fallback_enabled = fb;
+        }
     }
 
     if let Some(rules_val) = obj.get("rules") {
         let Some(arr) = rules_val.as_array() else {
             return error_json(StatusCode::BAD_REQUEST, "Danh sách quy tắc phải là mảng");
         };
+        let mut used_ids: HashSet<String> = current
+            .rules
+            .iter()
+            .filter(|r| sanitize_owner_id(Some(&r.owner_id)) != owner_id)
+            .map(|r| r.id.clone())
+            .collect();
         let mut next_owner_rules = Vec::new();
         for item in arr.iter().take(100) {
             let Some(mut rule_map) = item.as_object().cloned() else {
@@ -253,7 +253,13 @@ pub async fn put_parser_config(
                         .find(|r| r.id == id && sanitize_owner_id(Some(&r.owner_id)) == owner_id)
                 });
             match sanitize_universal_parser_rule_input(&rule_map, existing, &owner_id, &iso) {
-                Ok(r) => next_owner_rules.push(r),
+                Ok(mut r) => {
+                    if !used_ids.insert(r.id.clone()) {
+                        r.id = format!("upr_{ts}_{}", random_hex(4));
+                        used_ids.insert(r.id.clone());
+                    }
+                    next_owner_rules.push(r);
+                }
                 Err(err) => return error_json(StatusCode::BAD_REQUEST, &err),
             }
         }
@@ -267,6 +273,12 @@ pub async fn put_parser_config(
         let parsed_tmp = parse_universal_parser_config_json(Some(
             &serde_json::json!({ "saved_samples": samples_val }).to_string(),
         ));
+        let mut used_sample_ids: HashSet<String> = current
+            .saved_samples
+            .iter()
+            .filter(|s| sanitize_owner_id(Some(&s.owner_id)) != owner_id)
+            .map(|s| s.id.clone())
+            .collect();
         let owner_samples: Vec<UniversalParserSample> = parsed_tmp
             .saved_samples
             .into_iter()
@@ -276,8 +288,9 @@ pub async fn put_parser_config(
                 if s.created_at.trim().is_empty() {
                     s.created_at = iso.clone();
                 }
-                if s.id.trim().is_empty() {
-                    s.id = format!("ups_{ts}_{}", random_hex(3));
+                if s.id.trim().is_empty() || !used_sample_ids.insert(s.id.clone()) {
+                    s.id = format!("ups_{ts}_{}", random_hex(4));
+                    used_sample_ids.insert(s.id.clone());
                 }
                 s
             })
@@ -345,12 +358,19 @@ pub async fn post_parser_rule(
             "Đã đạt tối đa 100 quy tắc cho mỗi người dùng",
         );
     }
-    let rule = match sanitize_universal_parser_rule_input(&map, None, &owner_id, &iso) {
+    let mut rule = match sanitize_universal_parser_rule_input(&map, None, &owner_id, &iso) {
         Ok(r) => r,
         Err(err) => return error_json(StatusCode::BAD_REQUEST, &err),
     };
-    if cfg.rules.iter().any(|r| r.id == rule.id) {
+    if cfg
+        .rules
+        .iter()
+        .any(|r| sanitize_owner_id(Some(&r.owner_id)) == owner_id && r.id == rule.id)
+    {
         return error_json(StatusCode::CONFLICT, "ID quy tắc đã tồn tại");
+    }
+    if cfg.rules.iter().any(|r| r.id == rule.id) {
+        rule.id = format!("upr_{ts}_{}", random_hex(4));
     }
     cfg.rules.push(rule.clone());
     match save_universal_parser_config(&ctx.db, &cfg, &iso, ts).await {
@@ -836,6 +856,7 @@ pub struct ParserLogsQuery {
     channel: Option<String>,
     status: Option<String>,
     limit: Option<i64>,
+    include_payload: Option<String>,
 }
 
 #[worker::send]
@@ -850,11 +871,15 @@ pub async fn get_parser_logs(
         Ok(c) => c,
         Err(r) => return r,
     };
+    let include_payload = q
+        .include_payload
+        .as_deref()
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
     let filters = InboundEventFilters {
         channel: q.channel.as_deref(),
         status: q.status.as_deref(),
         limit: Some(q.limit.unwrap_or(50).clamp(1, 200)),
-        include_payload: true,
+        include_payload,
     };
     match list_inbound_events(&ctx.db, filters, &now_iso()).await {
         Ok(rows) => json_response(&serde_json::json!({ "data": rows }), StatusCode::OK, &[]),

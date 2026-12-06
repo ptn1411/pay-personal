@@ -169,18 +169,16 @@ if (hasCommand('rustup', env)) {
   }
 }
 
-// 3. Ensure worker-build is installed (try fast prebuilt binary via cargo-binstall first on Unix)
+// 3. Ensure worker-build is installed (reuse pre-installed cargo-binstall if available, otherwise cargo install --locked from crates.io)
 const workerBuildBin = process.platform === 'win32' ? 'worker-build.exe' : 'worker-build';
 if (!hasCommand('worker-build', env)) {
-  if (process.platform !== 'win32') {
-    console.log(`[build-rust] worker-build not found. Attempting fast install of v${WORKER_BUILD_VERSION}...`);
-    const binstallCmd = [
-      'if ! command -v cargo-binstall >/dev/null 2>&1; then',
-      '  curl -L --proto "=https" --tlsv1.2 -sSf https://raw.githubusercontent.com/cargo-bins/cargo-binstall/main/install-from-binstall-release.sh | bash;',
-      'fi;',
-      `cargo-binstall --no-confirm --locked worker-build@${WORKER_BUILD_VERSION}`,
-    ].join(' ');
-    spawnSync('sh', ['-lc', binstallCmd], { cwd: REPO_ROOT, env, stdio: 'inherit' });
+  if (process.platform !== 'win32' && hasCommand('cargo-binstall', env)) {
+    console.log(`[build-rust] worker-build not found. Installing v${WORKER_BUILD_VERSION} via preinstalled cargo-binstall...`);
+    spawnSync(
+      'cargo-binstall',
+      ['--no-confirm', '--locked', `worker-build@${WORKER_BUILD_VERSION}`],
+      { cwd: REPO_ROOT, env, stdio: 'inherit', shell: false },
+    );
     env = buildAugmentedEnv();
   }
 

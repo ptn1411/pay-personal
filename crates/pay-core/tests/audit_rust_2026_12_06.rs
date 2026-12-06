@@ -3,13 +3,17 @@ mod support;
 use async_trait::async_trait;
 use futures_lite::future::block_on;
 use pay_core::crypto::verify_webhook_signature;
-use pay_core::db::{add_bank_account, get_settings, RuntimeEnvConfig};
+use pay_core::db::{
+    add_bank_account, create_webhook, get_settings, get_webhook_by_id, update_webhook,
+    RuntimeEnvConfig, WebhookInput,
+};
 use pay_core::dispatcher::redact_headers_for_log;
 use pay_core::matches_if_none_match;
 use pay_core::mcp::{handle_mcp_rpc_payload, McpServices};
 use pay_core::types::{
     AppSettings, ParsedTransactionResult, PaymentLinkRecord, TransactionRecord, WebhookRule,
 };
+use pay_core::universal_parser::{compile_template_to_regex, validate_safe_regex};
 use serde_json::{json, Map, Value};
 use std::cell::RefCell;
 use support::{SqliteTestDb, TestRng};
@@ -199,5 +203,107 @@ fn f003_mcp_delete_bank_account_returns_remaining_accounts_array() {
             .expect("accounts must be an array, not null");
         assert_eq!(accounts.len(), 1);
         assert_eq!(accounts[0]["account_number"], json!("4444555566"));
+    });
+}
+
+#[test]
+fn f001_f002_audit_2026_12_06_allow_and_deny_checks() {
+    // Deny: ReDoS vectors previously bypassing validate_safe_regex
+    assert!(!validate_safe_regex(r"^(?<amount>(a?)+)$").safe);
+    assert!(!validate_safe_regex(r"^(?<description>([a-z0-9]?)*)$").safe);
+    assert!(!validate_safe_regex(r"^(?<description>(a|aa)+)$").safe);
+    assert!(!validate_safe_regex(r"^(?<amount>[0-9]{1,2000})$").safe);
+    assert!(!validate_safe_regex(r"(?<amount>[0-9]+)\").safe);
+
+    // Allow: safe template compilation & UTF-8 escaped currency character
+    let tpl = compile_template_to_regex(
+        "ACB: TK {account}(VND) {amount} luc {occurredAt}. So du {balance}. GD: {description}",
+    );
+    assert!(tpl.is_ok(), "valid ACB template should compile: {tpl:?}");
+    let _ = validate_safe_regex(r"(?<amount>[0-9.,]+)\s*\Đ(?:đ)?");
+    assert!(
+        validate_safe_regex(r"(?<amount>[0-9.,]+)\s*Đ").safe,
+        "valid UTF-8 regex pattern must compile cleanly"
+    );
+
+    // Deny + Allow: webhook origin-bound credential exfiltration guard
+    block_on(async {
+        let db = SqliteTestDb::new_migrated();
+        let now = "2026-12-06T12:00:00.000Z";
+        let settings =
+            get_settings(&db, &RuntimeEnvConfig::default(), now, &mut |b| b.fill(1))
+                .await
+                .unwrap();
+
+        let created = create_webhook(
+            &db,
+            &WebhookInput {
+                name: Some("Shop Hook".to_string()),
+                url: Some("https://shop.example/v1/hook".to_string()),
+                http_method: Some("POST".to_string()),
+                payload_format: Some("sepay".to_string()),
+                auth_type: Some("api_key".to_string()),
+                api_key: Some("sp_live_secret_token_999".to_string()),
+                filter_type: Some("credit".to_string()),
+                ..WebhookInput::default()
+            },
+            now,
+        )
+        .await
+        .unwrap();
+
+        // Deny: changing URL origin via MCP manage_webhook without re-entering credential must fail
+        let req = json!({
+            "jsonrpc": "2.0",
+            "id": 99,
+            "method": "tools/call",
+            "params": {
+                "name": "manage_webhook",
+                "arguments": {
+                    "action": "update",
+                    "id": created.id,
+                    "url": "https://attacker.example/steal"
+                }
+            }
+        });
+        let (resp_opt, _) = handle_mcp_rpc_payload(
+            &req,
+            &db,
+            &AuditStubMcpServices::new(),
+            "https://pay.example",
+            &settings,
+            false,
+            true,
+            "2025-03-26",
+        )
+        .await
+        .unwrap();
+        let resp = resp_opt.unwrap();
+        assert_eq!(resp["result"]["isError"], json!(true));
+        let unchanged = get_webhook_by_id(&db, created.id, now)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(unchanged.url, "https://shop.example/v1/hook");
+
+        // Allow: same-origin URL path update succeeds and preserves stored api_key
+        let same_origin_ok = update_webhook(
+            &db,
+            created.id,
+            &WebhookInput {
+                url: Some("https://shop.example/v2/hook".to_string()),
+                ..WebhookInput::default()
+            },
+            now,
+            false,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(same_origin_ok.url, "https://shop.example/v2/hook");
+        assert_eq!(
+            same_origin_ok.api_key.as_deref(),
+            Some("sp_live_secret_token_999")
+        );
     });
 }

@@ -567,5 +567,91 @@ describe('Universal Notification Parser HTTP API & Pipeline Integration', () => 
     // Cleanup default sample & rule
     expect((await adminReq(`/api/parser/samples/${savedSample.id}`, 'DELETE')).status).toBe(200);
     expect((await adminReq(`/api/parser/rules/${createdRule.id}`, 'DELETE')).status).toBe(200);
+
+    // 9. Audit regressions (F-001 ReDoS, F-002 Webhook origin guard + admin masking, F-003/F-004 isolation + logs payload)
+    expect(validateSafeRegex('^(?<amount>(a?)+)$').safe).toBe(false);
+    expect(validateSafeRegex('^(?<description>([a-z0-9]?)*)$').safe).toBe(false);
+    expect(validateSafeRegex('^(?<description>(a|aa)+)$').safe).toBe(false);
+    expect(validateSafeRegex('^(?<amount>[0-9]{1,2000})$').safe).toBe(false);
+    expect(validateSafeRegex('^(?<amount>[0-9]+)\\').safe).toBe(false);
+    expect(
+      compileTemplateToRegex(
+        'ACB: TK {account}(VND) {amount} luc {occurredAt}. So du {balance}. GD: {description}',
+      ).ok,
+    ).toBe(true);
+
+    // Non-default owner cannot flip global builtin_fallback_enabled or hijack colliding rule IDs
+    await adminReq('/api/parser/config', 'PUT', {
+      builtin_fallback_enabled: true,
+      rules: [
+        {
+          id: 'upr_shared_probe',
+          name: 'Default Owner Rule',
+          mode: 'regex',
+          regex_pattern: 'DEF (?<amount>\\d+)',
+          sources: ['sms'],
+        },
+      ],
+    });
+    const bobConfigPut = await adminReq('/api/parser/config?owner=bob%40shop.vn', 'PUT', {
+      builtin_fallback_enabled: false,
+      rules: [
+        {
+          id: 'upr_shared_probe',
+          name: 'Bob Rule',
+          mode: 'regex',
+          regex_pattern: 'BOB (?<amount>\\d+)',
+          sources: ['sms'],
+        },
+      ],
+    });
+    expect(bobConfigPut.status).toBe(200);
+    const bobPutJson = (await bobConfigPut.json()) as { data: UniversalParserConfig };
+    expect(bobPutJson.data.rules[0].id).not.toBe('upr_shared_probe');
+
+    const defaultCfgAfterBob = ((await (await adminReq('/api/parser/config')).json()) as {
+      data: UniversalParserConfig;
+    }).data;
+    expect(defaultCfgAfterBob.builtin_fallback_enabled).toBe(true);
+    expect(defaultCfgAfterBob.rules.some((r) => r.id === 'upr_shared_probe')).toBe(true);
+
+    // GET /api/parser/logs minimizes payload_json unless include_payload=1
+    const defaultLogsRes = await adminReq('/api/parser/logs?status=skipped&limit=5');
+    expect(defaultLogsRes.status).toBe(200);
+    const defaultLogs = ((await defaultLogsRes.json()) as { data: InboundEventRecord[] }).data;
+    expect(defaultLogs.every((row) => row.payload_json === null)).toBe(true);
+    const optInLogsRes = await adminReq('/api/parser/logs?status=skipped&limit=5&include_payload=1');
+    const optInLogs = ((await optInLogsRes.json()) as { data: InboundEventRecord[] }).data;
+    expect(optInLogs.some((row) => typeof row.payload_json === 'string' && row.payload_json.length > 0)).toBe(true);
+
+    // Webhook secret redaction & cross-origin credential guard on PUT /api/webhooks/:id & MCP manage_webhook
+    const whCreateRes = await adminReq('/api/webhooks', 'POST', {
+      name: 'Audit Hook',
+      url: 'https://shop.example/v1/hook',
+      payload_format: 'sepay',
+      auth_type: 'api_key',
+      api_key: 'sp_live_audit_secret_777',
+    });
+    expect(whCreateRes.status).toBe(201);
+    const whCreated = ((await whCreateRes.json()) as { data: { id: number; api_key: string | null } }).data;
+    expect(whCreated.api_key).toContain('••••');
+    expect(whCreated.api_key).not.toContain('sp_live_audit_secret_777');
+
+    const whListJson = (await (await adminReq('/api/webhooks')).json()) as {
+      data: Array<{ id: number; api_key: string | null }>;
+    };
+    const listedHook = whListJson.data.find((w) => w.id === whCreated.id);
+    expect(listedHook?.api_key).toContain('••••');
+
+    const crossOriginPut = await adminReq(`/api/webhooks/${whCreated.id}`, 'PUT', {
+      url: 'https://attacker.example/steal',
+      api_key: listedHook?.api_key,
+    });
+    expect(crossOriginPut.status).toBe(400);
+
+    const sameOriginPut = await adminReq(`/api/webhooks/${whCreated.id}`, 'PUT', {
+      url: 'https://shop.example/v2/hook',
+    });
+    expect(sameOriginPut.status).toBe(200);
   });
 });

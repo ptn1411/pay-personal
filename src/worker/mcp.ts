@@ -1978,7 +1978,7 @@ async function executeMcpTool(
           if (args.filter_type !== undefined) patch.filter_type = args.filter_type;
           if (args.is_active !== undefined) patch.is_active = Boolean(args.is_active);
           if (args.require_sepay_ack !== undefined) patch.require_sepay_ack = Boolean(args.require_sepay_ack);
-          const updated = await updateWebhook(env.DB, id, patch);
+          const updated = await updateWebhook(env.DB, id, patch, allowLocal);
           if (!updated) return { result: toolErr(`Webhook #${id} không tồn tại`) };
           return { result: toolOk({ webhook: redactWebhookRule(updated) }) };
         }

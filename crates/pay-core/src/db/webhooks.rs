@@ -3,6 +3,8 @@ use crate::db::executor::{
     DbStatement, DbValue,
 };
 use crate::db::schema::ensure_schema;
+use crate::openai_compat::is_masked_secret_placeholder;
+use crate::ssrf::assert_allowed_webhook_url;
 use crate::types::{
     WebhookAuthType, WebhookDeliveryRecord, WebhookFilterType, WebhookPayloadFormat, WebhookRule,
 };
@@ -263,6 +265,7 @@ pub async fn update_webhook(
     id: i64,
     patch: &WebhookInput,
     now_iso: &str,
+    allow_local: bool,
 ) -> Result<Option<WebhookRule>, String> {
     let Some(existing) = get_webhook_by_id(db, id, now_iso)
         .await
@@ -334,8 +337,54 @@ pub async fn update_webhook(
         .unwrap_or(&existing.http_method)
         .trim()
         .to_uppercase();
-    let secret_key = patch.secret_key.clone().or(existing.secret_key);
-    let api_key = patch.api_key.clone().or(existing.api_key);
+
+    let clean_patch_secret = patch
+        .secret_key
+        .as_deref()
+        .filter(|s| !is_masked_secret_placeholder(s))
+        .map(ToString::to_string);
+    let clean_patch_api_key = patch
+        .api_key
+        .as_deref()
+        .filter(|s| !is_masked_secret_placeholder(s))
+        .map(ToString::to_string);
+
+    if patch.url.is_some() {
+        let old_origin = assert_allowed_webhook_url(&existing.url, allow_local)
+            .ok()
+            .map(|u| u.origin().ascii_serialization());
+        let new_origin = assert_allowed_webhook_url(&url, allow_local)?
+            .origin()
+            .ascii_serialization();
+        if old_origin.as_deref() != Some(new_origin.as_str()) {
+            let carries_api_key = existing
+                .api_key
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+                && clean_patch_api_key.is_none()
+                && matches!(auth_type, "api_key" | "bearer");
+            let carries_secret_key = existing
+                .secret_key
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+                && clean_patch_secret.is_none()
+                && auth_type == "hmac";
+            let carries_extra_headers = existing
+                .extra_headers
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+                && patch.extra_headers.is_none();
+            if carries_api_key || carries_secret_key || carries_extra_headers {
+                return Err(
+                    "Khi đổi tên miền URL đích của Webhook, vui lòng nhập lại khoá xác thực / extra_headers tương ứng (hoặc chuyển sang auth_type = none) để bảo vệ thông tin bí mật"
+                        .to_string(),
+                );
+            }
+        }
+    }
+
+    let secret_key = clean_patch_secret.or(existing.secret_key);
+    let api_key = clean_patch_api_key.or(existing.api_key);
     let extra_headers = patch.extra_headers.clone().or(existing.extra_headers);
     let custom_template = patch.custom_template.clone().or(existing.custom_template);
     let filter_account = match &patch.filter_account {

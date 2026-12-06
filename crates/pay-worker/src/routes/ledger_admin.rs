@@ -557,7 +557,7 @@ pub async fn put_webhook(
         patch.api_key = None;
     }
 
-    match update_webhook(&ctx.db, id, &patch, &now_iso()).await {
+    match update_webhook(&ctx.db, id, &patch, &now_iso(), state.env.allow_local_webhooks()).await {
         Ok(Some(rule)) => json_response(
             &serde_json::json!({ "data": redact_webhook_rule(rule) }),
             StatusCode::OK,

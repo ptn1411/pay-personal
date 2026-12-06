@@ -109,15 +109,24 @@ export function validateSafeRegex(rawPattern: string): SafeRegexCheckResult {
     };
   }
 
-  // Detect nested quantifiers (star height > 1) and chained quantifiers like a** or (a+)+
-  const frameHasQuant: boolean[] = [false];
+  // Detect nested quantifiers (star height > 1), quantified alternation (a|aa)+, and chained quantifiers like a** or (a?)+
+  const frames: Array<{ hasQuant: boolean; hasAlt: boolean }> = [{ hasQuant: false, hasAlt: false }];
   let inClass = false;
+  let justOpenedGroup = false;
   let i = 0;
   let wildcardRuns = 0;
 
   while (i < pattern.length) {
     const ch = pattern[i];
     if (ch === '\\') {
+      justOpenedGroup = false;
+      if (i + 1 >= pattern.length) {
+        return {
+          safe: false,
+          normalizedPattern: '',
+          error: 'Ký tự escape \\ ở cuối Regex không hợp lệ',
+        };
+      }
       i += 2;
       continue;
     }
@@ -126,6 +135,8 @@ export function validateSafeRegex(rawPattern: string): SafeRegexCheckResult {
       i += 1;
       continue;
     }
+    const wasOpenGroup = justOpenedGroup;
+    justOpenedGroup = false;
     if (ch === '[') {
       inClass = true;
       i += 1;
@@ -142,28 +153,47 @@ export function validateSafeRegex(rawPattern: string): SafeRegexCheckResult {
       }
     }
     if (ch === '(') {
-      frameHasQuant.push(false);
+      frames.push({ hasQuant: false, hasAlt: false });
+      justOpenedGroup = true;
+      i += 1;
+      continue;
+    }
+    if (ch === '|') {
+      frames[frames.length - 1].hasAlt = true;
+      i += 1;
+      continue;
+    }
+    if (ch === '?') {
+      if (!wasOpenGroup) {
+        const next = pattern[i + 1];
+        if (next === '*' || next === '+' || next === '{') {
+          return { safe: false, normalizedPattern: '', error: 'Phát hiện quantifier lặp liên tiếp không hợp lệ' };
+        }
+        frames[frames.length - 1].hasQuant = true;
+      }
       i += 1;
       continue;
     }
     if (ch === ')') {
-      if (frameHasQuant.length <= 1) {
+      if (frames.length <= 1) {
         return { safe: false, normalizedPattern: '', error: 'Dấu ngoặc đóng ) không khớp trong Regex' };
       }
-      const groupHadInnerQuant = frameHasQuant.pop() ?? false;
-      if (groupHadInnerQuant) {
-        frameHasQuant[frameHasQuant.length - 1] = true;
-      }
+      const popped = frames.pop() ?? { hasQuant: false, hasAlt: false };
+      const top = frames[frames.length - 1];
+      if (popped.hasQuant) top.hasQuant = true;
+      if (popped.hasAlt) top.hasAlt = true;
       const next = pattern[i + 1];
       if (next === '*' || next === '+' || next === '{') {
-        if (groupHadInnerQuant) {
+        if (popped.hasQuant || popped.hasAlt) {
           return {
             safe: false,
             normalizedPattern: '',
-            error: 'Phát hiện quantifier lồng nhau (ReDoS risk), ví dụ (.+)+ hoặc ([0-9]+)*',
+            error: 'Phát hiện nhóm lặp chứa quantifier hoặc nhánh | dễ gây ReDoS, ví dụ (a?)+ hoặc (a|aa)+',
           };
         }
-        frameHasQuant[frameHasQuant.length - 1] = true;
+        top.hasQuant = true;
+      } else if (next === '?') {
+        top.hasQuant = true;
       }
       i += 1;
       continue;
@@ -173,7 +203,7 @@ export function validateSafeRegex(rawPattern: string): SafeRegexCheckResult {
       if (next === '*' || next === '+' || next === '{') {
         return { safe: false, normalizedPattern: '', error: 'Phát hiện quantifier lặp liên tiếp không hợp lệ' };
       }
-      frameHasQuant[frameHasQuant.length - 1] = true;
+      frames[frames.length - 1].hasQuant = true;
       i += 1;
       continue;
     }
@@ -182,13 +212,27 @@ export function validateSafeRegex(rawPattern: string): SafeRegexCheckResult {
       if (braceClose > i + 1) {
         const innerBrace = pattern.slice(i + 1, braceClose);
         if (/^[0-9]+(?:,[0-9]*)?$/.test(innerBrace)) {
+          const commaIdx = innerBrace.indexOf(',');
+          const minRep = Number(commaIdx >= 0 ? innerBrace.slice(0, commaIdx) : innerBrace);
+          const maxRaw = commaIdx >= 0 ? innerBrace.slice(commaIdx + 1) : '';
+          const maxRep = maxRaw ? Number(maxRaw) : undefined;
+          if (
+            !Number.isFinite(minRep) ||
+            minRep > 512 ||
+            (maxRep !== undefined && (!Number.isFinite(maxRep) || maxRep < minRep || maxRep > 512))
+          ) {
+            return {
+              safe: false,
+              normalizedPattern: '',
+              error: 'Giới hạn lặp {m,n} không hợp lệ hoặc vượt quá 512',
+            };
+          }
           const afterBrace = pattern[braceClose + 1];
           if (afterBrace === '*' || afterBrace === '+' || afterBrace === '{') {
             return { safe: false, normalizedPattern: '', error: 'Phát hiện quantifier lồng sau {m,n}' };
           }
-          // Exact fixed repetition like {3} is deterministic (O(1) ambiguity); variable ranges like {1,3} count as variable quantifiers
-          if (innerBrace.includes(',')) {
-            frameHasQuant[frameHasQuant.length - 1] = true;
+          if (commaIdx >= 0 && (maxRep === undefined || minRep !== maxRep)) {
+            frames[frames.length - 1].hasQuant = true;
           }
           i = braceClose + 1;
           continue;
@@ -198,7 +242,7 @@ export function validateSafeRegex(rawPattern: string): SafeRegexCheckResult {
     i += 1;
   }
 
-  if (inClass || frameHasQuant.length !== 1) {
+  if (inClass || frames.length !== 1) {
     return { safe: false, normalizedPattern: '', error: 'Dấu ngoặc () hoặc [] chưa được đóng đúng cách' };
   }
 

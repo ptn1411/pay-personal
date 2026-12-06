@@ -35,6 +35,7 @@ import { generateVietQRPayload, normalizeAccountNumber } from '../shared/vietqr'
 import { classifyWithWorkersAi, isAiRuntimeAvailable, shouldInvokeAiFallback } from './ai-classifier';
 import {
   fetchOpenAiCompatibleModels,
+  maskSecretPreview,
   resolveOpenAiEndpoints,
   resolveOriginBoundSecret,
   resolveSubmittedAiApiKey,
@@ -2082,7 +2083,12 @@ async function handleVisionVerifyReceipt(params: {
   // Outbound Webhooks CRUD & Live Test
   if (path === '/api/webhooks') {
     if (method === 'GET') {
-      return json({ data: await listWebhooks(env.DB) });
+      const rules = (await listWebhooks(env.DB)).map((w) => ({
+        ...w,
+        secret_key: w.secret_key?.trim() ? maskSecretPreview(w.secret_key) : w.secret_key,
+        api_key: w.api_key?.trim() ? maskSecretPreview(w.api_key) : w.api_key,
+      }));
+      return json({ data: rules });
     }
     if (method === 'POST') {
       const body = await readJsonBody<Record<string, unknown>>(request);
@@ -2091,7 +2097,16 @@ async function handleVisionVerifyReceipt(params: {
         assertAllowedWebhookUrl(String(body.url), allowLocal);
         body.http_method = normalizeWebhookMethod(body.http_method as string | undefined);
         const created = await createWebhook(env.DB, body);
-        return json({ data: created }, 201);
+        return json(
+          {
+            data: {
+              ...created,
+              secret_key: created.secret_key?.trim() ? maskSecretPreview(created.secret_key) : created.secret_key,
+              api_key: created.api_key?.trim() ? maskSecretPreview(created.api_key) : created.api_key,
+            },
+          },
+          201,
+        );
       } catch (err) {
         return json({ error: err instanceof Error ? err.message : 'Cấu hình Webhook không hợp lệ' }, 400);
       }
@@ -2109,9 +2124,15 @@ async function handleVisionVerifyReceipt(params: {
         if (body.http_method !== undefined) {
           body.http_method = normalizeWebhookMethod(body.http_method as string | undefined);
         }
-        const updated = await updateWebhook(env.DB, whId, body);
+        const updated = await updateWebhook(env.DB, whId, body, allowLocal);
         if (!updated) return json({ error: 'Webhook không tồn tại' }, 404);
-        return json({ data: updated });
+        return json({
+          data: {
+            ...updated,
+            secret_key: updated.secret_key?.trim() ? maskSecretPreview(updated.secret_key) : updated.secret_key,
+            api_key: updated.api_key?.trim() ? maskSecretPreview(updated.api_key) : updated.api_key,
+          },
+        });
       } catch (err) {
         return json({ error: err instanceof Error ? err.message : 'Cấu hình Webhook không hợp lệ' }, 400);
       }
@@ -2860,6 +2881,8 @@ async function handleVisionVerifyReceipt(params: {
 
     let nextRules = current.rules;
     if (Array.isArray(body.rules)) {
+      const otherRules = current.rules.filter((r) => sanitizeOwnerId(r.owner_id) !== ownerId);
+      const usedIds = new Set(otherRules.map((r) => r.id));
       const sanitizedOwnerRules: UniversalParserRule[] = [];
       for (const rawRule of body.rules.slice(0, 100)) {
         if (!rawRule || typeof rawRule !== 'object') {
@@ -2873,34 +2896,46 @@ async function handleVisionVerifyReceipt(params: {
         if (res.error || !res.rule) {
           return json({ error: res.error || 'Quy tắc không hợp lệ' }, 400);
         }
-        sanitizedOwnerRules.push(res.rule);
+        let ruleObj = res.rule;
+        if (usedIds.has(ruleObj.id)) {
+          ruleObj = {
+            ...ruleObj,
+            id: `upr_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`,
+          };
+        }
+        usedIds.add(ruleObj.id);
+        sanitizedOwnerRules.push(ruleObj);
       }
-      nextRules = [
-        ...current.rules.filter((r) => sanitizeOwnerId(r.owner_id) !== ownerId),
-        ...sanitizedOwnerRules,
-      ];
+      nextRules = [...otherRules, ...sanitizedOwnerRules];
     }
 
     let nextSamples = current.saved_samples;
     if (Array.isArray(body.saved_samples)) {
+      const otherSamples = current.saved_samples.filter((s) => sanitizeOwnerId(s.owner_id) !== ownerId);
+      const usedSampleIds = new Set(otherSamples.map((s) => s.id));
       const parsedTmp = parseUniversalParserConfigJson(
         JSON.stringify({ saved_samples: body.saved_samples }),
       );
-      const ownerSamples: UniversalParserSample[] = parsedTmp.saved_samples.slice(0, 100).map((s) => ({
-        ...s,
-        owner_id: ownerId,
-        created_at: s.created_at || nowIso,
-      }));
-      nextSamples = [
-        ...current.saved_samples.filter((s) => sanitizeOwnerId(s.owner_id) !== ownerId),
-        ...ownerSamples,
-      ];
+      const ownerSamples: UniversalParserSample[] = parsedTmp.saved_samples.slice(0, 100).map((s) => {
+        let sampleId = (s.id || '').trim();
+        if (!sampleId || usedSampleIds.has(sampleId)) {
+          sampleId = `ups_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+        }
+        usedSampleIds.add(sampleId);
+        return {
+          ...s,
+          id: sampleId,
+          owner_id: ownerId,
+          created_at: s.created_at || nowIso,
+        };
+      });
+      nextSamples = [...otherSamples, ...ownerSamples];
     }
 
     const nextConfig: UniversalParserConfig = {
       schema_version: current.schema_version,
       builtin_fallback_enabled:
-        typeof body.builtin_fallback_enabled === 'boolean'
+        ownerId === 'default' && typeof body.builtin_fallback_enabled === 'boolean'
           ? body.builtin_fallback_enabled
           : current.builtin_fallback_enabled,
       rules: nextRules,
@@ -2926,12 +2961,19 @@ async function handleVisionVerifyReceipt(params: {
     if (res.error || !res.rule) {
       return json({ error: res.error || 'Quy tắc không hợp lệ' }, 400);
     }
-    if (cfg.rules.some((r) => r.id === res.rule!.id)) {
+    if (cfg.rules.some((r) => sanitizeOwnerId(r.owner_id) === ownerId && r.id === res.rule!.id)) {
       return json({ error: 'ID quy tắc đã tồn tại' }, 409);
     }
-    const next: UniversalParserConfig = { ...cfg, rules: [...cfg.rules, res.rule] };
+    let createdRule = res.rule;
+    if (cfg.rules.some((r) => r.id === createdRule.id)) {
+      createdRule = {
+        ...createdRule,
+        id: `upr_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`,
+      };
+    }
+    const next: UniversalParserConfig = { ...cfg, rules: [...cfg.rules, createdRule] };
     await saveUniversalParserConfig(env.DB, next);
-    return json({ data: res.rule });
+    return json({ data: createdRule });
   }
 
   const parserRuleActionMatch = path.match(/^\/api\/parser\/rules\/([^/]+)\/(toggle|restore-version)$/);
@@ -3211,11 +3253,13 @@ async function handleVisionVerifyReceipt(params: {
     const channel = url.searchParams.get('channel') || undefined;
     const status = url.searchParams.get('status') || undefined;
     const limit = Math.min(200, Math.max(1, Number(url.searchParams.get('limit') || 50)));
+    const includePayloadParam = url.searchParams.get('include_payload');
+    const includePayload = includePayloadParam === '1' || includePayloadParam?.toLowerCase() === 'true';
     const rows = await listInboundEvents(env.DB, {
       channel,
       status,
       limit,
-      includePayload: true,
+      includePayload,
     });
     return json({ data: rows });
   }

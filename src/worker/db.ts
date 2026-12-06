@@ -2087,10 +2087,28 @@ export async function updateWebhook(
   db: D1Database,
   id: number,
   patch: Partial<WebhookRule>,
+  allowLocal = false,
 ): Promise<WebhookRule | null> {
   const existing = await getWebhookById(db, id);
   if (!existing) return null;
-  const merged = { ...existing, ...patch };
+
+  const cleanPatchSecret =
+    patch.secret_key !== undefined &&
+    (patch.secret_key === null || !isMaskedSecretPlaceholder(String(patch.secret_key)))
+      ? patch.secret_key
+      : undefined;
+  const cleanPatchApiKey =
+    patch.api_key !== undefined &&
+    (patch.api_key === null || !isMaskedSecretPlaceholder(String(patch.api_key)))
+      ? patch.api_key
+      : undefined;
+
+  const merged = {
+    ...existing,
+    ...patch,
+    secret_key: cleanPatchSecret !== undefined ? cleanPatchSecret : existing.secret_key,
+    api_key: cleanPatchApiKey !== undefined ? cleanPatchApiKey : existing.api_key,
+  };
   if (!VALID_PAYLOAD_FORMATS.has(merged.payload_format)) throw new Error('Định dạng payload_format không hợp lệ');
   if (!VALID_AUTH_TYPES.has(merged.auth_type)) throw new Error('Loại xác thực auth_type không hợp lệ');
   if (!VALID_FILTER_TYPES.has(merged.filter_type)) throw new Error('Loại lọc filter_type không hợp lệ');
@@ -2098,6 +2116,34 @@ export async function updateWebhook(
   const codePrefixes = sanitizeStringArray(merged.code_prefixes, 'code_prefixes');
   const rawMinAmt = Number(merged.min_amount || 0);
   const minAmount = Number.isFinite(rawMinAmt) ? Math.max(0, rawMinAmt) : 0;
+
+  if (patch.url !== undefined) {
+    const newOrigin = assertAllowedWebhookUrl(String(merged.url || '').trim(), allowLocal).origin.toLowerCase();
+    let oldOrigin: string | null = null;
+    try {
+      oldOrigin = assertAllowedWebhookUrl(String(existing.url || '').trim(), allowLocal).origin.toLowerCase();
+    } catch {
+      oldOrigin = null;
+    }
+    if (oldOrigin !== newOrigin) {
+      const carriesApiKey =
+        Boolean(existing.api_key && existing.api_key.trim()) &&
+        cleanPatchApiKey === undefined &&
+        (merged.auth_type === 'api_key' || merged.auth_type === 'bearer');
+      const carriesSecretKey =
+        Boolean(existing.secret_key && existing.secret_key.trim()) &&
+        cleanPatchSecret === undefined &&
+        merged.auth_type === 'hmac';
+      const carriesExtraHeaders =
+        Boolean(existing.extra_headers && existing.extra_headers.trim()) && patch.extra_headers === undefined;
+      if (carriesApiKey || carriesSecretKey || carriesExtraHeaders) {
+        throw new Error(
+          'Khi đổi tên miền URL đích của Webhook, vui lòng nhập lại khoá xác thực / extra_headers tương ứng (hoặc chuyển sang auth_type = none) để bảo vệ thông tin bí mật',
+        );
+      }
+    }
+  }
+
   const now = new Date().toISOString();
 
   await db

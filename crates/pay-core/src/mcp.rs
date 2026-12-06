@@ -1644,7 +1644,7 @@ pub async fn execute_mcp_tool(
                             require_sepay_ack: args.get("require_sepay_ack").map(value_is_truthy),
                             ..WebhookInput::default()
                         };
-                        let updated = update_webhook(db, id, &input, &now_iso).await?;
+                        let updated = update_webhook(db, id, &input, &now_iso, allow_local).await?;
                         let Some(rule) = updated else {
                             return Ok(tool_err(&format!("Webhook #{id} không tồn tại")));
                         };

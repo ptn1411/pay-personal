@@ -145,24 +145,37 @@ pub fn validate_safe_regex(raw_pattern: &str) -> SafeRegexCheckResult {
     }
 
     let bytes = pattern.as_bytes();
-    let mut frame_has_quant: Vec<bool> = vec![false];
+    let mut frames: Vec<(bool, bool)> = vec![(false, false)];
     let mut in_class = false;
+    let mut just_opened_group = false;
     let mut i = 0usize;
     let mut wildcard_runs = 0usize;
 
     while i < bytes.len() {
         let ch = bytes[i];
         if ch == b'\\' {
-            i += 2;
+            just_opened_group = false;
+            if i + 1 >= bytes.len() {
+                return SafeRegexCheckResult {
+                    safe: false,
+                    normalized_pattern: String::new(),
+                    error: Some("Ký tự escape \\ ở cuối Regex không hợp lệ".to_string()),
+                };
+            }
+            let step = pattern[i + 1..].chars().next().map_or(1, char::len_utf8);
+            i += 1 + step;
             continue;
         }
         if in_class {
             if ch == b']' {
                 in_class = false;
             }
-            i += 1;
+            let step = pattern[i..].chars().next().map_or(1, char::len_utf8);
+            i += step;
             continue;
         }
+        let was_open_group = just_opened_group;
+        just_opened_group = false;
         if ch == b'[' {
             in_class = true;
             i += 1;
@@ -182,37 +195,68 @@ pub fn validate_safe_regex(raw_pattern: &str) -> SafeRegexCheckResult {
             }
         }
         if ch == b'(' {
-            frame_has_quant.push(false);
+            frames.push((false, false));
+            just_opened_group = true;
+            i += 1;
+            continue;
+        }
+        if ch == b'|' {
+            if let Some(last) = frames.last_mut() {
+                last.1 = true;
+            }
+            i += 1;
+            continue;
+        }
+        if ch == b'?' {
+            if !was_open_group {
+                if matches!(bytes.get(i + 1), Some(b'*' | b'+' | b'{')) {
+                    return SafeRegexCheckResult {
+                        safe: false,
+                        normalized_pattern: String::new(),
+                        error: Some("Phát hiện quantifier lặp liên tiếp không hợp lệ".to_string()),
+                    };
+                }
+                if let Some(last) = frames.last_mut() {
+                    last.0 = true;
+                }
+            }
             i += 1;
             continue;
         }
         if ch == b')' {
-            if frame_has_quant.len() <= 1 {
+            if frames.len() <= 1 {
                 return SafeRegexCheckResult {
                     safe: false,
                     normalized_pattern: String::new(),
                     error: Some("Dấu ngoặc đóng ) không khớp trong Regex".to_string()),
                 };
             }
-            let group_had_inner = frame_has_quant.pop().unwrap_or(false);
-            if group_had_inner {
-                if let Some(last) = frame_has_quant.last_mut() {
-                    *last = true;
+            let (group_had_quant, group_had_alt) = frames.pop().unwrap_or((false, false));
+            if let Some(last) = frames.last_mut() {
+                if group_had_quant {
+                    last.0 = true;
+                }
+                if group_had_alt {
+                    last.1 = true;
                 }
             }
             if matches!(bytes.get(i + 1), Some(b'*' | b'+' | b'{')) {
-                if group_had_inner {
+                if group_had_quant || group_had_alt {
                     return SafeRegexCheckResult {
                         safe: false,
                         normalized_pattern: String::new(),
                         error: Some(
-                            "Phát hiện quantifier lồng nhau (ReDoS risk), ví dụ (.+)+ hoặc ([0-9]+)*"
+                            "Phát hiện nhóm lặp chứa quantifier hoặc nhánh | dễ gây ReDoS, ví dụ (a?)+ hoặc (a|aa)+"
                                 .to_string(),
                         ),
                     };
                 }
-                if let Some(last) = frame_has_quant.last_mut() {
-                    *last = true;
+                if let Some(last) = frames.last_mut() {
+                    last.0 = true;
+                }
+            } else if matches!(bytes.get(i + 1), Some(b'?')) {
+                if let Some(last) = frames.last_mut() {
+                    last.0 = true;
                 }
             }
             i += 1;
@@ -226,8 +270,8 @@ pub fn validate_safe_regex(raw_pattern: &str) -> SafeRegexCheckResult {
                     error: Some("Phát hiện quantifier lặp liên tiếp không hợp lệ".to_string()),
                 };
             }
-            if let Some(last) = frame_has_quant.last_mut() {
-                *last = true;
+            if let Some(last) = frames.last_mut() {
+                last.0 = true;
             }
             i += 1;
             continue;
@@ -236,8 +280,39 @@ pub fn validate_safe_regex(raw_pattern: &str) -> SafeRegexCheckResult {
             if let Some(rel_close) = pattern[i + 1..].find('}') {
                 let inner = &pattern[i + 1..i + 1 + rel_close];
                 let valid_brace = !inner.is_empty()
-                    && inner.bytes().all(|b| b.is_ascii_digit() || b == b',');
+                    && inner.bytes().all(|b| b.is_ascii_digit() || b == b',')
+                    && inner.bytes().filter(|&b| b == b',').count() <= 1
+                    && !inner.starts_with(',');
                 if valid_brace {
+                    let comma_idx = inner.find(',');
+                    let min_str = comma_idx.map_or(inner, |idx| &inner[..idx]);
+                    let max_str = comma_idx.map(|idx| &inner[idx + 1..]).unwrap_or("");
+                    let Ok(min_rep) = min_str.parse::<u32>() else {
+                        return SafeRegexCheckResult {
+                            safe: false,
+                            normalized_pattern: String::new(),
+                            error: Some("Giới hạn lặp {m,n} không hợp lệ hoặc vượt quá 512".to_string()),
+                        };
+                    };
+                    let max_rep = if max_str.is_empty() {
+                        None
+                    } else {
+                        let Ok(v) = max_str.parse::<u32>() else {
+                            return SafeRegexCheckResult {
+                                safe: false,
+                                normalized_pattern: String::new(),
+                                error: Some("Giới hạn lặp {m,n} không hợp lệ hoặc vượt quá 512".to_string()),
+                            };
+                        };
+                        Some(v)
+                    };
+                    if min_rep > 512 || max_rep.is_some_and(|mx| mx < min_rep || mx > 512) {
+                        return SafeRegexCheckResult {
+                            safe: false,
+                            normalized_pattern: String::new(),
+                            error: Some("Giới hạn lặp {m,n} không hợp lệ hoặc vượt quá 512".to_string()),
+                        };
+                    }
                     let close_idx = i + 1 + rel_close;
                     if matches!(bytes.get(close_idx + 1), Some(b'*' | b'+' | b'{')) {
                         return SafeRegexCheckResult {
@@ -246,10 +321,9 @@ pub fn validate_safe_regex(raw_pattern: &str) -> SafeRegexCheckResult {
                             error: Some("Phát hiện quantifier lồng sau {m,n}".to_string()),
                         };
                     }
-                    // Exact fixed repetition like {3} is deterministic; variable ranges like {1,3} mark variable quant
-                    if inner.contains(',') {
-                        if let Some(last) = frame_has_quant.last_mut() {
-                            *last = true;
+                    if comma_idx.is_some() && max_rep != Some(min_rep) {
+                        if let Some(last) = frames.last_mut() {
+                            last.0 = true;
                         }
                     }
                     i = close_idx + 1;
@@ -257,10 +331,11 @@ pub fn validate_safe_regex(raw_pattern: &str) -> SafeRegexCheckResult {
                 }
             }
         }
-        i += 1;
+        let step = pattern[i..].chars().next().map_or(1, char::len_utf8);
+        i += step;
     }
 
-    if in_class || frame_has_quant.len() != 1 {
+    if in_class || frames.len() != 1 {
         return SafeRegexCheckResult {
             safe: false,
             normalized_pattern: String::new(),
