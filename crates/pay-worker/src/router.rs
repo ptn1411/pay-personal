@@ -41,7 +41,7 @@ use crate::env::AppEnv;
 use crate::middleware::{apply_security_headers, error_json, json_response};
 use crate::routes::{
     ai_vision_catalog, health_auth, ingest, ledger_admin, mcp, oauth, open_api, public_checkout,
-    qr_public, realtime_security_push, sepay_pull, staff,
+    qr_public, realtime_security_push, sepay_pull, staff, universal_parser,
 };
 
 #[derive(Clone)]
@@ -246,6 +246,39 @@ pub fn build_router_inner() -> Router {
             "/api/sandbox/simulate",
             post(ledger_admin::post_sandbox_simulate),
         )
+        // Universal Notification Parser Engine & Multi-source Ingest
+        .route(
+            "/api/ingest/universal",
+            post(universal_parser::post_ingest_universal),
+        )
+        .route(
+            "/api/parser/config",
+            get(universal_parser::get_parser_config).put(universal_parser::put_parser_config),
+        )
+        .route("/api/parser/rules", post(universal_parser::post_parser_rule))
+        .route(
+            "/api/parser/rules/{id}",
+            put(universal_parser::put_parser_rule_by_id)
+                .delete(universal_parser::delete_parser_rule_by_id),
+        )
+        .route(
+            "/api/parser/rules/{id}/toggle",
+            post(universal_parser::post_parser_rule_toggle),
+        )
+        .route(
+            "/api/parser/rules/{id}/restore-version",
+            post(universal_parser::post_parser_rule_restore_version),
+        )
+        .route(
+            "/api/parser/samples",
+            post(universal_parser::post_parser_sample),
+        )
+        .route(
+            "/api/parser/samples/{id}",
+            delete(universal_parser::delete_parser_sample_by_id),
+        )
+        .route("/api/parser/test", post(universal_parser::post_parser_test))
+        .route("/api/parser/logs", get(universal_parser::get_parser_logs))
         // M4: AI, Vision, TTS, Catalog, Updater & Settings AI/Logo endpoints
         .route("/api/system/version", get(ai_vision_catalog::get_system_version))
         .route("/api/tts", get(ai_vision_catalog::get_tts))

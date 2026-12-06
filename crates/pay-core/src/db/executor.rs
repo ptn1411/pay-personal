@@ -15,6 +15,7 @@ pub struct IsolateCache {
     pub secrets: EnvCached<crate::db::settings::RuntimeSecrets>,
     pub bank_accounts: TimedCached<Vec<crate::types::BankAccountRecord>>,
     pub api_prefixes: TimedCached<Vec<String>>,
+    pub universal_parser_config: TimedCached<crate::types::UniversalParserConfig>,
 }
 
 impl IsolateCache {
@@ -24,6 +25,7 @@ impl IsolateCache {
             secrets: Mutex::new(None),
             bank_accounts: Mutex::new(None),
             api_prefixes: Mutex::new(None),
+            universal_parser_config: Mutex::new(None),
         }
     }
 
@@ -32,6 +34,9 @@ impl IsolateCache {
             *g = None;
         }
         if let Ok(mut g) = self.secrets.lock() {
+            *g = None;
+        }
+        if let Ok(mut g) = self.universal_parser_config.lock() {
             *g = None;
         }
     }

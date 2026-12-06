@@ -51,10 +51,17 @@ pub fn parse_bank_email(
     }
 
     static ACB_WORD_RE: OnceLock<Regex> = OnceLock::new();
+    static ACB_BODY_PREFIX_RE: OnceLock<Regex> = OnceLock::new();
+    static ACB_TK_VND_RE: OnceLock<Regex> = OnceLock::new();
     let acb_word_re = ACB_WORD_RE.get_or_init(|| Regex::new(r"\bacb\b").unwrap());
+    let acb_prefix_re = ACB_BODY_PREFIX_RE.get_or_init(|| Regex::new(r"^\s*acb\s*:").unwrap());
+    let acb_tk_re = ACB_TK_VND_RE
+        .get_or_init(|| Regex::new(r"\btk\s+[0-9x*]{6,19}\s*\(vnd\)\s*[+-]").unwrap());
     if header_probe.contains("acb.com.vn")
         || acb_word_re.is_match(&header_probe)
         || body_probe.contains("acb trân trọng thông báo")
+        || acb_prefix_re.is_match(&body_probe)
+        || acb_tk_re.is_match(&body_probe)
     {
         let acb_res = banks::parse_acb_email(&html, &text, prefixes);
         if acb_res.is_transaction {

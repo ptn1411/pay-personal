@@ -21,7 +21,7 @@ use crate::router::{AppState, State};
 const MAX_WEBHOOK_BYTES: usize = 256 * 1024;
 const MAX_EMAIL_BYTES: usize = 2 * 1024 * 1024;
 
-async fn read_bounded_bytes(
+pub(crate) async fn read_bounded_bytes(
     headers: &HeaderMap,
     body: Body,
     max_bytes: usize,
@@ -79,7 +79,7 @@ fn extract_bearer_or_apikey(headers: &HeaderMap) -> Option<&str> {
     None
 }
 
-async fn verify_ingest_auth(
+pub(crate) async fn verify_ingest_auth(
     db: &dyn DbExecutor,
     env: &AppEnv,
     headers: &HeaderMap,

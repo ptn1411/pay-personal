@@ -50,12 +50,12 @@ use crate::router::{AppState, State};
 const MAX_ADMIN_JSON_BYTES: usize = 512 * 1024;
 const MAX_SANDBOX_RAW_BYTES: usize = 2 * 1024 * 1024;
 
-struct AdminCtx {
-    db: D1Executor,
-    auth: ResolvedAdminAuth,
+pub(crate) struct AdminCtx {
+    pub(crate) db: D1Executor,
+    pub(crate) auth: ResolvedAdminAuth,
 }
 
-async fn require_admin(
+pub(crate) async fn require_admin(
     state: &AppState,
     method: &Method,
     uri: &Uri,

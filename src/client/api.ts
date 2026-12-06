@@ -24,6 +24,10 @@ import type {
   ScannedMenuResult,
   SystemVersionStatus,
   TransactionRecord,
+  UniversalParserConfig,
+  UniversalParserEngineResult,
+  UniversalParserRule,
+  UniversalParserSample,
   WebhookDeliveryRecord,
   WebhookRule,
 } from '../shared/types';
@@ -601,6 +605,104 @@ export const api = {
     requestJson<{ data: SystemVersionStatus }>(
       force ? '/api/system/version?force=1' : '/api/system/version',
     ),
+
+  getParserConfig: () =>
+    requestJson<{
+      data: UniversalParserConfig;
+      presets: Array<Partial<UniversalParserRule>>;
+      owner_id: string;
+    }>('/api/parser/config'),
+
+  saveParserConfig: (payload: Partial<UniversalParserConfig>) =>
+    requestJson<{ data: UniversalParserConfig }>('/api/parser/config', {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    }),
+
+  createParserRule: (rule: Record<string, unknown>) =>
+    requestJson<{ data: UniversalParserRule }>('/api/parser/rules', {
+      method: 'POST',
+      body: JSON.stringify(rule),
+    }),
+
+  updateParserRule: (id: string, rule: Record<string, unknown>) =>
+    requestJson<{ data: UniversalParserRule }>(`/api/parser/rules/${encodeURIComponent(id)}`, {
+      method: 'PUT',
+      body: JSON.stringify(rule),
+    }),
+
+  toggleParserRule: (id: string, enabled?: boolean) =>
+    requestJson<{ data: UniversalParserRule }>(
+      `/api/parser/rules/${encodeURIComponent(id)}/toggle`,
+      {
+        method: 'POST',
+        body: JSON.stringify(enabled === undefined ? {} : { enabled }),
+      },
+    ),
+
+  restoreParserRuleVersion: (id: string, version: number) =>
+    requestJson<{ data: UniversalParserRule }>(
+      `/api/parser/rules/${encodeURIComponent(id)}/restore-version`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ version }),
+      },
+    ),
+
+  deleteParserRule: (id: string) =>
+    requestJson<{ success: boolean }>(`/api/parser/rules/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
+
+  createParserSample: (sample: {
+    name: string;
+    source: string;
+    sender?: string;
+    rawMessage: string;
+    expectedAmount?: number | null;
+  }) =>
+    requestJson<{ data: UniversalParserSample }>('/api/parser/samples', {
+      method: 'POST',
+      body: JSON.stringify(sample),
+    }),
+
+  deleteParserSample: (id: string) =>
+    requestJson<{ success: boolean }>(`/api/parser/samples/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
+
+  testParser: (payload: {
+    payload?: unknown;
+    raw_message?: string;
+    source?: string;
+    sender?: string;
+    draft_rule?: Record<string, unknown> | null;
+    commit?: boolean;
+  }) =>
+    requestJson<{
+      data: {
+        status: string;
+        message?: string;
+        duplicate?: boolean;
+        transaction?: TransactionRecord | null;
+        engine: UniversalParserEngineResult;
+        legacy_parsed: ParsedTransactionResult;
+      };
+    }>('/api/parser/test', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  getParserLogs: (params?: { channel?: string; status?: string; limit?: number }) => {
+    const qs = new URLSearchParams();
+    if (params?.channel) qs.set('channel', params.channel);
+    if (params?.status) qs.set('status', params.status);
+    if (params?.limit) qs.set('limit', String(params.limit));
+    const qStr = qs.toString();
+    return requestJson<{ data: InboundEventRecord[] }>(
+      qStr ? `/api/parser/logs?${qStr}` : '/api/parser/logs',
+    );
+  },
 };
 
 async function staffRequestJson<T>(url: string, token: string, init?: RequestInit): Promise<T> {

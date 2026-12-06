@@ -503,3 +503,129 @@ export interface SystemVersionStatus {
   source: 'github_release' | 'github_package_json' | 'fallback';
   check_error?: string;
 }
+
+export type UniversalDirection = 'IN' | 'OUT' | 'UNKNOWN';
+export type UniversalRuleMode = 'regex' | 'template' | 'builder';
+export type UniversalDirectionMode = 'auto' | 'in' | 'out';
+export type UniversalFieldName =
+  | 'amount'
+  | 'currency'
+  | 'direction'
+  | 'transactionId'
+  | 'account'
+  | 'description'
+  | 'balance'
+  | 'occurredAt'
+  | 'senderName'
+  | 'orderId';
+
+export interface UniversalParsedTransaction {
+  amount: number | null;
+  currency: string | null;
+  direction: UniversalDirection;
+  transactionId: string | null;
+  account: string | null;
+  description: string | null;
+  balance: number | null;
+  occurredAt: string | null;
+  source: string;
+  rawMessage: string;
+}
+
+export interface BuilderFieldExtractor {
+  field: UniversalFieldName;
+  prefix: string;
+  suffix: string;
+  kind: 'amount' | 'digits' | 'token' | 'datetime' | 'line';
+  required?: boolean;
+}
+
+export interface UniversalParserRuleVersion {
+  version: number;
+  updated_at: string;
+  name: string;
+  mode: UniversalRuleMode;
+  regex_pattern: string;
+  template_pattern: string;
+  builder_fields: BuilderFieldExtractor[];
+  field_mappings: Record<string, UniversalFieldName>;
+  sources: string[];
+  sender_filter: string;
+  include_keywords: string[];
+  exclude_keywords: string[];
+  direction_mode: UniversalDirectionMode;
+  currency: string;
+  bank_code: string;
+  bank_name: string;
+  priority: number;
+  case_insensitive: boolean;
+  required_fields: UniversalFieldName[];
+}
+
+export interface UniversalParserRule extends UniversalParserRuleVersion {
+  id: string;
+  owner_id: string;
+  enabled: boolean;
+  created_at: string;
+  previous_versions: UniversalParserRuleVersion[];
+}
+
+export interface UniversalParserSample {
+  id: string;
+  owner_id: string;
+  name: string;
+  source: string;
+  sender: string;
+  rawMessage: string;
+  expectedAmount: number | null;
+  created_at: string;
+}
+
+export interface UniversalParserConfig {
+  schema_version: number;
+  builtin_fallback_enabled: boolean;
+  rules: UniversalParserRule[];
+  saved_samples: UniversalParserSample[];
+}
+
+export interface UniversalValidationResult {
+  valid: boolean;
+  missing_fields: string[];
+  invalid_fields: string[];
+  warnings: string[];
+}
+
+export interface UniversalRuleTrace {
+  rule_id: string;
+  rule_name: string;
+  priority: number;
+  mode: UniversalRuleMode;
+  version: number;
+  skipped_reason?: string | null;
+  matched: boolean;
+  valid: boolean;
+  captures: Record<string, string>;
+  validation_errors: string[];
+  elapsed_ms: number;
+}
+
+export interface UniversalParserEngineResult {
+  matched: boolean;
+  used_builtin_fallback: boolean;
+  matched_rule: {
+    id: string;
+    name: string;
+    version: number;
+    priority: number;
+    mode: UniversalRuleMode;
+    bank_code: string;
+    bank_name: string;
+  } | null;
+  normalized: UniversalParsedTransaction;
+  validation: UniversalValidationResult;
+  bank_code: string;
+  bank_name: string;
+  order_id: string | null;
+  sender_name: string | null;
+  rule_traces: UniversalRuleTrace[];
+}

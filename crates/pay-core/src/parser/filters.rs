@@ -676,7 +676,7 @@ pub fn extract_order_id(
     static ND_RE: OnceLock<Regex> = OnceLock::new();
     let nd_re = ND_RE.get_or_init(|| {
         Regex::new(
-            r"(?i)(?:\bND\b|\bNoiDung\b|ma don|don hang|m[oô]\s*t[aả]|description|l[oờ]i\s*nh[aắ]n|loi\s*nhan|n[oộ]i dung(?: giao d[iị]ch)?|noi dung(?: giao dich)?)[:\s\t-]+([^\n\r|]+)",
+            r"(?i)(?:\bND\b|\bNoiDung\b|ma don|don hang|m[oô]\s*t[aả]|description|l[oờ]i\s*nh[aắ]n|loi\s*nhan|n[oộ]i dung(?: giao d[iị]ch)?|noi dung(?: giao dich)?|\.\s*GD)[:\s\t-]+([^\n\r|]+)",
         )
         .unwrap()
     });
@@ -710,14 +710,14 @@ pub fn extract_order_id(
     // 2. Built-in common VN merchant prefixes
     static BUILTIN_RE: OnceLock<Regex> = OnceLock::new();
     let builtin_re = BUILTIN_RE.get_or_init(|| {
-        Regex::new(r"(?i)\b((?:TT|ORDER|BILL|INV|HD|DH|ORD|PAY)[-_]?[0-9A-Za-z_-]{3,36})\b")
+        Regex::new(r"(?i)\b((?:TT|ORDER|BILL|INV|HD|DH|ORD|PAY|AUTO)[-_]?[0-9A-Za-z_-]{3,36})\b")
             .unwrap()
     });
     if let Some(caps) = builtin_re.captures(&cleaned) {
         let val = &caps[1];
         if val.bytes().any(|b| b.is_ascii_digit()) && !is_bank_ref(val) {
             let no_ws: String = val.chars().filter(|c| !c.is_whitespace()).collect();
-            return Some(no_ws);
+            return Some(no_ws.to_uppercase());
         }
     }
 
@@ -725,7 +725,7 @@ pub fn extract_order_id(
     static GENERIC_TOKEN_RE: OnceLock<Regex> = OnceLock::new();
     static SKIP_BANK_TOKENS_RE: OnceLock<Regex> = OnceLock::new();
     let tok_re = GENERIC_TOKEN_RE
-        .get_or_init(|| Regex::new(r"\b([A-Za-z]{2,8}[-_]?[0-9]{2,12}[A-Za-z0-9]{0,16})\b").unwrap());
+        .get_or_init(|| Regex::new(r"\b([A-Za-z]{2,8}[-_]?(?:[0-9]{2,12}|[0-9][A-Za-z0-9]{2,20}))\b").unwrap());
     let skip_re = SKIP_BANK_TOKENS_RE.get_or_init(|| {
         Regex::new(r"(?i)^(?:VND|USD|ACB|VCB|TCB|TPB|VPB|BIDV|TIMO|CAKE|MBB|CTG|STB|VIB|MSB|HDB)$")
             .unwrap()

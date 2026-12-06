@@ -12,7 +12,22 @@ import type {
   PublicLegalInfo,
   QrStudioTemplate,
   TransactionRecord,
+  UniversalParserConfig,
+  UniversalParserRule,
+  UniversalParserRuleVersion,
+  UniversalParserSample,
 } from '../shared/types';
+import {
+  filterConfigForOwner,
+  MAX_PREVIOUS_RULE_VERSIONS,
+  parseUniversalParserConfigJson,
+  runUniversalParserEngine,
+  sanitizeOwnerId,
+  sanitizeSourceName,
+  sanitizeUniversalParserRuleInput,
+  UNIVERSAL_PARSER_PRESETS,
+  universalToLegacyParsed,
+} from '../shared/universal-parser';
 import { inspectCatalogPayload } from '../shared/catalog';
 import { fetchRemoteCatalogPayload, loadMergedCatalog, readResponseBytesBounded } from './catalog-fetcher';
 import { renderVietQrPng } from './qr-png';
@@ -50,6 +65,7 @@ import {
   getPublicPaymentLinkBySlug,
   getSettings,
   getTransactionDetail,
+  getUniversalParserConfig,
   getWebhookById,
   listActiveAdminSessions,
   listBankAccounts,
@@ -76,6 +92,7 @@ import {
   revokeGoogleAdminSessions,
   revokeMcpOauthSession,
   revokeOtherAdminSessions,
+  saveUniversalParserConfig,
   touchAdminSession,
   TX_SUMMARY_COLUMNS,
   updateCustomAdminPassword,
@@ -97,13 +114,21 @@ import {
 } from './dispatcher';
 import { parseStoredMail } from '../shared/mail';
 import type { Env } from './env';
-import { htmlToCleanText, parseBankEmail, parseBankNotification, splitNotificationBatch } from './parser';
+import {
+  extractOrderId,
+  htmlToCleanText,
+  parseBankEmail,
+  parseBankNotification,
+  splitNotificationBatch,
+} from './parser';
 import {
   ingestJsonEmail,
   ingestRawMimeEmail,
+  ingestUniversalPayload,
   ingestWebhookJson,
   parseMacroDroidTextEnvelope,
   parseWebhookPayload,
+  resolveMergedOrderPrefixes,
   unwrapNestedNotificationJson,
 } from './pipeline';
 import { verifyCloudflareAccessJwt, verifyGoogleIdToken, verifyTurnstileToken } from './security';
@@ -562,6 +587,21 @@ async function isAdminAuthenticated(
   return auth.authenticated;
 }
 
+function resolveParserOwner(
+  auth: ResolvedAdminAuth,
+  url: URL,
+  bodyOwner?: unknown,
+): string {
+  if ((auth.authMethod === 'cf_access' || auth.authMethod === 'google') && auth.accessEmail) {
+    return sanitizeOwnerId(auth.accessEmail);
+  }
+  return sanitizeOwnerId(
+    typeof bodyOwner === 'string' && bodyOwner.trim()
+      ? bodyOwner
+      : url.searchParams.get('owner'),
+  );
+}
+
 function getEdgeCapabilities(env: Env): EdgeCapabilities {
   return {
     ai_bound: Boolean(env.AI),
@@ -1007,6 +1047,39 @@ async function handleApiRequest(
       const outcome = await ingestRawMimeEmail({ db: env.DB, env, rawBuffer, waitUntil });
       return json({ success: true, ...outcome });
     }
+  }
+
+  if (method === 'POST' && path === '/api/ingest/universal') {
+    const rawBody = await readBoundedText(request, MAX_JSON_BYTES);
+    const auth = await verifyIngestAuth(request, rawBody, env);
+    if (!auth.ok) return json({ error: auth.reason || 'Unauthorized' }, 401);
+
+    const contentType = (request.headers.get('content-type') || '').toLowerCase();
+    let payload: unknown = rawBody;
+    if (contentType.includes('application/json') || rawBody.trimStart().startsWith('{')) {
+      try {
+        const parsed = JSON.parse(rawBody) as unknown;
+        if (parsed && !Array.isArray(parsed)) {
+          payload = parsed;
+        } else {
+          payload = parseInboundWebhookBody(rawBody, contentType) ?? rawBody;
+        }
+      } catch {
+        payload = parseInboundWebhookBody(rawBody, contentType) ?? rawBody;
+      }
+    }
+
+    const outcome = await ingestUniversalPayload({
+      db: env.DB,
+      env,
+      rawBody,
+      payload,
+      source: url.searchParams.get('source'),
+      sender: url.searchParams.get('sender'),
+      ownerId: url.searchParams.get('owner'),
+      waitUntil,
+    });
+    return json({ success: true, ...outcome });
   }
 
   // ─── Public Payment Link Checkout & Dynamic QR Image ────────────────────
@@ -2758,6 +2831,393 @@ async function handleVisionVerifyReceipt(params: {
       customPrefixes: settings.order_prefixes,
     });
     return json({ data: { status: 'dry_run', parsed } });
+  }
+
+  // Universal Notification Parser Rules, Testing & Logs
+  if (path === '/api/parser/config' && method === 'GET') {
+    const ownerId = resolveParserOwner(adminAuth, url);
+    const cfg = await getUniversalParserConfig(env.DB);
+    return json({
+      data: filterConfigForOwner(cfg, ownerId),
+      presets: UNIVERSAL_PARSER_PRESETS,
+      owner_id: ownerId,
+    });
+  }
+
+  if (path === '/api/parser/config' && method === 'PUT') {
+    if (!isSameOriginMutation(request, url.origin)) {
+      return json({ error: 'Yêu cầu chéo nguồn bị từ chối' }, 403);
+    }
+    const body = await readJsonBody<{
+      owner_id?: string;
+      builtin_fallback_enabled?: boolean;
+      rules?: Array<Record<string, unknown>>;
+      saved_samples?: Array<Record<string, unknown>>;
+    }>(request, 512 * 1024);
+    const ownerId = resolveParserOwner(adminAuth, url, body.owner_id);
+    const current = await getUniversalParserConfig(env.DB);
+    const nowIso = new Date().toISOString();
+
+    let nextRules = current.rules;
+    if (Array.isArray(body.rules)) {
+      const sanitizedOwnerRules: UniversalParserRule[] = [];
+      for (const rawRule of body.rules.slice(0, 100)) {
+        if (!rawRule || typeof rawRule !== 'object') {
+          return json({ error: 'Quy tắc không hợp lệ' }, 400);
+        }
+        const existing =
+          typeof rawRule.id === 'string'
+            ? current.rules.find((r) => r.id === rawRule.id && sanitizeOwnerId(r.owner_id) === ownerId)
+            : undefined;
+        const res = sanitizeUniversalParserRuleInput(rawRule, existing, ownerId, nowIso);
+        if (res.error || !res.rule) {
+          return json({ error: res.error || 'Quy tắc không hợp lệ' }, 400);
+        }
+        sanitizedOwnerRules.push(res.rule);
+      }
+      nextRules = [
+        ...current.rules.filter((r) => sanitizeOwnerId(r.owner_id) !== ownerId),
+        ...sanitizedOwnerRules,
+      ];
+    }
+
+    let nextSamples = current.saved_samples;
+    if (Array.isArray(body.saved_samples)) {
+      const parsedTmp = parseUniversalParserConfigJson(
+        JSON.stringify({ saved_samples: body.saved_samples }),
+      );
+      const ownerSamples: UniversalParserSample[] = parsedTmp.saved_samples.slice(0, 100).map((s) => ({
+        ...s,
+        owner_id: ownerId,
+        created_at: s.created_at || nowIso,
+      }));
+      nextSamples = [
+        ...current.saved_samples.filter((s) => sanitizeOwnerId(s.owner_id) !== ownerId),
+        ...ownerSamples,
+      ];
+    }
+
+    const nextConfig: UniversalParserConfig = {
+      schema_version: current.schema_version,
+      builtin_fallback_enabled:
+        typeof body.builtin_fallback_enabled === 'boolean'
+          ? body.builtin_fallback_enabled
+          : current.builtin_fallback_enabled,
+      rules: nextRules,
+      saved_samples: nextSamples,
+    };
+    const saved = await saveUniversalParserConfig(env.DB, nextConfig);
+    return json({ data: filterConfigForOwner(saved, ownerId) });
+  }
+
+  if (path === '/api/parser/rules' && method === 'POST') {
+    if (!isSameOriginMutation(request, url.origin)) {
+      return json({ error: 'Yêu cầu chéo nguồn bị từ chối' }, 403);
+    }
+    const body = await readJsonBody<Record<string, unknown>>(request, 512 * 1024);
+    const ownerId = resolveParserOwner(adminAuth, url, body.owner_id);
+    const cfg = await getUniversalParserConfig(env.DB);
+    const ownerCount = cfg.rules.filter((r) => sanitizeOwnerId(r.owner_id) === ownerId).length;
+    if (ownerCount >= 100) {
+      return json({ error: 'Đã đạt tối đa 100 quy tắc cho mỗi người dùng' }, 400);
+    }
+    const nowIso = new Date().toISOString();
+    const res = sanitizeUniversalParserRuleInput(body, undefined, ownerId, nowIso);
+    if (res.error || !res.rule) {
+      return json({ error: res.error || 'Quy tắc không hợp lệ' }, 400);
+    }
+    if (cfg.rules.some((r) => r.id === res.rule!.id)) {
+      return json({ error: 'ID quy tắc đã tồn tại' }, 409);
+    }
+    const next: UniversalParserConfig = { ...cfg, rules: [...cfg.rules, res.rule] };
+    await saveUniversalParserConfig(env.DB, next);
+    return json({ data: res.rule });
+  }
+
+  const parserRuleActionMatch = path.match(/^\/api\/parser\/rules\/([^/]+)\/(toggle|restore-version)$/);
+  if (method === 'POST' && parserRuleActionMatch) {
+    if (!isSameOriginMutation(request, url.origin)) {
+      return json({ error: 'Yêu cầu chéo nguồn bị từ chối' }, 403);
+    }
+    const ruleId = decodeURIComponent(parserRuleActionMatch[1]);
+    const action = parserRuleActionMatch[2];
+    const body = await readJsonBody<Record<string, unknown>>(request, 16 * 1024).catch(
+      () => ({} as Record<string, unknown>),
+    );
+    const ownerId = resolveParserOwner(adminAuth, url, body.owner_id);
+    const cfg = await getUniversalParserConfig(env.DB);
+    const idx = cfg.rules.findIndex((r) => r.id === ruleId && sanitizeOwnerId(r.owner_id) === ownerId);
+    if (idx < 0) {
+      return json({ error: 'Không tìm thấy quy tắc' }, 404);
+    }
+    const existing = cfg.rules[idx];
+    const nowIso = new Date().toISOString();
+
+    if (action === 'toggle') {
+      const updated: UniversalParserRule = {
+        ...existing,
+        enabled: typeof body.enabled === 'boolean' ? body.enabled : !existing.enabled,
+        updated_at: nowIso,
+      };
+      const rules = [...cfg.rules];
+      rules[idx] = updated;
+      await saveUniversalParserConfig(env.DB, { ...cfg, rules });
+      return json({ data: updated });
+    }
+
+    const targetVer = Number(body.version);
+    if (!Number.isFinite(targetVer)) {
+      return json({ error: 'Thiếu số phiên bản cần khôi phục' }, 400);
+    }
+    const snap = existing.previous_versions.find((v) => v.version === targetVer);
+    if (!snap) {
+      return json({ error: 'Không tìm thấy phiên bản quy tắc' }, 404);
+    }
+    const currentSnapshot: UniversalParserRuleVersion = {
+      version: existing.version,
+      updated_at: nowIso,
+      name: existing.name,
+      mode: existing.mode,
+      regex_pattern: existing.regex_pattern,
+      template_pattern: existing.template_pattern,
+      builder_fields: existing.builder_fields,
+      field_mappings: existing.field_mappings,
+      sources: existing.sources,
+      sender_filter: existing.sender_filter,
+      include_keywords: existing.include_keywords,
+      exclude_keywords: existing.exclude_keywords,
+      direction_mode: existing.direction_mode,
+      currency: existing.currency,
+      bank_code: existing.bank_code,
+      bank_name: existing.bank_name,
+      priority: existing.priority,
+      case_insensitive: existing.case_insensitive,
+      required_fields: existing.required_fields,
+    };
+    const restored: UniversalParserRule = {
+      ...existing,
+      version: existing.version + 1,
+      updated_at: nowIso,
+      name: snap.name,
+      mode: snap.mode,
+      regex_pattern: snap.regex_pattern,
+      template_pattern: snap.template_pattern,
+      builder_fields: snap.builder_fields,
+      field_mappings: snap.field_mappings,
+      sources: snap.sources,
+      sender_filter: snap.sender_filter,
+      include_keywords: snap.include_keywords,
+      exclude_keywords: snap.exclude_keywords,
+      direction_mode: snap.direction_mode,
+      currency: snap.currency,
+      bank_code: snap.bank_code,
+      bank_name: snap.bank_name,
+      priority: snap.priority,
+      case_insensitive: snap.case_insensitive,
+      required_fields: snap.required_fields,
+      previous_versions: [currentSnapshot, ...existing.previous_versions].slice(0, MAX_PREVIOUS_RULE_VERSIONS),
+    };
+    const rules = [...cfg.rules];
+    rules[idx] = restored;
+    await saveUniversalParserConfig(env.DB, { ...cfg, rules });
+    return json({ data: restored });
+  }
+
+  const parserRuleMatch = path.match(/^\/api\/parser\/rules\/([^/]+)$/);
+  if (parserRuleMatch && (method === 'PUT' || method === 'DELETE')) {
+    if (!isSameOriginMutation(request, url.origin)) {
+      return json({ error: 'Yêu cầu chéo nguồn bị từ chối' }, 403);
+    }
+    const ruleId = decodeURIComponent(parserRuleMatch[1]);
+    if (method === 'PUT') {
+      const body = await readJsonBody<Record<string, unknown>>(request, 512 * 1024);
+      const ownerId = resolveParserOwner(adminAuth, url, body.owner_id);
+      const cfg = await getUniversalParserConfig(env.DB);
+      const idx = cfg.rules.findIndex((r) => r.id === ruleId && sanitizeOwnerId(r.owner_id) === ownerId);
+      if (idx < 0) {
+        return json({ error: 'Không tìm thấy quy tắc' }, 404);
+      }
+      const nowIso = new Date().toISOString();
+      const res = sanitizeUniversalParserRuleInput(body, cfg.rules[idx], ownerId, nowIso);
+      if (res.error || !res.rule) {
+        return json({ error: res.error || 'Quy tắc không hợp lệ' }, 400);
+      }
+      const rules = [...cfg.rules];
+      rules[idx] = res.rule;
+      await saveUniversalParserConfig(env.DB, { ...cfg, rules });
+      return json({ data: res.rule });
+    } else {
+      const ownerId = resolveParserOwner(adminAuth, url);
+      const cfg = await getUniversalParserConfig(env.DB);
+      const nextRules = cfg.rules.filter(
+        (r) => !(r.id === ruleId && sanitizeOwnerId(r.owner_id) === ownerId),
+      );
+      if (nextRules.length === cfg.rules.length) {
+        return json({ error: 'Không tìm thấy quy tắc' }, 404);
+      }
+      await saveUniversalParserConfig(env.DB, { ...cfg, rules: nextRules });
+      return json({ success: true });
+    }
+  }
+
+  if (path === '/api/parser/samples' && method === 'POST') {
+    if (!isSameOriginMutation(request, url.origin)) {
+      return json({ error: 'Yêu cầu chéo nguồn bị từ chối' }, 403);
+    }
+    const body = await readJsonBody<Record<string, unknown>>(request, 512 * 1024);
+    const ownerId = resolveParserOwner(adminAuth, url, body.owner_id);
+    const rawMsg = String(body.rawMessage ?? body.raw_message ?? '').trim();
+    if (!rawMsg) {
+      return json({ error: 'Nội dung thông báo mẫu không được để trống' }, 400);
+    }
+    const cfg = await getUniversalParserConfig(env.DB);
+    const ownerCount = cfg.saved_samples.filter((s) => sanitizeOwnerId(s.owner_id) === ownerId).length;
+    if (ownerCount >= 100) {
+      return json({ error: 'Đã đạt tối đa 100 mẫu kiểm thử cho mỗi người dùng' }, 400);
+    }
+    const rawExpAmt = body.expectedAmount ?? body.expected_amount;
+    const expAmt =
+      rawExpAmt !== null && rawExpAmt !== undefined && Number.isFinite(Number(rawExpAmt)) && Number(rawExpAmt) >= 0
+        ? Number(rawExpAmt)
+        : null;
+    const nowIso = new Date().toISOString();
+    const sample: UniversalParserSample = {
+      id: `ups_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`,
+      owner_id: ownerId,
+      name: String(body.name || 'Mẫu kiểm thử').trim().slice(0, 100) || 'Mẫu kiểm thử',
+      source: sanitizeSourceName(typeof body.source === 'string' ? body.source : 'webhook'),
+      sender: String(body.sender || '').trim().slice(0, 100),
+      rawMessage: rawMsg.slice(0, 4096),
+      expectedAmount: expAmt,
+      created_at: nowIso,
+    };
+    await saveUniversalParserConfig(env.DB, {
+      ...cfg,
+      saved_samples: [sample, ...cfg.saved_samples],
+    });
+    return json({ data: sample });
+  }
+
+  const parserSampleMatch = path.match(/^\/api\/parser\/samples\/([^/]+)$/);
+  if (method === 'DELETE' && parserSampleMatch) {
+    if (!isSameOriginMutation(request, url.origin)) {
+      return json({ error: 'Yêu cầu chéo nguồn bị từ chối' }, 403);
+    }
+    const sampleId = decodeURIComponent(parserSampleMatch[1]);
+    const ownerId = resolveParserOwner(adminAuth, url);
+    const cfg = await getUniversalParserConfig(env.DB);
+    const nextSamples = cfg.saved_samples.filter(
+      (s) => !(s.id === sampleId && sanitizeOwnerId(s.owner_id) === ownerId),
+    );
+    if (nextSamples.length === cfg.saved_samples.length) {
+      return json({ error: 'Không tìm thấy mẫu kiểm thử' }, 404);
+    }
+    await saveUniversalParserConfig(env.DB, { ...cfg, saved_samples: nextSamples });
+    return json({ success: true });
+  }
+
+  if (path === '/api/parser/test' && method === 'POST') {
+    if (!isSameOriginMutation(request, url.origin)) {
+      return json({ error: 'Yêu cầu chéo nguồn bị từ chối' }, 403);
+    }
+    const body = await readJsonBody<{
+      owner_id?: string;
+      payload?: unknown;
+      raw_message?: string;
+      rawMessage?: string;
+      source?: string;
+      sender?: string;
+      draft_rule?: Record<string, unknown> | null;
+      commit?: boolean;
+    }>(request, 512 * 1024);
+    const ownerId = resolveParserOwner(adminAuth, url, body.owner_id);
+    const settings = await getSettings(env.DB, env);
+    const effectivePrefixes = await resolveMergedOrderPrefixes(env.DB, settings);
+    const cfg = await getUniversalParserConfig(env.DB);
+    const nowIso = new Date().toISOString();
+
+    let draftRule: UniversalParserRule | null = null;
+    if (body.draft_rule && typeof body.draft_rule === 'object') {
+      const dr = sanitizeUniversalParserRuleInput(
+        { id: 'draft_preview', ...body.draft_rule },
+        undefined,
+        ownerId,
+        nowIso,
+      );
+      if (dr.error || !dr.rule) {
+        return json({ error: dr.error || 'draft_rule không hợp lệ' }, 400);
+      }
+      draftRule = dr.rule;
+    }
+
+    const payloadVal =
+      body.payload !== undefined ? body.payload : String(body.raw_message ?? body.rawMessage ?? '');
+    const extractOrder = (desc: string | null) => extractOrderId(desc, effectivePrefixes);
+
+    if (body.commit) {
+      const overrideConfig = draftRule
+        ? { ...cfg, builtin_fallback_enabled: false, rules: [draftRule] }
+        : undefined;
+      const outcome = await ingestUniversalPayload({
+        db: env.DB,
+        env,
+        rawBody: JSON.stringify(payloadVal),
+        payload: payloadVal,
+        source: body.source,
+        sender: body.sender,
+        ownerId,
+        draftRule,
+        overrideConfig,
+        waitUntil,
+      });
+      const legacy_parsed = universalToLegacyParsed(outcome.universal, extractOrder);
+      return json({
+        data: {
+          ...outcome,
+          engine: outcome.universal,
+          legacy_parsed,
+        },
+      });
+    }
+
+    const engine = runUniversalParserEngine({
+      payload: payloadVal,
+      source: body.source,
+      sender: body.sender,
+      ownerId,
+      config: cfg,
+      draftRule,
+      extractOrderFn: extractOrder,
+      builtinFallback: (envInput) =>
+        parseBankEmail({
+          from: envInput.sender,
+          subject: envInput.subject,
+          text: envInput.normalizedText,
+          html: envInput.html,
+          customPrefixes: effectivePrefixes,
+        }),
+    });
+    const legacy_parsed = universalToLegacyParsed(engine, extractOrder);
+    return json({
+      data: {
+        status: 'dry_run',
+        engine,
+        legacy_parsed,
+      },
+    });
+  }
+
+  if (path === '/api/parser/logs' && method === 'GET') {
+    const channel = url.searchParams.get('channel') || undefined;
+    const status = url.searchParams.get('status') || undefined;
+    const limit = Math.min(200, Math.max(1, Number(url.searchParams.get('limit') || 50)));
+    const rows = await listInboundEvents(env.DB, {
+      channel,
+      status,
+      limit,
+      includePayload: true,
+    });
+    return json({ data: rows });
   }
 
   // Cloudflare Email Routing Auto-Bind for Fixed Domain

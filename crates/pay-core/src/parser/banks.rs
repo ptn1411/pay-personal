@@ -325,6 +325,28 @@ pub fn parse_acb_email(
         }
     }
 
+    // ACB SMS / App Push header:
+    // "ACB: TK 26420041(VND) + 360,000 luc 11:27 06/12/2026. So du 32,784,325. GD: ..."
+    static SMS_HDR_RE: OnceLock<Regex> = OnceLock::new();
+    let sms_hdr_caps = SMS_HDR_RE
+        .get_or_init(|| {
+            Regex::new(
+                r"(?i)(?:^|\bACB\s*:\s*)TK\s+([0-9xX*]{6,19})(?:\s*\(([A-Za-z]{3})\))?\s*([+-]\s*[0-9][0-9.,]*)\s*(?:VND|vnd|đ|Đ|₫)?(?:\s+(?:luc|lúc)\s+([^\r\n.]+))?",
+            )
+            .unwrap()
+        })
+        .captures(&clean_text);
+    let mut sms_luc_date: Option<String> = None;
+    if let Some(ref c) = sms_hdr_caps {
+        if res.account_number.is_none() {
+            res.account_number = Some(c[1].trim().to_string());
+        }
+        if raw_amount.is_none() {
+            raw_amount = Some(c[3].trim().to_string());
+        }
+        sms_luc_date = c.get(4).map(|m| m.as_str().trim().to_string());
+    }
+
     if raw_amount.is_none() {
         static RE: OnceLock<Regex> = OnceLock::new();
         if let Some(c) = RE
@@ -348,6 +370,7 @@ pub fn parse_acb_email(
     }
     if raw_balance.is_none() {
         static RE: OnceLock<Regex> = OnceLock::new();
+        static RE_SMS_BAL: OnceLock<Regex> = OnceLock::new();
         if let Some(c) = RE
             .get_or_init(|| {
                 Regex::new(
@@ -356,54 +379,97 @@ pub fn parse_acb_email(
                 .unwrap()
             })
             .captures(&clean_text)
+            .or_else(|| {
+                RE_SMS_BAL
+                    .get_or_init(|| {
+                        Regex::new(
+                            r"(?i)(?:s[oố]\s*d[uư]|so\s*du|\bSD)\s*[:\s]*([0-9]{1,3}(?:[.,][0-9]{3})+|[0-9][0-9.,]*)\s*(?:đ|vnd|d)?",
+                        )
+                        .unwrap()
+                    })
+                    .captures(&clean_text)
+            })
         {
             raw_balance = Some(c[1].to_string());
         }
     }
     if res.description.is_none() {
         static RE: OnceLock<Regex> = OnceLock::new();
+        static RE_SMS_GD: OnceLock<Regex> = OnceLock::new();
         static TRAIL_DOT: OnceLock<Regex> = OnceLock::new();
-        if let Some(c) = RE
+        let captured_desc = RE
             .get_or_init(|| {
                 Regex::new(r"(?i)(?:n[oộ]i dung giao d[iị]ch|content)[^\n\r:]{0,10}[:\t]([^\n\r]+)")
                     .unwrap()
             })
             .captures(&clean_text)
-        {
+            .map(|c| c[1].to_string())
+            .or_else(|| {
+                RE_SMS_GD
+                    .get_or_init(|| Regex::new(r"(?i)(?:\.\s*|\n)GD\s*:\s*([^\n\r]+)").unwrap())
+                    .captures(&clean_text)
+                    .and_then(|c| {
+                        let s = c[1].trim_start();
+                        let starts_signed_amt = s.starts_with('+')
+                            || s.starts_with('-')
+                            || s.as_bytes()
+                                .first()
+                                .is_some_and(|b| b.is_ascii_digit())
+                                && s.contains("VND");
+                        let signed_num = (s.starts_with('+') || s.starts_with('-'))
+                            && s[1..].trim_start().as_bytes().first().is_some_and(|b| b.is_ascii_digit());
+                        if signed_num || starts_signed_amt {
+                            None
+                        } else {
+                            Some(c[1].to_string())
+                        }
+                    })
+            });
+        if let Some(raw_d) = captured_desc {
             let trimmed = TRAIL_DOT
                 .get_or_init(|| Regex::new(r"\s*\.\s*$").unwrap())
-                .replace(&c[1], "")
+                .replace(&raw_d, "")
                 .trim()
                 .to_string();
             res.description = Some(trimmed);
         }
     }
 
-    static ACC_RE1: OnceLock<Regex> = OnceLock::new();
-    static ACC_RE2: OnceLock<Regex> = OnceLock::new();
-    if let Some(c) = ACC_RE1
-        .get_or_init(|| {
-            Regex::new(r"(?i)(?:t[aà]i kho[aả]n|tai khoan|account|updates your)\s*(?:s[oố]|no\.?)?[:\s]*([0-9]{6,16})").unwrap()
-        })
-        .captures(&clean_text)
-        .or_else(|| {
-            ACC_RE2
-                .get_or_init(|| {
-                    Regex::new(r"(?i)([0-9]{6,16})\s*(?:account|c[uủ]a Qu[yý] kh[aá]ch)").unwrap()
-                })
-                .captures(&clean_text)
-        })
-    {
-        res.account_number = Some(c[1].trim().to_string());
+    if res.account_number.is_none() {
+        static ACC_RE1: OnceLock<Regex> = OnceLock::new();
+        static ACC_RE2: OnceLock<Regex> = OnceLock::new();
+        if let Some(c) = ACC_RE1
+            .get_or_init(|| {
+                Regex::new(r"(?i)(?:t[aà]i kho[aả]n|tai khoan|account|updates your)\s*(?:s[oố]|no\.?)?[:\s]*([0-9]{6,16})").unwrap()
+            })
+            .captures(&clean_text)
+            .or_else(|| {
+                ACC_RE2
+                    .get_or_init(|| {
+                        Regex::new(r"(?i)([0-9]{6,16})\s*(?:account|c[uủ]a Qu[yý] kh[aá]ch)").unwrap()
+                    })
+                    .captures(&clean_text)
+            })
+        {
+            res.account_number = Some(c[1].trim().to_string());
+        }
     }
 
     let desc_or_text = res.description.as_deref().unwrap_or(&clean_text);
     static GD_RE: OnceLock<Regex> = OnceLock::new();
+    static CK_REF_RE: OnceLock<Regex> = OnceLock::new();
     if let Some(c) = GD_RE
         .get_or_init(|| Regex::new(r"\bGD\s+([0-9A-Za-z]{6,30})\b").unwrap())
         .captures(desc_or_text)
     {
         res.reference_code = Some(c[1].to_string());
+    } else if let Some(desc) = res.description.as_deref() {
+        if let Some(c) = CK_REF_RE
+            .get_or_init(|| Regex::new(r"(?i)(?:^|\bCK\s*,\s*)(\d{8,20})-\d{9,12}-").unwrap())
+            .captures(desc)
+        {
+            res.reference_code = Some(c[1].to_string());
+        }
     }
 
     static TIME_RE: OnceLock<Regex> = OnceLock::new();
@@ -421,6 +487,9 @@ pub fn parse_acb_email(
             "{year}-{month:02}-{day:02}T{}:{}:{}+07:00",
             &c[4], &c[5], &c[6]
         ));
+    } else {
+        res.transaction_date =
+            parse_vn_date_time_to_iso(sms_luc_date.as_deref().or(Some(&clean_text)));
     }
 
     if let Some(desc) = &res.description {
@@ -429,13 +498,13 @@ pub fn parse_acb_email(
         if let Some(c) = SENDER_RE
             .get_or_init(|| {
                 Regex::new(
-                    r"(?i)^([A-Z\s]{3,35}?)\s+(?:CHUYEN TIEN|CHUYEN KHOAN|CK|THANH TOAN|GD)\b",
+                    r"(?i)^([A-Z0-9\s]{3,60}?)\s+(?:CHUYEN TIEN|CHUYEN KHOAN|CK|THANH TOAN|GD)\b",
                 )
                 .unwrap()
             })
             .captures(desc)
         {
-            let name = c[1].trim();
+            let name = c[1].trim_end_matches([',', ' ']).trim();
             if !BANK_WORD_RE
                 .get_or_init(|| {
                     Regex::new(r"(?i)^(?:ACB|MB|VCB|TCB|TPB|VPB|BIDV|TIMO|NGAN HANG)$").unwrap()
@@ -759,63 +828,85 @@ pub fn parse_generic_bank_content(
             })
             .is_match(&stripped_folded_clean);
 
+        static AMT_PRE_SPLIT_RE: OnceLock<Regex> = OnceLock::new();
         static AMT_RE1: OnceLock<Regex> = OnceLock::new();
+        static AMT_RE1_GD_SIGNED: OnceLock<Regex> = OnceLock::new();
         static AMT_RE2: OnceLock<Regex> = OnceLock::new();
         static AMT_RE3: OnceLock<Regex> = OnceLock::new();
 
+        let pre_desc_raw = AMT_PRE_SPLIT_RE
+            .get_or_init(|| {
+                Regex::new(
+                    r"(?i)(?:\|ND|\bND|N[oộ]i\s+dung|Noi\s+dung|L[oờ]i\s+nh[aắ]n|Loi\s+nhan|M[oô]\s+t[aả]|\.\s*GD)\s*:",
+                )
+                .unwrap()
+            })
+            .split(&clean)
+            .next()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&clean);
+
         let re1 = AMT_RE1.get_or_init(|| {
             Regex::new(
-                r"(?i)(?:GD(?:\s+m[oớ]i)?|PS|so tien|s[oố] ti[eề]n|bi[eế]n d[oộ]ng|bien dong|giao d[iị]ch m[oớ]i nh[aấ]t|giao dich moi nhat|(?:v[uừ]a|vua|đ[aã]|da)\s+(?:t[aă]ng|tang|gi[aả]m|giam|tr[uừ]|tru|c[oộ]ng|cong))[:\s]*([+-]?\s*(?:[0-9]{1,3}(?:[.,][0-9]{3})+(?:[.,][0-9]{1,2})?|[0-9]{4,12}(?:[.,][0-9]{1,2})?))\s*(?:VND|vnd|đ|Đ|₫|d)?",
+                r"(?i)(?:\bGD\s+m[oớ]i|\bPS|\bso tien|\bs[oố] ti[eề]n|\bbi[eế]n d[oộ]ng|\bbien dong|\bgiao d[iị]ch m[oớ]i nh[aấ]t|\bgiao dich moi nhat|(?:v[uừ]a|vua|đ[aã]|da)\s+(?:t[aă]ng|tang|gi[aả]m|giam|tr[uừ]|tru|c[oộ]ng|cong))[:\s]*([+-]?\s*(?:[0-9]{1,3}(?:[.,][0-9]{3})+(?:[.,][0-9]{1,2})?|[0-9]{4,12}(?:[.,][0-9]{1,2})?))\s*(?:VND|vnd|đ|Đ|₫|d)?",
             )
             .unwrap()
         });
-        for c in re1.captures_iter(&clean) {
-            let m = c.get(0).unwrap();
-            let g1 = c.get(1).unwrap();
-            if !is_order_boundary_byte(next_byte_at(&clean, m.end()))
-                || !is_order_boundary_byte(next_byte_at(&clean, g1.end()))
-            {
-                raw_amount = Some(g1.as_str().to_string());
-                break;
-            }
-        }
+        let re1_gd = AMT_RE1_GD_SIGNED.get_or_init(|| {
+            Regex::new(
+                r"(?i)\bGD\s*:\s*([+-]\s*(?:[0-9]{1,3}(?:[.,][0-9]{3})+(?:[.,][0-9]{1,2})?|[0-9]{4,12}(?:[.,][0-9]{1,2})?))\s*(?:VND|vnd|đ|Đ|₫|d)?",
+            )
+            .unwrap()
+        });
+        let re2 = AMT_RE2.get_or_init(|| {
+            Regex::new(
+                r"(?i)([+-]\s*(?:[0-9]{1,3}(?:[.,][0-9]{3})+(?:[.,][0-9]{1,2})?|[0-9]{4,12}(?:[.,][0-9]{1,2})?))\s*(?:VND|vnd|đ|Đ|₫|\s+d)",
+            )
+            .unwrap()
+        });
+        let re3 = AMT_RE3.get_or_init(|| {
+            Regex::new(r"([+-]\s*[0-9]{1,3}(?:[.,][0-9]{3})+(?:[.,][0-9]{1,2})?)").unwrap()
+        });
 
-        if raw_amount.is_none() {
-            let re2 = AMT_RE2.get_or_init(|| {
-                Regex::new(
-                    r"(?i)([+-]\s*(?:[0-9]{1,3}(?:[.,][0-9]{3})+(?:[.,][0-9]{1,2})?|[0-9]{4,12}(?:[.,][0-9]{1,2})?))\s*(?:VND|vnd|đ|Đ|₫|\s+d)",
-                )
-                .unwrap()
-            });
-            for c in re2.captures_iter(&clean) {
-                let m = c.get(0).unwrap();
-                if !is_order_boundary_byte(prev_byte_at(&clean, m.start()))
-                    && !is_order_boundary_byte(next_byte_at(&clean, m.end()))
-                {
-                    raw_amount = Some(c[1].to_string());
-                    break;
+        let match_amount_in = |probe: &str| -> Option<String> {
+            for re in [re1, re1_gd] {
+                for c in re.captures_iter(probe) {
+                    let m = c.get(0).unwrap();
+                    let g1 = c.get(1).unwrap();
+                    if !is_order_boundary_byte(next_byte_at(probe, m.end()))
+                        || !is_order_boundary_byte(next_byte_at(probe, g1.end()))
+                    {
+                        return Some(g1.as_str().to_string());
+                    }
                 }
             }
-        }
-
-        if raw_amount.is_none() {
-            let re3 = AMT_RE3.get_or_init(|| {
-                Regex::new(r"([+-]\s*[0-9]{1,3}(?:[.,][0-9]{3})+(?:[.,][0-9]{1,2})?)").unwrap()
-            });
-            for c in re3.captures_iter(&clean) {
+            for c in re2.captures_iter(probe) {
                 let m = c.get(0).unwrap();
-                let next_b = next_byte_at(&clean, m.end());
+                if !is_order_boundary_byte(prev_byte_at(probe, m.start()))
+                    && !is_order_boundary_byte(next_byte_at(probe, m.end()))
+                {
+                    return Some(c[1].to_string());
+                }
+            }
+            for c in re3.captures_iter(probe) {
+                let m = c.get(0).unwrap();
+                let next_b = next_byte_at(probe, m.end());
                 let next_forbidden =
                     is_order_boundary_byte(next_b) || matches!(next_b, Some(b'.') | Some(b','));
-                if !is_order_boundary_byte(prev_byte_at(&clean, m.start())) && !next_forbidden {
-                    raw_amount = Some(c[1].to_string());
-                    break;
+                if !is_order_boundary_byte(prev_byte_at(probe, m.start())) && !next_forbidden {
+                    return Some(c[1].to_string());
                 }
             }
-        }
+            if has_unsigned_tx_context {
+                extract_unsigned_vnd_amount(probe)
+            } else {
+                None
+            }
+        };
 
-        if raw_amount.is_none() && has_unsigned_tx_context {
-            raw_amount = extract_unsigned_vnd_amount(&clean);
+        raw_amount = match_amount_in(pre_desc_raw);
+        if raw_amount.is_none() && pre_desc_raw != clean {
+            raw_amount = match_amount_in(&clean);
         }
     }
 

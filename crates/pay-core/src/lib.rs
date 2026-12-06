@@ -19,6 +19,7 @@ pub mod push_security;
 pub mod qr_png;
 pub mod ssrf;
 pub mod types;
+pub mod universal_parser;
 pub mod version;
 pub mod vietqr;
 pub mod vn_speech;

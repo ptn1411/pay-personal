@@ -47,12 +47,13 @@ pub use push::{
 };
 pub use schema::ensure_schema;
 pub use settings::{
-    get_or_create_internal_session_secret, get_settings, is_masked_secret_placeholder,
-    list_bank_accounts, map_bank_account_row, mark_generated_admin_password_claimed,
-    mask_secret_preview, normalize_email_items, redact_settings_for_client,
-    resolve_allowed_admin_emails, resolve_google_client_id, resolve_origin_bound_secret,
-    resolve_runtime_secrets, sanitize_bill_prefix, sanitize_catalog_mapping, sanitize_dot_path,
-    sanitize_receipt_logo_data_url, sanitize_receipt_style, update_custom_admin_password,
+    get_or_create_internal_session_secret, get_settings, get_universal_parser_config,
+    is_masked_secret_placeholder, list_bank_accounts, map_bank_account_row,
+    mark_generated_admin_password_claimed, mask_secret_preview, normalize_email_items,
+    redact_settings_for_client, resolve_allowed_admin_emails, resolve_google_client_id,
+    resolve_origin_bound_secret, resolve_runtime_secrets, sanitize_bill_prefix,
+    sanitize_catalog_mapping, sanitize_dot_path, sanitize_receipt_logo_data_url,
+    sanitize_receipt_style, save_universal_parser_config, update_custom_admin_password,
     update_custom_admin_password_with_hash, update_settings, validate_telegram_bot_token,
     verify_admin_password_input, RuntimeEnvConfig, RuntimeSecrets,
 };

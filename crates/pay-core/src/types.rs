@@ -986,3 +986,298 @@ pub struct McpOauthSessionRecord {
     pub expires_at: String,
     pub last_used_at: Option<String>,
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "UPPERCASE")]
+pub enum UniversalDirection {
+    In,
+    Out,
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum UniversalRuleMode {
+    Regex,
+    Template,
+    Builder,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum UniversalDirectionMode {
+    Auto,
+    In,
+    Out,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum UniversalFieldName {
+    Amount,
+    Currency,
+    Direction,
+    TransactionId,
+    Account,
+    Description,
+    Balance,
+    OccurredAt,
+    SenderName,
+    OrderId,
+}
+
+impl UniversalFieldName {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Amount => "amount",
+            Self::Currency => "currency",
+            Self::Direction => "direction",
+            Self::TransactionId => "transactionId",
+            Self::Account => "account",
+            Self::Description => "description",
+            Self::Balance => "balance",
+            Self::OccurredAt => "occurredAt",
+            Self::SenderName => "senderName",
+            Self::OrderId => "orderId",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "amount" => Some(Self::Amount),
+            "currency" => Some(Self::Currency),
+            "direction" => Some(Self::Direction),
+            "transactionId" | "transaction_id" | "reference_code" => Some(Self::TransactionId),
+            "account" | "account_number" => Some(Self::Account),
+            "description" => Some(Self::Description),
+            "balance" | "balance_after" => Some(Self::Balance),
+            "occurredAt" | "occurred_at" | "transaction_date" => Some(Self::OccurredAt),
+            "senderName" | "sender_name" => Some(Self::SenderName),
+            "orderId" | "order_id" => Some(Self::OrderId),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UniversalParsedTransaction {
+    pub amount: Option<f64>,
+    pub currency: Option<String>,
+    pub direction: UniversalDirection,
+    pub transaction_id: Option<String>,
+    pub account: Option<String>,
+    pub description: Option<String>,
+    pub balance: Option<f64>,
+    pub occurred_at: Option<String>,
+    pub source: String,
+    pub raw_message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BuilderFieldExtractor {
+    pub field: UniversalFieldName,
+    #[serde(default)]
+    pub prefix: String,
+    #[serde(default)]
+    pub suffix: String,
+    #[serde(default = "default_extractor_kind")]
+    pub kind: String,
+    #[serde(default)]
+    pub required: bool,
+}
+
+fn default_extractor_kind() -> String {
+    "line".to_string()
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UniversalParserRuleVersion {
+    pub version: i64,
+    pub updated_at: String,
+    pub name: String,
+    pub mode: UniversalRuleMode,
+    #[serde(default)]
+    pub regex_pattern: String,
+    #[serde(default)]
+    pub template_pattern: String,
+    #[serde(default)]
+    pub builder_fields: Vec<BuilderFieldExtractor>,
+    #[serde(default)]
+    pub field_mappings: BTreeMap<String, UniversalFieldName>,
+    #[serde(default)]
+    pub sources: Vec<String>,
+    #[serde(default)]
+    pub sender_filter: String,
+    #[serde(default)]
+    pub include_keywords: Vec<String>,
+    #[serde(default)]
+    pub exclude_keywords: Vec<String>,
+    #[serde(default = "default_direction_mode")]
+    pub direction_mode: UniversalDirectionMode,
+    #[serde(default = "default_currency")]
+    pub currency: String,
+    #[serde(default)]
+    pub bank_code: String,
+    #[serde(default)]
+    pub bank_name: String,
+    #[serde(default)]
+    pub priority: i64,
+    #[serde(default = "default_true")]
+    pub case_insensitive: bool,
+    #[serde(default)]
+    pub required_fields: Vec<UniversalFieldName>,
+}
+
+fn default_direction_mode() -> UniversalDirectionMode {
+    UniversalDirectionMode::Auto
+}
+fn default_currency() -> String {
+    "VND".to_string()
+}
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UniversalParserRule {
+    pub id: String,
+    #[serde(default = "default_owner")]
+    pub owner_id: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    pub version: i64,
+    pub updated_at: String,
+    pub created_at: String,
+    pub name: String,
+    pub mode: UniversalRuleMode,
+    #[serde(default)]
+    pub regex_pattern: String,
+    #[serde(default)]
+    pub template_pattern: String,
+    #[serde(default)]
+    pub builder_fields: Vec<BuilderFieldExtractor>,
+    #[serde(default)]
+    pub field_mappings: BTreeMap<String, UniversalFieldName>,
+    #[serde(default)]
+    pub sources: Vec<String>,
+    #[serde(default)]
+    pub sender_filter: String,
+    #[serde(default)]
+    pub include_keywords: Vec<String>,
+    #[serde(default)]
+    pub exclude_keywords: Vec<String>,
+    #[serde(default = "default_direction_mode")]
+    pub direction_mode: UniversalDirectionMode,
+    #[serde(default = "default_currency")]
+    pub currency: String,
+    #[serde(default)]
+    pub bank_code: String,
+    #[serde(default)]
+    pub bank_name: String,
+    #[serde(default)]
+    pub priority: i64,
+    #[serde(default = "default_true")]
+    pub case_insensitive: bool,
+    #[serde(default)]
+    pub required_fields: Vec<UniversalFieldName>,
+    #[serde(default)]
+    pub previous_versions: Vec<UniversalParserRuleVersion>,
+}
+
+fn default_owner() -> String {
+    "default".to_string()
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UniversalParserSample {
+    pub id: String,
+    #[serde(default = "default_owner")]
+    #[serde(rename = "owner_id")]
+    pub owner_id: String,
+    pub name: String,
+    pub source: String,
+    #[serde(default)]
+    pub sender: String,
+    pub raw_message: String,
+    pub expected_amount: Option<f64>,
+    #[serde(rename = "created_at")]
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UniversalParserConfig {
+    #[serde(default = "default_schema_version")]
+    pub schema_version: i64,
+    #[serde(default = "default_true")]
+    pub builtin_fallback_enabled: bool,
+    #[serde(default)]
+    pub rules: Vec<UniversalParserRule>,
+    #[serde(default)]
+    pub saved_samples: Vec<UniversalParserSample>,
+}
+
+fn default_schema_version() -> i64 {
+    1
+}
+
+impl Default for UniversalParserConfig {
+    fn default() -> Self {
+        Self {
+            schema_version: 1,
+            builtin_fallback_enabled: true,
+            rules: Vec::new(),
+            saved_samples: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UniversalValidationResult {
+    pub valid: bool,
+    pub missing_fields: Vec<String>,
+    pub invalid_fields: Vec<String>,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UniversalRuleTrace {
+    pub rule_id: String,
+    pub rule_name: String,
+    pub priority: i64,
+    pub mode: UniversalRuleMode,
+    pub version: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub skipped_reason: Option<String>,
+    pub matched: bool,
+    pub valid: bool,
+    pub captures: BTreeMap<String, String>,
+    pub validation_errors: Vec<String>,
+    pub elapsed_ms: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MatchedRuleSummary {
+    pub id: String,
+    pub name: String,
+    pub version: i64,
+    pub priority: i64,
+    pub mode: UniversalRuleMode,
+    pub bank_code: String,
+    pub bank_name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UniversalParserEngineResult {
+    pub matched: bool,
+    pub used_builtin_fallback: bool,
+    pub matched_rule: Option<MatchedRuleSummary>,
+    pub normalized: UniversalParsedTransaction,
+    pub validation: UniversalValidationResult,
+    pub bank_code: String,
+    pub bank_name: String,
+    pub order_id: Option<String>,
+    pub sender_name: Option<String>,
+    pub rule_traces: Vec<UniversalRuleTrace>,
+}

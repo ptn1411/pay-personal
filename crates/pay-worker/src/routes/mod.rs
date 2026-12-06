@@ -10,3 +10,4 @@ pub mod qr_public;
 pub mod realtime_security_push;
 pub mod sepay_pull;
 pub mod staff;
+pub mod universal_parser;

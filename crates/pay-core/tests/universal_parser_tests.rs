@@ -1,0 +1,401 @@
+mod support;
+
+use futures_lite::future::block_on;
+use pay_core::db::{
+    get_universal_parser_config, list_inbound_events, save_universal_parser_config,
+    InboundEventFilters, RuntimeEnvConfig,
+};
+use pay_core::pipeline::ingest_universal_payload;
+use pay_core::types::{IngestOutcomeStatus, UniversalDirection, UniversalParserConfig};
+use pay_core::universal_parser::{
+    adapt_input_source, compile_template_to_regex, parse_flexible_amount, parse_flexible_datetime,
+    run_universal_parser_engine, sanitize_universal_parser_rule_input,
+    universal_parser_presets_json, validate_safe_regex,
+};
+use serde_json::{json, Map, Value};
+use support::{SqliteTestDb, TestRng};
+
+#[test]
+fn universal_parser_adapters_redos_template_builder_and_priority_fallback() {
+    // 1. Input Source Adapters
+    let android = adapt_input_source(
+        &json!({
+            "message": "APP: ACB ONE\nTITLE: Biến động số dư\nBIG: ACB: TK 26420041(VND) + 360,000 luc 11:27 06/12/2026. So du 32,784,325. GD: AUTO9A4FEE\nTEXT: [not_text]"
+        }),
+        None,
+        None,
+    );
+    assert_eq!(android.source, "android_notification");
+    assert_eq!(android.sender, "ACB ONE");
+    assert!(android.normalized_text.contains("+ 360,000"));
+
+    let tg = adapt_input_source(
+        &json!({
+            "update_id": 99123,
+            "message": {
+                "message_id": 42,
+                "date": 1796556420,
+                "chat": { "id": -10012345, "title": "Payment Alerts" },
+                "from": { "username": "pay_forward_bot" },
+                "text": "BANK IN + 450.50 USD TX: TG_889900"
+            }
+        }),
+        None,
+        None,
+    );
+    assert_eq!(tg.source, "telegram");
+    assert_eq!(tg.sender, "pay_forward_bot");
+    assert_eq!(tg.external_event_id, "tg:-10012345:42");
+
+    // 2. ReDoS guard parity
+    assert!(!validate_safe_regex("(.+)+").safe);
+    assert!(!validate_safe_regex("([0-9]+)*").safe);
+    assert!(!validate_safe_regex(r"(\d+)\s+\1").safe);
+    assert!(!validate_safe_regex(r"(?<=TK\s)\d+").safe);
+    assert!(!validate_safe_regex(r"(?=TK)\d+").safe);
+    assert!(!validate_safe_regex(".*a.*b.*c.*d.*e").safe);
+    assert!(validate_safe_regex(
+        r"ACB:\s*TK\s+(?P<account>\d+)\((?<currency>[A-Z]{3})\)\s*(?<amount>[+-]\s*[0-9.,]+)"
+    )
+    .safe);
+
+    // 3. Template mode + ACB sample parsing
+    let tpl = compile_template_to_regex(
+        "ACB: TK {account}({currency}) {amount} luc {occurredAt}. So du {balance}. GD: {description}",
+    )
+    .expect("compile template");
+    assert!(tpl.contains("(?<account>"));
+
+    let tpl_map: Map<String, Value> = serde_json::from_value(json!({
+        "name": "ACB Template Rule",
+        "mode": "template",
+        "template_pattern": "ACB: TK {account}({currency}) {amount} luc {occurredAt}. So du {balance}. GD: {description}",
+        "sources": ["sms", "webhook"],
+        "priority": 300
+    }))
+    .unwrap();
+    let tpl_rule =
+        sanitize_universal_parser_rule_input(&tpl_map, None, "owner_a", "2026-12-06T12:00:00Z")
+            .expect("rule");
+
+    let cfg = UniversalParserConfig {
+        schema_version: 1,
+        builtin_fallback_enabled: false,
+        rules: vec![tpl_rule],
+        saved_samples: vec![],
+    };
+    let prefixes = vec![
+        "DH".to_string(),
+        "ORD".to_string(),
+        "PAY".to_string(),
+        "AUTO".to_string(),
+    ];
+    let res = run_universal_parser_engine(
+        &json!({
+            "message": "ACB: TK 26420041(VND) + 360,000 luc 11:27 06/12/2026. So du 32,784,325. GD: CONG TY CO PHAN DICH VU DI DONG TRUC TUYEN CK, 160482132664-01638996391-AUTO9A4FEE"
+        }),
+        Some("sms"),
+        None,
+        Some("owner_a"),
+        &cfg,
+        None,
+        &prefixes,
+        &|| 0.0,
+    );
+    assert!(res.matched);
+    assert!(res.validation.valid);
+    assert_eq!(res.normalized.amount, Some(360000.0));
+    assert_eq!(res.normalized.currency.as_deref(), Some("VND"));
+    assert_eq!(res.normalized.direction, UniversalDirection::In);
+    assert_eq!(res.normalized.account.as_deref(), Some("26420041"));
+    assert_eq!(res.normalized.balance, Some(32784325.0));
+    assert_eq!(
+        res.normalized.occurred_at.as_deref(),
+        Some("2026-12-06T11:27:00+07:00")
+    );
+    assert_eq!(res.order_id.as_deref(), Some("AUTO9A4FEE"));
+
+    // 4. Priority fallback when high-priority rule fails validation
+    let high_map: Map<String, Value> = serde_json::from_value(json!({
+        "id": "rule_high",
+        "name": "High Strict",
+        "mode": "regex",
+        "regex_pattern": r"PAY\s+(?<amount>[0-9.,]+)\s+(?<currency>[A-Z]{3})",
+        "required_fields": ["amount", "transactionId"],
+        "priority": 500
+    }))
+    .unwrap();
+    let high_rule =
+        sanitize_universal_parser_rule_input(&high_map, None, "u1", "2026-12-06T01:00:00Z")
+            .unwrap();
+
+    let low_map: Map<String, Value> = serde_json::from_value(json!({
+        "id": "rule_low",
+        "name": "Low Mapped",
+        "mode": "regex",
+        "regex_pattern": r"PAY\s+([0-9.,]+)\s+([A-Z]{3})\s+ND:([^\r\n]+)",
+        "field_mappings": { "1": "amount", "2": "currency", "3": "description" },
+        "priority": 100
+    }))
+    .unwrap();
+    let low_rule =
+        sanitize_universal_parser_rule_input(&low_map, None, "u1", "2026-12-06T01:00:00Z")
+            .unwrap();
+
+    let cfg2 = UniversalParserConfig {
+        schema_version: 1,
+        builtin_fallback_enabled: false,
+        rules: vec![high_rule, low_rule],
+        saved_samples: vec![],
+    };
+    let res2 = run_universal_parser_engine(
+        &Value::String("PAY 125.50 USD ND: Invoice 99".to_string()),
+        Some("telegram"),
+        None,
+        Some("u1"),
+        &cfg2,
+        None,
+        &prefixes,
+        &|| 0.0,
+    );
+    assert!(res2.matched);
+    assert_eq!(
+        res2.matched_rule.as_ref().map(|r| r.id.as_str()),
+        Some("rule_low")
+    );
+    assert_eq!(res2.normalized.amount, Some(125.5));
+    assert_eq!(res2.normalized.currency.as_deref(), Some("USD"));
+    assert_eq!(res2.rule_traces.len(), 2);
+
+    // Builder preset works cleanly
+    let presets = universal_parser_presets_json();
+    let builder_val = presets
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["mode"] == "builder")
+        .unwrap()
+        .as_object()
+        .unwrap()
+        .clone();
+    let builder_rule =
+        sanitize_universal_parser_rule_input(&builder_val, None, "u1", "2026-12-06T01:00:00Z")
+            .unwrap();
+    let cfg3 = UniversalParserConfig {
+        schema_version: 1,
+        builtin_fallback_enabled: false,
+        rules: vec![builder_rule],
+        saved_samples: vec![],
+    };
+    let res3 = run_universal_parser_engine(
+        &Value::String(
+            "TK: 99887766\nSố tiền: -125.000 VND\nSố dư: 875.000 VND\nMã GD: FT26330099\nNội dung: Rut ATM"
+                .to_string(),
+        ),
+        Some("android_notification"),
+        None,
+        Some("u1"),
+        &cfg3,
+        None,
+        &prefixes,
+        &|| 0.0,
+    );
+    assert!(res3.matched);
+    assert_eq!(res3.normalized.amount, Some(125000.0));
+    assert_eq!(res3.normalized.direction, UniversalDirection::Out);
+
+    assert_eq!(parse_flexible_amount(Some("+ 1.500.000 đ")).0, Some(1500000.0));
+    assert_eq!(
+        parse_flexible_datetime(Some("051226-20:40:24")).as_deref(),
+        Some("2026-12-05T20:40:24+07:00")
+    );
+}
+
+#[test]
+fn universal_parser_db_and_pipeline_integration() {
+    block_on(async {
+        let db = SqliteTestDb::new_migrated();
+        let mut rng = TestRng::new(42);
+        let env_cfg = RuntimeEnvConfig {
+            admin_password: "test-admin-password".to_string(),
+            session_secret: "test-session-secret".to_string(),
+            ingest_secret: "pp_live_rust_ingest".to_string(),
+            allow_local_webhooks: true,
+            ..Default::default()
+        };
+        let now_ms: i64 = 1_796_563_200_000;
+        let now_iso = "2026-12-06T12:00:00.000Z";
+
+        let rule_map: Map<String, Value> = json!({
+            "id": "rule_tg_rust",
+            "name": "Telegram Pay",
+            "mode": "template",
+            "template_pattern": "TG PAY {amount} {currency} ID:{transactionId} ND:{description}",
+            "sources": ["telegram"],
+            "priority": 100,
+            "direction_mode": "in",
+            "required_fields": ["amount", "transactionId"]
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        let rule =
+            sanitize_universal_parser_rule_input(&rule_map, None, "default", now_iso).unwrap();
+
+        let cfg = UniversalParserConfig {
+            schema_version: 1,
+            builtin_fallback_enabled: true,
+            rules: vec![rule],
+            saved_samples: vec![],
+        };
+        let saved = save_universal_parser_config(&db, &cfg, now_iso, now_ms)
+            .await
+            .expect("save_universal_parser_config");
+        assert_eq!(saved.rules.len(), 1);
+        let loaded = get_universal_parser_config(&db, now_iso, now_ms)
+            .await
+            .expect("get_universal_parser_config");
+        assert_eq!(loaded.rules[0].id, "rule_tg_rust");
+
+        // 1. Custom rule commit + dedupe via ingest_universal_payload
+        let tg_payload = json!({
+            "update_id": 8801,
+            "message": {
+                "message_id": 501,
+                "chat": { "username": "PayBot" },
+                "text": "TG PAY 185,000 VND ID:TX501 ND:DH8811 thanh toan"
+            }
+        });
+        let raw = tg_payload.to_string();
+        let r1 = ingest_universal_payload(
+            &db,
+            &env_cfg,
+            &raw,
+            &tg_payload,
+            Some("telegram"),
+            None,
+            Some("default"),
+            None,
+            None,
+            now_ms,
+            &|| 0.0,
+            &mut |b| rng.fill(b),
+        )
+        .await
+        .expect("ingest tg");
+        assert_eq!(r1.outcome.status, IngestOutcomeStatus::Processed);
+        assert_eq!(r1.outcome.transaction.as_ref().unwrap().amount, 185_000);
+        assert_eq!(
+            r1.outcome.transaction.as_ref().unwrap().order_id.as_deref(),
+            Some("DH8811")
+        );
+
+        let r2 = ingest_universal_payload(
+            &db,
+            &env_cfg,
+            &raw,
+            &tg_payload,
+            Some("telegram"),
+            None,
+            Some("default"),
+            None,
+            None,
+            now_ms + 500,
+            &|| 0.0,
+            &mut |b| rng.fill(b),
+        )
+        .await
+        .expect("ingest tg dedupe");
+        assert_eq!(r2.outcome.status, IngestOutcomeStatus::Duplicate);
+
+        // 2. Both ACB samples via built-in fallback in ingest_universal_payload
+        let acb_broken = "ACB: TK 26420041(VND) + 360,000 luc 11:27 06/12/2026. So du 32,784,325. GD: CONG TY CO PHAN DICH VU DI DONG TRUC TUYEN CK, 160482132664-01638996391-AUTO9A4FEE";
+        let r_acb1 = ingest_universal_payload(
+            &db,
+            &env_cfg,
+            acb_broken,
+            &Value::String(acb_broken.to_string()),
+            Some("android_notification"),
+            Some("ACB"),
+            Some("default"),
+            None,
+            None,
+            now_ms + 1000,
+            &|| 0.0,
+            &mut |b| rng.fill(b),
+        )
+        .await
+        .expect("ingest acb1");
+        assert_eq!(r_acb1.outcome.status, IngestOutcomeStatus::Processed);
+        assert_eq!(r_acb1.outcome.transaction.as_ref().unwrap().amount, 360_000);
+        assert_eq!(
+            r_acb1.outcome.transaction.as_ref().unwrap().order_id.as_deref(),
+            Some("AUTO9A4FEE")
+        );
+
+        let acb_good = "ACB: TK 26420041(VND) + 360,000 luc 20:40 05/12/2026. So du 30,934,325. GD: AUTOD44BA7D30F GD 6339IBT1fJU375YG 051226-20:40:24";
+        let r_acb2 = ingest_universal_payload(
+            &db,
+            &env_cfg,
+            acb_good,
+            &Value::String(acb_good.to_string()),
+            Some("sms"),
+            Some("ACB"),
+            Some("default"),
+            None,
+            None,
+            now_ms + 2000,
+            &|| 0.0,
+            &mut |b| rng.fill(b),
+        )
+        .await
+        .expect("ingest acb2");
+        assert_eq!(r_acb2.outcome.status, IngestOutcomeStatus::Processed);
+        assert_eq!(r_acb2.outcome.transaction.as_ref().unwrap().amount, 360_000);
+        assert_eq!(
+            r_acb2.outcome.transaction.as_ref().unwrap().order_id.as_deref(),
+            Some("AUTOD44BA7D30F")
+        );
+
+        // 3. Invalid payload logs error_message in inbound_events and does not create transaction
+        let no_fb = UniversalParserConfig {
+            schema_version: 1,
+            builtin_fallback_enabled: false,
+            rules: vec![],
+            saved_samples: vec![],
+        };
+        let bad = ingest_universal_payload(
+            &db,
+            &env_cfg,
+            "not a tx",
+            &Value::String("not a tx".to_string()),
+            Some("telegram"),
+            None,
+            Some("default"),
+            None,
+            Some(&no_fb),
+            now_ms + 3000,
+            &|| 0.0,
+            &mut |b| rng.fill(b),
+        )
+        .await
+        .expect("ingest bad");
+        assert_eq!(bad.outcome.status, IngestOutcomeStatus::Skipped);
+        assert!(bad.outcome.transaction.is_none());
+
+        let skipped_events = list_inbound_events(
+            &db,
+            InboundEventFilters {
+                status: Some("skipped"),
+                limit: Some(10),
+                include_payload: true,
+                channel: Some("telegram"),
+            },
+            now_iso,
+        )
+        .await
+        .expect("list_inbound_events");
+        assert!(!skipped_events.is_empty());
+        assert!(skipped_events[0].error_message.is_some());
+    });
+}

@@ -10,7 +10,7 @@ use crate::db::links_accounts::{
     get_active_api_key_order_prefixes, reconcile_payment_link_for_transaction,
 };
 use crate::db::schema::ensure_schema;
-use crate::db::settings::{get_settings, RuntimeEnvConfig};
+use crate::db::settings::{get_settings, get_universal_parser_config, RuntimeEnvConfig};
 use crate::db::transactions::{get_transaction_detail, map_transaction_row, TX_SUMMARY_COLUMNS};
 use crate::dispatcher::{
     dispatch_webhooks_for_transaction, TelegramTransport, WebhookHttpTransport,
@@ -23,7 +23,12 @@ use crate::parser::{
 };
 use crate::types::{
     AppSettings, InboundChannel, IngestOutcome, IngestOutcomeStatus, ParsedTransactionResult,
-    PaymentLinkRecord, TransactionDirection, TransactionRecord,
+    PaymentLinkRecord, TransactionDirection, TransactionRecord, UniversalParserConfig,
+    UniversalParserEngineResult, UniversalParserRule,
+};
+use crate::universal_parser::{
+    adapt_input_source, run_universal_parser_engine, sanitize_owner_id, sanitize_source_name,
+    universal_to_legacy_parsed,
 };
 use crate::vietqr::normalize_account_number;
 use async_trait::async_trait;
@@ -916,11 +921,43 @@ pub async fn commit_parsed_transaction(
     allow_local: bool,
     now_ms: i64,
 ) -> Result<CommitTxResult, DbError> {
-    let now_iso = epoch_ms_to_iso(now_ms);
     let channel_str = match channel {
         InboundChannel::Email => "email",
         InboundChannel::Webhook => "webhook",
     };
+    commit_parsed_transaction_with_source(
+        db,
+        channel_str,
+        external_event_id,
+        sender,
+        recipient,
+        subject,
+        preview,
+        raw_data,
+        parsed,
+        settings,
+        allow_local,
+        now_ms,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn commit_parsed_transaction_with_source(
+    db: &dyn DbExecutor,
+    channel_str: &str,
+    external_event_id: &str,
+    sender: &str,
+    recipient: Option<&str>,
+    subject: Option<&str>,
+    preview: &str,
+    raw_data: &str,
+    parsed: ParsedTransactionResult,
+    settings: &AppSettings,
+    allow_local: bool,
+    now_ms: i64,
+) -> Result<CommitTxResult, DbError> {
+    let now_iso = epoch_ms_to_iso(now_ms);
 
     let mut event_key = external_event_id.trim().to_string();
     if event_key.is_empty() {
@@ -1023,17 +1060,21 @@ pub async fn commit_parsed_transaction(
     };
 
     if !parsed.is_transaction || parsed.amount <= 0 {
-        mark_inbound_event_skipped(
-            db,
-            event_row_id,
-            "Không chứa biến động số dư hợp lệ (số tiền <= 0)",
-            &now_iso,
-        )
-        .await?;
+        let custom_err = parsed
+            .raw_fields
+            .get("_validation_error")
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty());
+        let err_db = custom_err.unwrap_or("Không chứa biến động số dư hợp lệ (số tiền <= 0)");
+        let msg = match custom_err {
+            Some(ce) => format!("Bỏ qua (lỗi Parser): {ce}"),
+            None => "Bỏ qua: không phải biến động số dư tài chính".to_string(),
+        };
+        mark_inbound_event_skipped(db, event_row_id, err_db, &now_iso).await?;
         return Ok(CommitTxResult {
             outcome: IngestOutcome {
                 status: IngestOutcomeStatus::Skipped,
-                message: "Bỏ qua: không phải biến động số dư tài chính".to_string(),
+                message: msg,
                 duplicate: false,
                 event_id: Some(event_row_id),
                 transaction: None,
@@ -1519,25 +1560,103 @@ pub async fn ingest_raw_mime_email(
         });
     }
 
-    // 4. Parse bank transaction + optional AI fallback
+    // 4. Universal Parser custom rules first, then built-in bank parser + optional AI fallback
     let effective_prefixes = resolve_merged_order_prefixes(db, &settings).await;
-    let regex_parsed = parse_bank_email(
-        &from_addr,
-        &subject,
-        Some(&text),
-        Some(&html),
-        Some(&effective_prefixes),
-    );
-    let parsed = ai_hook
-        .maybe_refine(
-            &settings,
+    let wall_clock = || db.current_epoch_ms().unwrap_or(now_ms) as f64;
+    let email_payload = serde_json::json!({
+        "from": &from_addr,
+        "to": &to_addr,
+        "subject": &subject,
+        "text": &text,
+        "html": &html,
+        "message_id": if msg_id_header.is_empty() { Value::Null } else { Value::String(msg_id_header.clone()) },
+    });
+    let uni_override = try_universal_rules_override(
+        db,
+        &email_payload,
+        "email",
+        Some(&from_addr),
+        None,
+        &effective_prefixes,
+        now_ms,
+        &wall_clock,
+    )
+    .await;
+
+    let mut parsed = if let Some(ref ov) = uni_override {
+        if let Some(ref p) = ov.parsed {
+            if ov.stop {
+                p.clone()
+            } else {
+                let regex_parsed = parse_bank_email(
+                    &from_addr,
+                    &subject,
+                    Some(&text),
+                    Some(&html),
+                    Some(&effective_prefixes),
+                );
+                ai_hook
+                    .maybe_refine(
+                        &settings,
+                        &from_addr,
+                        &subject,
+                        &text,
+                        regex_parsed,
+                        &effective_prefixes,
+                    )
+                    .await
+            }
+        } else {
+            let regex_parsed = parse_bank_email(
+                &from_addr,
+                &subject,
+                Some(&text),
+                Some(&html),
+                Some(&effective_prefixes),
+            );
+            ai_hook
+                .maybe_refine(
+                    &settings,
+                    &from_addr,
+                    &subject,
+                    &text,
+                    regex_parsed,
+                    &effective_prefixes,
+                )
+                .await
+        }
+    } else {
+        let regex_parsed = parse_bank_email(
             &from_addr,
             &subject,
-            &text,
-            regex_parsed,
-            &effective_prefixes,
-        )
-        .await;
+            Some(&text),
+            Some(&html),
+            Some(&effective_prefixes),
+        );
+        ai_hook
+            .maybe_refine(
+                &settings,
+                &from_addr,
+                &subject,
+                &text,
+                regex_parsed,
+                &effective_prefixes,
+            )
+            .await
+    };
+    if (!parsed.is_transaction || parsed.amount <= 0)
+        && uni_override
+            .as_ref()
+            .and_then(|o| o.validation_error_fallback.as_ref())
+            .is_some()
+    {
+        if let Some(err) = uni_override
+            .as_ref()
+            .and_then(|o| o.validation_error_fallback.clone())
+        {
+            parsed.raw_fields.insert("_validation_error".to_string(), err);
+        }
+    }
 
     let preview_detail = parsed
         .description
@@ -1757,23 +1876,61 @@ pub async fn ingest_json_email(
     }
 
     let effective_prefixes = resolve_merged_order_prefixes(db, &settings).await;
-    let regex_parsed = parse_bank_email(
-        &from_addr,
-        &subject,
-        Some(&text),
-        Some(&html),
-        Some(&effective_prefixes),
-    );
-    let parsed = ai_hook
-        .maybe_refine(
-            &settings,
+    let wall_clock = || db.current_epoch_ms().unwrap_or(now_ms) as f64;
+    let json_email_payload = serde_json::json!({
+        "from": &from_addr,
+        "to": &to_addr,
+        "subject": &subject,
+        "text": &text,
+        "html": &html,
+        "message_id": input.message_id,
+    });
+    let uni_override = try_universal_rules_override(
+        db,
+        &json_email_payload,
+        "email",
+        Some(&from_addr),
+        None,
+        &effective_prefixes,
+        now_ms,
+        &wall_clock,
+    )
+    .await;
+
+    let mut parsed = if let Some(p) = uni_override.as_ref().filter(|o| o.stop).and_then(|o| o.parsed.clone()) {
+        p
+    } else {
+        let regex_parsed = parse_bank_email(
             &from_addr,
             &subject,
-            &text,
-            regex_parsed,
-            &effective_prefixes,
-        )
-        .await;
+            Some(&text),
+            Some(&html),
+            Some(&effective_prefixes),
+        );
+        ai_hook
+            .maybe_refine(
+                &settings,
+                &from_addr,
+                &subject,
+                &text,
+                regex_parsed,
+                &effective_prefixes,
+            )
+            .await
+    };
+    if (!parsed.is_transaction || parsed.amount <= 0)
+        && uni_override
+            .as_ref()
+            .and_then(|o| o.validation_error_fallback.as_ref())
+            .is_some()
+    {
+        if let Some(err) = uni_override
+            .as_ref()
+            .and_then(|o| o.validation_error_fallback.clone())
+        {
+            parsed.raw_fields.insert("_validation_error".to_string(), err);
+        }
+    }
 
     let preview_detail = parsed
         .description
@@ -1969,8 +2126,28 @@ pub async fn ingest_webhook_json(
     }
 
     let effective_prefixes = resolve_merged_order_prefixes(db, &settings).await;
+    let wall_clock = || db.current_epoch_ms().unwrap_or(now_ms) as f64;
+    let body_val = Value::Object(body.clone());
+    let explicit_src = value_as_nonempty_str(body.get("source")).unwrap_or_else(|| "webhook".to_string());
+    let explicit_sender = value_as_nonempty_str(body.get("sender"))
+        .or_else(|| value_as_nonempty_str(body.get("from")))
+        .unwrap_or_default();
+    let uni_override = try_universal_rules_override(
+        db,
+        &body_val,
+        &explicit_src,
+        Some(&explicit_sender),
+        None,
+        &effective_prefixes,
+        now_ms,
+        &wall_clock,
+    )
+    .await;
+
     let env = parse_webhook_payload(&body, &effective_prefixes);
-    let parsed = if is_free_text {
+    let mut parsed = if let Some(p) = uni_override.as_ref().filter(|o| o.stop).and_then(|o| o.parsed.clone()) {
+        p
+    } else if is_free_text {
         let free_text = value_as_nonempty_str(body.get("message"))
             .or_else(|| value_as_nonempty_str(body.get("text")))
             .or_else(|| value_as_nonempty_str(body.get("body")))
@@ -1990,6 +2167,19 @@ pub async fn ingest_webhook_json(
     } else {
         env.parsed
     };
+    if (!parsed.is_transaction || parsed.amount <= 0)
+        && uni_override
+            .as_ref()
+            .and_then(|o| o.validation_error_fallback.as_ref())
+            .is_some()
+    {
+        if let Some(err) = uni_override
+            .as_ref()
+            .and_then(|o| o.validation_error_fallback.clone())
+        {
+            parsed.raw_fields.insert("_validation_error".to_string(), err);
+        }
+    }
 
     let committed = commit_parsed_transaction(
         db,
@@ -2022,6 +2212,178 @@ pub async fn ingest_webhook_json(
 
     Ok(IngestBatchResult {
         outcome,
+        pending_dispatches: committed.pending_dispatch.into_iter().collect(),
+    })
+}
+
+pub struct UniversalRuleOverride {
+    pub parsed: Option<ParsedTransactionResult>,
+    pub validation_error_fallback: Option<String>,
+    pub stop: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn try_universal_rules_override(
+    db: &dyn DbExecutor,
+    payload: &Value,
+    source: &str,
+    sender: Option<&str>,
+    owner_id: Option<&str>,
+    custom_prefixes: &[String],
+    now_ms: i64,
+    wall_clock: &dyn Fn() -> f64,
+) -> Option<UniversalRuleOverride> {
+    let now_iso = epoch_ms_to_iso(now_ms);
+    let mut cfg = get_universal_parser_config(db, &now_iso, now_ms).await.ok()?;
+    let target_owner = sanitize_owner_id(owner_id);
+    if !cfg
+        .rules
+        .iter()
+        .any(|r| r.enabled && sanitize_owner_id(Some(&r.owner_id)) == target_owner)
+    {
+        return None;
+    }
+
+    let allow_builtin = cfg.builtin_fallback_enabled;
+    cfg.builtin_fallback_enabled = false;
+    cfg.saved_samples.clear();
+
+    let res = run_universal_parser_engine(
+        payload,
+        Some(source),
+        sender,
+        Some(&target_owner),
+        &cfg,
+        None,
+        custom_prefixes,
+        wall_clock,
+    );
+
+    if res.matched && !res.used_builtin_fallback && res.validation.valid {
+        return Some(UniversalRuleOverride {
+            parsed: Some(universal_to_legacy_parsed(&res, custom_prefixes)),
+            validation_error_fallback: None,
+            stop: true,
+        });
+    }
+
+    if let Some(failed_trace) = res.rule_traces.iter().find(|t| t.matched && !t.valid) {
+        let err_msg = if failed_trace.validation_errors.is_empty() {
+            "Dữ liệu trích xuất không hợp lệ".to_string()
+        } else {
+            failed_trace.validation_errors.join("; ")
+        };
+        if !allow_builtin {
+            let mut legacy = universal_to_legacy_parsed(&res, custom_prefixes);
+            legacy.is_transaction = false;
+            legacy.amount = 0;
+            legacy.raw_fields.insert("_validation_error".to_string(), err_msg);
+            return Some(UniversalRuleOverride {
+                parsed: Some(legacy),
+                validation_error_fallback: None,
+                stop: true,
+            });
+        }
+        return Some(UniversalRuleOverride {
+            parsed: None,
+            validation_error_fallback: Some(err_msg),
+            stop: false,
+        });
+    }
+
+    None
+}
+
+pub struct UniversalIngestBatchResult {
+    pub outcome: IngestOutcome,
+    pub universal: UniversalParserEngineResult,
+    pub pending_dispatches: Vec<PendingTxDispatch>,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn ingest_universal_payload(
+    db: &dyn DbExecutor,
+    env_cfg: &RuntimeEnvConfig,
+    raw_body: &str,
+    payload: &Value,
+    explicit_source: Option<&str>,
+    explicit_sender: Option<&str>,
+    owner_id: Option<&str>,
+    draft_rule: Option<&UniversalParserRule>,
+    override_config: Option<&UniversalParserConfig>,
+    now_ms: i64,
+    wall_clock: &dyn Fn() -> f64,
+    rng: &mut dyn FnMut(&mut [u8]),
+) -> Result<UniversalIngestBatchResult, DbError> {
+    let now_iso = epoch_ms_to_iso(now_ms);
+    ensure_schema(db, &now_iso).await?;
+    let settings = get_settings(db, env_cfg, &now_iso, rng).await?;
+    let effective_prefixes = resolve_merged_order_prefixes(db, &settings).await;
+    let cfg = match override_config {
+        Some(c) => c.clone(),
+        None => get_universal_parser_config(db, &now_iso, now_ms).await?,
+    };
+    let envelope = adapt_input_source(payload, explicit_source, explicit_sender);
+    let engine_res = run_universal_parser_engine(
+        payload,
+        Some(&envelope.source),
+        Some(&envelope.sender),
+        owner_id,
+        &cfg,
+        draft_rule,
+        &effective_prefixes,
+        wall_clock,
+    );
+
+    let mut legacy_parsed = universal_to_legacy_parsed(&engine_res, &effective_prefixes);
+    if !engine_res.validation.valid || legacy_parsed.amount <= 0 {
+        let mut errs: Vec<String> = Vec::new();
+        for f in &engine_res.validation.missing_fields {
+            errs.push(format!("Thiếu {f}"));
+        }
+        for f in &engine_res.validation.invalid_fields {
+            errs.push(format!("Không hợp lệ {f}"));
+        }
+        errs.extend(engine_res.validation.warnings.iter().cloned());
+        legacy_parsed.is_transaction = false;
+        legacy_parsed.amount = 0;
+        if !errs.is_empty() {
+            let joined: String = errs.join("; ").chars().take(400).collect();
+            legacy_parsed
+                .raw_fields
+                .insert("_validation_error".to_string(), joined);
+        }
+    }
+
+    let channel = sanitize_source_name(Some(&envelope.source));
+    let preview_detail = legacy_parsed
+        .description
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| envelope.normalized_text.chars().take(240).collect());
+    let subject_opt = (!envelope.subject.is_empty()).then_some(envelope.subject.as_str());
+    let preview = inbound_preview(subject_opt, &preview_detail);
+
+    let committed = commit_parsed_transaction_with_source(
+        db,
+        &channel,
+        &envelope.external_event_id,
+        &envelope.sender,
+        None,
+        subject_opt,
+        &preview,
+        raw_body,
+        legacy_parsed,
+        &settings,
+        env_cfg.allow_local_webhooks,
+        now_ms,
+    )
+    .await?;
+
+    Ok(UniversalIngestBatchResult {
+        outcome: committed.outcome,
+        universal: engine_res,
         pending_dispatches: committed.pending_dispatch.into_iter().collect(),
     })
 }

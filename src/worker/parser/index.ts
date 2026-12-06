@@ -267,7 +267,7 @@ export function extractOrderId(
   // Narrow to ND / Nội dung / Mô tả clause if present, then strip interbank wrappers
   const rawClean = normalizePushNotificationText(stripNoiseForBankParsing(text));
   const ndMatch = rawClean.match(
-    /(?:\bND\b|\bNoiDung\b|ma don|don hang|m[oô]\s*t[aả]|description|l[oờ]i\s*nh[aắ]n|loi\s*nhan|n[oộ]i dung(?: giao d[iị]ch)?|noi dung(?: giao dich)?)[:\s\t-]+([^\n\r|]+)/i,
+    /(?:\bND\b|\bNoiDung\b|ma don|don hang|m[oô]\s*t[aả]|description|l[oờ]i\s*nh[aắ]n|loi\s*nhan|n[oộ]i dung(?: giao d[iị]ch)?|noi dung(?: giao dich)?|\.\s*GD)[:\s\t-]+([^\n\r|]+)/i,
   );
   const candidateSource = ndMatch ? ndMatch[1].trim() : rawClean;
   const cleaned = stripInterbankWrapperNoise(candidateSource);
@@ -285,16 +285,16 @@ export function extractOrderId(
     }
   }
 
-  // 2. Built-in common VN merchant prefixes (TT, ORDER, BILL, INV, HD, DH, ORD, PAY)
+  // 2. Built-in common VN merchant prefixes (TT, ORDER, BILL, INV, HD, DH, ORD, PAY, AUTO)
   const builtinMatch = cleaned.match(
-    /\b((?:TT|ORDER|BILL|INV|HD|DH|ORD|PAY)[-_]?[0-9A-Za-z_-]{3,36})\b/i,
+    /\b((?:TT|ORDER|BILL|INV|HD|DH|ORD|PAY|AUTO)[-_]?[0-9A-Za-z_-]{3,36})\b/i,
   );
   if (builtinMatch && /\d/.test(builtinMatch[1]) && !BANK_REF_RE.test(builtinMatch[1])) {
-    return builtinMatch[1].replace(/\s+/g, '');
+    return builtinMatch[1].replace(/\s+/g, '').toUpperCase();
   }
 
-  // 3. Alphanumeric merchant order token starting with 2-8 letters and containing digits (e.g. ABC247XYZ, ORD5566)
-  const tokenMatches = cleaned.matchAll(/\b([A-Za-z]{2,8}[-_]?[0-9]{2,12}[A-Za-z0-9]{0,16})\b/g);
+  // 3. Alphanumeric merchant order token starting with 2-8 letters and containing digits (e.g. ABC247XYZ, ORD5566, AUTO9A4FEE)
+  const tokenMatches = cleaned.matchAll(/\b([A-Za-z]{2,8}[-_]?(?:[0-9]{2,12}|[0-9][A-Za-z0-9]{2,20}))\b/g);
   for (const m of tokenMatches) {
     const candidate = m[1];
     if (
@@ -489,6 +489,16 @@ function parseAcbEmail(
     }
   }
 
+  // ACB SMS / App Push format:
+  // "ACB: TK 26420041(VND) + 360,000 luc 11:27 06/12/2026. So du 32,784,325. GD: ..."
+  const smsHeaderMatch = cleanText.match(
+    /(?:^|\bACB\s*:\s*)TK\s+([0-9xX*]{6,19})(?:\s*\(([A-Za-z]{3})\))?\s*([+-]\s*[0-9][0-9.,]*)\s*(?:VND|vnd|đ|Đ|₫)?(?:\s+(?:luc|lúc)\s+([^\r\n.]+))?/i,
+  );
+  if (smsHeaderMatch) {
+    if (!res.account_number) res.account_number = smsHeaderMatch[1].trim();
+    if (!rawAmount) rawAmount = smsHeaderMatch[3].trim();
+  }
+
   if (!rawAmount) {
     const m = cleanText.match(
       /(?:giao d[iị]ch m[oớ]i nh[aấ]t|latest transaction)[:\s]*(?:ghi c[oó]|ghi n[oợ]|credit|debit)?[:\s]*([+-]?\s*[0-9.,]{1,20}\s*(?:đ|vnd|d)?)/i,
@@ -500,23 +510,34 @@ function parseAcbEmail(
     else if (/ghi n[oợ]|debit/i.test(cleanText)) directionHint = 'debit';
   }
   if (!rawBalance) {
-    const m = cleanText.match(
-      /(?:s[oố] d[uư] m[oớ]i(?: c[uủ]a t[aà]i kho[aả]n tr[eê]n)? l[aà]|updated account balance)[:\s]*([0-9.,]{1,20}\s*(?:đ|vnd|d)?)/i,
-    );
+    const m =
+      cleanText.match(
+        /(?:s[oố] d[uư] m[oớ]i(?: c[uủ]a t[aà]i kho[aả]n tr[eê]n)? l[aà]|updated account balance)[:\s]*([0-9.,]{1,20}\s*(?:đ|vnd|d)?)/i,
+      ) ||
+      cleanText.match(/(?:s[oố]\s*d[uư]|so\s*du|\bSD)\s*[:\s]*([0-9]{1,3}(?:[.,][0-9]{3})+|[0-9][0-9.,]*)\s*(?:đ|vnd|d)?/i);
     if (m) rawBalance = m[1];
   }
   if (!res.description) {
-    const m = cleanText.match(/(?:n[oộ]i dung giao d[iị]ch|content)[^\n\r:]{0,10}[:\t]([^\n\r]+)/i);
+    const m =
+      cleanText.match(/(?:n[oộ]i dung giao d[iị]ch|content)[^\n\r:]{0,10}[:\t]([^\n\r]+)/i) ||
+      cleanText.match(/(?:\.\s*|\n)GD\s*:\s*(?![+-]\s*\d)([^\n\r]+)/i);
     if (m) res.description = m[1].replace(/\s*\.\s*$/, '').trim();
   }
 
-  const accMatch =
-    cleanText.match(/(?:t[aà]i kho[aả]n|tai khoan|account|updates your)\s*(?:s[oố]|no\.?)?[:\s]*([0-9]{6,16})/i) ||
-    cleanText.match(/([0-9]{6,16})\s*(?:account|c[uủ]a Qu[yý] kh[aá]ch)/i);
-  if (accMatch) res.account_number = accMatch[1].trim();
+  if (!res.account_number) {
+    const accMatch =
+      cleanText.match(/(?:t[aà]i kho[aả]n|tai khoan|account|updates your)\s*(?:s[oố]|no\.?)?[:\s]*([0-9]{6,16})/i) ||
+      cleanText.match(/([0-9]{6,16})\s*(?:account|c[uủ]a Qu[yý] kh[aá]ch)/i);
+    if (accMatch) res.account_number = accMatch[1].trim();
+  }
 
   const gdMatch = (res.description || cleanText).match(/\bGD\s+([0-9A-Za-z]{6,30})\b/);
-  if (gdMatch) res.reference_code = gdMatch[1];
+  if (gdMatch) {
+    res.reference_code = gdMatch[1];
+  } else if (res.description) {
+    const ckRefMatch = res.description.match(/(?:^|\bCK\s*,\s*)(\d{8,20})-\d{9,12}-/i);
+    if (ckRefMatch) res.reference_code = ckRefMatch[1];
+  }
 
   const timeMatch = (res.description || cleanText).match(/\b(\d{2})(\d{2})(\d{2})-(\d{2}):(\d{2}):(\d{2})\b/);
   if (timeMatch) {
@@ -526,12 +547,14 @@ function parseAcbEmail(
     const year = 2000 + Number(p3);
     if (month > 12 && day <= 12) [day, month] = [month, day];
     res.transaction_date = `${year}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}T${hh}:${mm}:${ss}+07:00`;
+  } else {
+    res.transaction_date = parseVnDateTimeToIso(smsHeaderMatch?.[4] || cleanText);
   }
 
   if (res.description) {
-    const senderMatch = res.description.match(/^([A-Z\s]{3,35}?)\s+(?:CHUYEN TIEN|CHUYEN KHOAN|CK|THANH TOAN|GD)\b/i);
+    const senderMatch = res.description.match(/^([A-Z0-9\s]{3,60}?)\s+(?:CHUYEN TIEN|CHUYEN KHOAN|CK|THANH TOAN|GD)\b/i);
     if (senderMatch && !/^(ACB|MB|VCB|TCB|TPB|VPB|BIDV|TIMO|NGAN HANG)$/i.test(senderMatch[1].trim())) {
-      res.sender_name = senderMatch[1].trim();
+      res.sender_name = senderMatch[1].replace(/,\s*$/, '').trim();
     }
   }
 
@@ -763,23 +786,26 @@ function parseGenericBankContent(
 
   if (!rawAmount) {
     const hasUnsignedTxContext = UNSIGNED_TX_CONTEXT_RE.test(strippedFoldedClean);
-    const m =
-      // 1. Explicit labeled or verb-anchored transaction amount (handles Cake "vừa giảm 2.000 .", "vừa tăng 5.000 đ")
-      clean.match(
-        /(?:GD(?:\s+m[oớ]i)?|PS|so tien|s[oố] ti[eề]n|bi[eế]n d[oộ]ng|bien dong|giao d[iị]ch m[oớ]i nh[aấ]t|giao dich moi nhat|(?:v[uừ]a|vua|đ[aã]|da)\s+(?:t[aă]ng|tang|gi[aả]m|giam|tr[uừ]|tru|c[oộ]ng|cong))[:\s]*([+-]?\s*(?:[0-9]{1,3}(?:[.,][0-9]{3})+(?:[.,][0-9]{1,2})?|[0-9]{4,12}(?:[.,][0-9]{1,2})?))\s*(?:VND|vnd|đ|Đ|₫|d)?(?![A-Za-z0-9_=-])/i,
-      ) ||
-      // 2. Signed amount with mandatory currency or thousand-separators (never matches +84988888888 phone numbers or -3D tokens)
-      clean.match(
-        /(?<![A-Za-z0-9_=-])([+-]\s*(?:[0-9]{1,3}(?:[.,][0-9]{3})+(?:[.,][0-9]{1,2})?|[0-9]{4,12}(?:[.,][0-9]{1,2})?))\s*(?:VND|vnd|đ|Đ|₫|\s+d)(?![A-Za-z0-9_=-])/i,
-      ) ||
-      clean.match(
-        /(?<![A-Za-z0-9_=-])([+-]\s*[0-9]{1,3}(?:[.,][0-9]{3})+(?:[.,][0-9]{1,2})?)(?![0-9.,A-Za-z_=-])/i,
-      );
-    if (m) rawAmount = m[1];
-    // 3. Unsigned formatted VND amount with explicit currency (only when message has real transaction context & is not a cap/rate)
-    else if (hasUnsignedTxContext) {
-      rawAmount = extractUnsignedVndAmount(clean);
-    }
+    const preDescRaw =
+      clean.split(/(?:\|ND|\bND|N[oộ]i\s+dung|Noi\s+dung|L[oờ]i\s+nh[aắ]n|Loi\s+nhan|M[oô]\s+t[aả]|\.\s*GD)\s*:/i)[0] ||
+      clean;
+    const matchAmountIn = (probe: string): string | null => {
+      const hit =
+        // 1. Explicit labeled or verb-anchored transaction amount (require sign for bare GD: so description tokens starting with digits cannot hijack)
+        probe.match(
+          /(?:\bGD\s+m[oớ]i|\bGD\s*:\s*(?=[+-])|\bPS\b|\bso tien\b|\bs[oố] ti[eề]n\b|\bbi[eế]n d[oộ]ng\b|\bbien dong\b|\bgiao d[iị]ch m[oớ]i nh[aấ]t\b|\bgiao dich moi nhat\b|(?:v[uừ]a|vua|đ[aã]|da)\s+(?:t[aă]ng|tang|gi[aả]m|giam|tr[uừ]|tru|c[oộ]ng|cong))[:\s]*([+-]?\s*(?:[0-9]{1,3}(?:[.,][0-9]{3})+(?:[.,][0-9]{1,2})?|[0-9]{4,12}(?:[.,][0-9]{1,2})?))\s*(?:VND|vnd|đ|Đ|₫|d)?(?![A-Za-z0-9_=-])/i,
+        ) ||
+        // 2. Signed amount with mandatory currency or thousand-separators (never matches +84988888888 phone numbers or -3D tokens)
+        probe.match(
+          /(?<![A-Za-z0-9_=-])([+-]\s*(?:[0-9]{1,3}(?:[.,][0-9]{3})+(?:[.,][0-9]{1,2})?|[0-9]{4,12}(?:[.,][0-9]{1,2})?))\s*(?:VND|vnd|đ|Đ|₫|\s+d)(?![A-Za-z0-9_=-])/i,
+        ) ||
+        probe.match(
+          /(?<![A-Za-z0-9_=-])([+-]\s*[0-9]{1,3}(?:[.,][0-9]{3})+(?:[.,][0-9]{1,2})?)(?![0-9.,A-Za-z_=-])/i,
+        );
+      if (hit) return hit[1];
+      return hasUnsignedTxContext ? extractUnsignedVndAmount(probe) : null;
+    };
+    rawAmount = matchAmountIn(preDescRaw) || (preDescRaw !== clean ? matchAmountIn(clean) : null);
   }
 
   if (!rawBalance) {
@@ -916,7 +942,13 @@ export function parseBankEmail(input: {
     const cakeRes = parseCakeEmail(html, text, input.customPrefixes);
     if (cakeRes.is_transaction) return cakeRes;
   }
-  if (headerProbe.includes('acb.com.vn') || /\bacb\b/.test(headerProbe) || bodyProbe.includes('acb trân trọng thông báo')) {
+  if (
+    headerProbe.includes('acb.com.vn') ||
+    /\bacb\b/.test(headerProbe) ||
+    bodyProbe.includes('acb trân trọng thông báo') ||
+    /^\s*acb\s*:/.test(bodyProbe) ||
+    /\btk\s+[0-9x*]{6,19}\s*\(vnd\)\s*[+-]/.test(bodyProbe)
+  ) {
     const acbRes = parseAcbEmail(html, text, input.customPrefixes);
     if (acbRes.is_transaction) return acbRes;
   }

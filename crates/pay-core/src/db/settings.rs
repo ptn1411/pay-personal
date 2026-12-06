@@ -18,8 +18,9 @@ pub use crate::openai_compat::{
 };
 use crate::types::{
     AdminPasswordSource, AiProviderMode, AppSettings, BankAccountRecord, BillSeqMode,
-    CatalogItem, HalftonePreset, McpToolGroupId,
+    CatalogItem, HalftonePreset, McpToolGroupId, UniversalParserConfig,
 };
+use crate::universal_parser::parse_universal_parser_config_json;
 use crate::vietqr::normalize_account_number;
 use std::collections::{HashMap, HashSet};
 
@@ -1540,4 +1541,73 @@ pub async fn update_settings(
     get_settings(db, env, now_iso, rng)
         .await
         .map_err(|e| e.to_string())
+}
+
+pub async fn get_universal_parser_config(
+    db: &dyn DbExecutor,
+    now_iso: &str,
+    now_ms: i64,
+) -> Result<UniversalParserConfig, DbError> {
+    ensure_schema(db, now_iso).await?;
+    if let Some(cache) = db.isolate_cache() {
+        if let Ok(g) = cache.universal_parser_config.lock() {
+            if let Some((expires_at, val)) = g.as_ref() {
+                if *expires_at > now_ms {
+                    return Ok(val.clone());
+                }
+            }
+        }
+    }
+
+    let row = db
+        .query_one(
+            "SELECT value FROM settings WHERE key = 'universal_parser_config' LIMIT 1",
+            &[],
+        )
+        .await?;
+    let raw = row
+        .as_ref()
+        .and_then(|r| row_opt_str(r, "value"))
+        .unwrap_or_default();
+    let cfg = if raw.trim().is_empty() {
+        UniversalParserConfig::default()
+    } else {
+        parse_universal_parser_config_json(Some(&raw))
+    };
+
+    if let Some(cache) = db.isolate_cache() {
+        if let Ok(mut g) = cache.universal_parser_config.lock() {
+            *g = Some((now_ms + ISOLATE_CACHE_TTL_MS, cfg.clone()));
+        }
+    }
+    Ok(cfg)
+}
+
+pub async fn save_universal_parser_config(
+    db: &dyn DbExecutor,
+    config: &UniversalParserConfig,
+    now_iso: &str,
+    now_ms: i64,
+) -> Result<UniversalParserConfig, DbError> {
+    ensure_schema(db, now_iso).await?;
+    let raw_json = serde_json::to_string(config).unwrap_or_else(|_| "{}".to_string());
+    let normalized = parse_universal_parser_config_json(Some(&raw_json));
+    let serialized = serde_json::to_string(&normalized).unwrap_or_else(|_| "{}".to_string());
+
+    db.execute(
+        "INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+        &[
+            DbValue::Text("universal_parser_config".to_string()),
+            DbValue::Text(serialized),
+            DbValue::Text(now_iso.to_string()),
+        ],
+    )
+    .await?;
+
+    if let Some(cache) = db.isolate_cache() {
+        if let Ok(mut g) = cache.universal_parser_config.lock() {
+            *g = Some((now_ms + ISOLATE_CACHE_TTL_MS, normalized.clone()));
+        }
+    }
+    Ok(normalized)
 }

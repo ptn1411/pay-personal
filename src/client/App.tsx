@@ -25,6 +25,7 @@ import {
   Download,
   WifiOff,
   Sparkles,
+  FlaskConical,
 } from 'lucide-react';
 import type {
   CounterOrderDraft,
@@ -74,6 +75,9 @@ const ReceiptPrinterView = lazy(() =>
 const InboundView = lazy(() =>
   import('./views/InboundView').then((m) => ({ default: m.InboundView })),
 );
+const UniversalParserView = lazy(() =>
+  import('./views/UniversalParserView').then((m) => ({ default: m.UniversalParserView })),
+);
 const MailboxView = lazy(() =>
   import('./views/MailboxView').then((m) => ({ default: m.MailboxView })),
 );
@@ -120,6 +124,7 @@ export type ActiveTab =
   | 'voice'
   | 'billing'
   | 'inbound'
+  | 'parser'
   | 'mailbox'
   | 'webhooks'
   | 'mcp'
@@ -134,6 +139,7 @@ const VALID_TABS: readonly ActiveTab[] = [
   'voice',
   'billing',
   'inbound',
+  'parser',
   'mailbox',
   'webhooks',
   'mcp',
@@ -149,6 +155,7 @@ const TAB_META: Record<ActiveTab, { label: string; shortDesc: string }> = {
   voice: { label: 'Loa đọc tiền về', shortDesc: 'Chuông báo & giọng đọc số tiền tiếng Việt tức thì' },
   billing: { label: 'In hoá đơn', shortDesc: 'In phiếu thu K58, K80, A5 & hoá đơn kèm mã QR' },
   inbound: { label: 'Kết nối nhận tin', shortDesc: 'Nhận tin báo tiền từ iPhone, Android hoặc Email ngân hàng' },
+  parser: { label: 'Universal Parser', shortDesc: 'Tự tạo quy tắc Regex, Template & kiểm thử tách tin đa nguồn' },
   mailbox: { label: 'Hộp thư đến', shortDesc: 'Đọc lại email ngân hàng và thư xác nhận vừa gửi vào' },
   webhooks: { label: 'Báo đơn tự động', shortDesc: 'Webhook đẩy đơn tự động & API Mở Realtime (0đ Free)' },
   mcp: { label: 'Trợ lý AI quản lý', shortDesc: 'Cho phép trợ lý AI xem sổ thu chi, kiểm tra đơn & tạo mã QR' },
@@ -553,6 +560,7 @@ function WorkspaceShell() {
       items: [
         { key: 'transactions', label: 'Lịch sử giao dịch', icon: <ListOrdered size={16} strokeWidth={1.85} aria-hidden="true" /> },
         { key: 'inbound', label: 'Kết nối nhận tin', icon: <Inbox size={16} strokeWidth={1.85} aria-hidden="true" /> },
+        { key: 'parser', label: 'Universal Parser', icon: <FlaskConical size={16} strokeWidth={1.85} aria-hidden="true" /> },
         { key: 'mailbox', label: 'Hộp thư đến', icon: <Mail size={16} strokeWidth={1.85} aria-hidden="true" /> },
         { key: 'webhooks', label: 'Báo đơn tự động', icon: <Webhook size={16} strokeWidth={1.85} aria-hidden="true" /> },
       ],
@@ -840,6 +848,15 @@ function WorkspaceShell() {
                 refreshTrigger={refreshTick}
                 onNavigate={navigate}
                 onOpenMail={(id) => openMailbox(id)}
+                onTransactionCreated={() => {
+                  setRefreshTick((n) => n + 1);
+                  setLastSyncClock(formatClock(new Date()));
+                }}
+              />
+            )}
+            {tab === 'parser' && (
+              <UniversalParserView
+                refreshTrigger={refreshTick}
                 onTransactionCreated={() => {
                   setRefreshTick((n) => n + 1);
                   setLastSyncClock(formatClock(new Date()));

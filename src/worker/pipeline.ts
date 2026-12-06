@@ -5,7 +5,17 @@ import type {
   InboundChannel,
   ParsedTransactionResult,
   TransactionRecord,
+  UniversalParserConfig,
+  UniversalParserEngineResult,
+  UniversalParserRule,
 } from '../shared/types';
+import {
+  adaptInputSource,
+  runUniversalParserEngine,
+  sanitizeOwnerId,
+  sanitizeSourceName,
+  universalToLegacyParsed,
+} from '../shared/universal-parser';
 import { findBank } from '../shared/banks';
 import { normalizeAccountNumber } from '../shared/vietqr';
 import { classifyWithWorkersAi, isAiRuntimeAvailable, shouldInvokeAiFallback } from './ai-classifier';
@@ -14,6 +24,7 @@ import {
   ensureSchema,
   getSettings,
   getTransactionDetail,
+  getUniversalParserConfig,
   mapTransactionRow,
   reconcilePaymentLinkForTransaction,
   TX_SUMMARY_COLUMNS,
@@ -37,7 +48,7 @@ import {
 } from './realtime';
 import { dispatchTransactionWebPush } from './web-push';
 
-async function resolveMergedOrderPrefixes(db: D1Database, settings: AppSettings): Promise<string[]> {
+export async function resolveMergedOrderPrefixes(db: D1Database, settings: AppSettings): Promise<string[]> {
   const apiPrefixes = await getActiveApiKeyOrderPrefixes(db);
   if (apiPrefixes.length === 0) return settings.order_prefixes;
   return Array.from(new Set([...settings.order_prefixes, ...apiPrefixes]));
@@ -147,7 +158,7 @@ function extractPureEmail(raw: string | null | undefined): string {
 async function commitParsedTransaction(params: {
   db: D1Database;
   env: Env;
-  channel: InboundChannel;
+  channel: InboundChannel | string;
   externalEventId: string;
   sender: string;
   recipient?: string | null;
@@ -243,13 +254,16 @@ async function commitParsedTransaction(params: {
   }
 
   if (!parsed.is_transaction || parsed.amount <= 0) {
+    const customErr = parsed.raw_fields?._validation_error?.trim();
     await db
       .prepare("UPDATE inbound_events SET status = 'skipped', error_message = ?, processed_at = ? WHERE id = ?")
-      .bind('Không chứa biến động số dư hợp lệ (số tiền <= 0)', nowIso, eventRowId)
+      .bind(customErr || 'Không chứa biến động số dư hợp lệ (số tiền <= 0)', nowIso, eventRowId)
       .run();
     return {
       status: 'skipped',
-      message: 'Bỏ qua: không phải biến động số dư tài chính',
+      message: customErr
+        ? `Bỏ qua (lỗi Parser): ${customErr}`
+        : 'Bỏ qua: không phải biến động số dư tài chính',
       duplicate: false,
       event_id: eventRowId,
       parsed,
@@ -661,24 +675,50 @@ export async function ingestRawMimeEmail(params: {
     };
   }
 
-  // 4. Parse bank transaction (with optional Workers AI fallback for ambiguous/novel messages)
+  // 4. Check Universal Parser custom rules first, then fallback to built-in VN bank parser + Workers AI
   const effectivePrefixes = await resolveMergedOrderPrefixes(db, settings);
-  const regexParsed = parseBankEmail({
-    from: fromAddr,
-    subject,
-    text,
-    html,
-    customPrefixes: effectivePrefixes,
-  });
-  const parsed = await maybeRefineWithAi({
-    env,
-    settings,
+  const uniOverride = await tryUniversalRulesOverride({
+    db,
+    payload: {
+      from: fromAddr,
+      to: toAddr,
+      subject,
+      text,
+      html,
+      message_id: typeof msgIdHeader === 'string' ? msgIdHeader : undefined,
+    },
+    source: 'email',
     sender: fromAddr,
-    subject,
-    text,
-    parsed: regexParsed,
     customPrefixes: effectivePrefixes,
   });
+
+  let parsed: ParsedTransactionResult;
+  if (uniOverride?.stop && uniOverride.parsed) {
+    parsed = uniOverride.parsed;
+  } else {
+    const regexParsed = parseBankEmail({
+      from: fromAddr,
+      subject,
+      text,
+      html,
+      customPrefixes: effectivePrefixes,
+    });
+    parsed = await maybeRefineWithAi({
+      env,
+      settings,
+      sender: fromAddr,
+      subject,
+      text,
+      parsed: regexParsed,
+      customPrefixes: effectivePrefixes,
+    });
+    if ((!parsed.is_transaction || parsed.amount <= 0) && uniOverride?.validationErrorFallback) {
+      parsed = {
+        ...parsed,
+        raw_fields: { ...parsed.raw_fields, _validation_error: uniOverride.validationErrorFallback },
+      };
+    }
+  }
 
   return commitParsedTransaction({
     db,
@@ -790,22 +830,41 @@ export async function ingestJsonEmail(params: {
   }
 
   const effectivePrefixes = await resolveMergedOrderPrefixes(db, settings);
-  const regexParsed = parseBankEmail({
-    from: fromAddr,
-    subject,
-    text,
-    html,
-    customPrefixes: effectivePrefixes,
-  });
-  const parsed = await maybeRefineWithAi({
-    env,
-    settings,
+  const uniOverride = await tryUniversalRulesOverride({
+    db,
+    payload: body,
+    source: 'email',
     sender: fromAddr,
-    subject,
-    text,
-    parsed: regexParsed,
     customPrefixes: effectivePrefixes,
   });
+
+  let parsed: ParsedTransactionResult;
+  if (uniOverride?.stop && uniOverride.parsed) {
+    parsed = uniOverride.parsed;
+  } else {
+    const regexParsed = parseBankEmail({
+      from: fromAddr,
+      subject,
+      text,
+      html,
+      customPrefixes: effectivePrefixes,
+    });
+    parsed = await maybeRefineWithAi({
+      env,
+      settings,
+      sender: fromAddr,
+      subject,
+      text,
+      parsed: regexParsed,
+      customPrefixes: effectivePrefixes,
+    });
+    if ((!parsed.is_transaction || parsed.amount <= 0) && uniOverride?.validationErrorFallback) {
+      parsed = {
+        ...parsed,
+        raw_fields: { ...parsed.raw_fields, _validation_error: uniOverride.validationErrorFallback },
+      };
+    }
+  }
 
   return commitParsedTransaction({
     db,
@@ -1251,21 +1310,40 @@ export async function ingestWebhookJson(params: {
   }
 
   const effectivePrefixes = await resolveMergedOrderPrefixes(db, settings);
+  const uniOverride = await tryUniversalRulesOverride({
+    db,
+    payload: body,
+    source: typeof body.source === 'string' && body.source.trim() ? body.source : 'webhook',
+    sender: typeof body.sender === 'string' ? body.sender : typeof body.from === 'string' ? body.from : '',
+    customPrefixes: effectivePrefixes,
+  });
+
   const { parsed: initialParsed, eventKey, sender, recipient, subject, preview } = parseWebhookPayload(
     body,
     effectivePrefixes,
   );
-  const parsed = isFreeTextNotification
-    ? await maybeRefineWithAi({
-        env,
-        settings,
-        sender,
-        subject: subject || '',
-        text: String(body.message || body.text || body.body || body.content || body.description || ''),
-        parsed: initialParsed,
-        customPrefixes: effectivePrefixes,
-      })
-    : initialParsed;
+  let parsed: ParsedTransactionResult;
+  if (uniOverride?.stop && uniOverride.parsed) {
+    parsed = uniOverride.parsed;
+  } else {
+    parsed = isFreeTextNotification
+      ? await maybeRefineWithAi({
+          env,
+          settings,
+          sender,
+          subject: subject || '',
+          text: String(body.message || body.text || body.body || body.content || body.description || ''),
+          parsed: initialParsed,
+          customPrefixes: effectivePrefixes,
+        })
+      : initialParsed;
+    if ((!parsed.is_transaction || parsed.amount <= 0) && uniOverride?.validationErrorFallback) {
+      parsed = {
+        ...parsed,
+        raw_fields: { ...parsed.raw_fields, _validation_error: uniOverride.validationErrorFallback },
+      };
+    }
+  }
 
   const singleOutcome = await commitParsedTransaction({
     db,
@@ -1287,5 +1365,137 @@ export async function ingestWebhookJson(params: {
     batch_count: 1,
     processed_count: singleOutcome.status === 'processed' ? 1 : 0,
     duplicate_count: singleOutcome.status === 'duplicate' ? 1 : 0,
+  };
+}
+
+/** Try owner-scoped custom Universal Parser rules before built-in bank parsers. */
+export async function tryUniversalRulesOverride(params: {
+  db: D1Database;
+  payload: unknown;
+  source: string;
+  sender?: string;
+  ownerId?: string;
+  customPrefixes: string[];
+}): Promise<{
+  parsed?: ParsedTransactionResult;
+  validationErrorFallback?: string;
+  stop: boolean;
+} | null> {
+  const cfg = await getUniversalParserConfig(params.db);
+  const targetOwner = sanitizeOwnerId(params.ownerId);
+  const hasEnabled = cfg.rules.some((r) => r.enabled && sanitizeOwnerId(r.owner_id) === targetOwner);
+  if (!hasEnabled) return null;
+
+  const extractOrder = (desc: string | null) => extractOrderId(desc, params.customPrefixes);
+  const res = runUniversalParserEngine({
+    payload: params.payload,
+    source: params.source,
+    sender: params.sender,
+    ownerId: targetOwner,
+    config: cfg,
+    extractOrderFn: extractOrder,
+  });
+
+  if (res.matched && !res.used_builtin_fallback && res.validation.valid) {
+    return {
+      parsed: universalToLegacyParsed(res, extractOrder),
+      stop: true,
+    };
+  }
+
+  const failedTrace = res.rule_traces.find((t) => t.matched && !t.valid);
+  if (failedTrace) {
+    const errMsg = failedTrace.validation_errors.join('; ') || 'Dữ liệu trích xuất không hợp lệ';
+    if (!cfg.builtin_fallback_enabled) {
+      const legacy = universalToLegacyParsed(res, extractOrder);
+      return {
+        parsed: {
+          ...legacy,
+          is_transaction: false,
+          amount: 0,
+          raw_fields: { ...legacy.raw_fields, _validation_error: errMsg },
+        },
+        stop: true,
+      };
+    }
+    return { validationErrorFallback: errMsg, stop: false };
+  }
+  return null;
+}
+
+/** Ingest any notification source via Universal Notification Parser Engine (with dedupe & error log). */
+export async function ingestUniversalPayload(params: {
+  db: D1Database;
+  env: Env;
+  rawBody: string;
+  payload: unknown;
+  source?: string | null;
+  sender?: string | null;
+  ownerId?: string | null;
+  draftRule?: UniversalParserRule | null;
+  overrideConfig?: UniversalParserConfig | null;
+  waitUntil?: (promise: Promise<unknown>) => void;
+}): Promise<IngestOutcome & { universal: UniversalParserEngineResult }> {
+  await ensureSchema(params.db);
+  const settings = await getSettings(params.db, params.env);
+  const effectivePrefixes = await resolveMergedOrderPrefixes(params.db, settings);
+  const cfg = params.overrideConfig ?? (await getUniversalParserConfig(params.db));
+  const envelope = adaptInputSource(params.payload, params.source, params.sender);
+  const extractOrder = (desc: string | null) => extractOrderId(desc, effectivePrefixes);
+
+  const engineRes = runUniversalParserEngine({
+    payload: params.payload,
+    source: envelope.source,
+    sender: envelope.sender,
+    ownerId: params.ownerId,
+    config: cfg,
+    draftRule: params.draftRule,
+    extractOrderFn: extractOrder,
+    builtinFallback: (envInput) =>
+      parseBankEmail({
+        from: envInput.sender,
+        subject: envInput.subject,
+        text: envInput.normalizedText,
+        html: envInput.html,
+        customPrefixes: effectivePrefixes,
+      }),
+  });
+
+  let legacyParsed = universalToLegacyParsed(engineRes, extractOrder);
+  if (!engineRes.validation.valid || legacyParsed.amount <= 0) {
+    const validationErrs = [
+      ...engineRes.validation.missing_fields.map((f) => `Thiếu ${f}`),
+      ...engineRes.validation.invalid_fields.map((f) => `Không hợp lệ ${f}`),
+      ...engineRes.validation.warnings,
+    ].filter(Boolean);
+    legacyParsed = {
+      ...legacyParsed,
+      is_transaction: false,
+      amount: 0,
+      raw_fields: validationErrs.length
+        ? { ...legacyParsed.raw_fields, _validation_error: validationErrs.join('; ').slice(0, 400) }
+        : legacyParsed.raw_fields,
+    };
+  }
+
+  const channel = sanitizeSourceName(envelope.source);
+  const outcome = await commitParsedTransaction({
+    db: params.db,
+    env: params.env,
+    channel,
+    externalEventId: envelope.externalEventId,
+    sender: envelope.sender,
+    recipient: null,
+    subject: envelope.subject || null,
+    preview: inboundPreview(envelope.subject, legacyParsed.description || envelope.normalizedText.slice(0, 240)),
+    rawData: params.rawBody,
+    parsed: legacyParsed,
+    settings,
+    waitUntil: params.waitUntil,
+  });
+
+  return {
+    ...outcome,
+    universal: engineRes,
   };
 }

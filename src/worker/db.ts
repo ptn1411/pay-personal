@@ -18,9 +18,14 @@ import type {
   PaymentLinkStatus,
   PublicPaymentCheckout,
   TransactionRecord,
+  UniversalParserConfig,
   WebhookDeliveryRecord,
   WebhookRule,
 } from '../shared/types';
+import {
+  DEFAULT_UNIVERSAL_PARSER_CONFIG,
+  parseUniversalParserConfigJson,
+} from '../shared/universal-parser';
 import { DEFAULT_AUTHORIZED_EMAIL_SENDERS, findBank } from '../shared/banks';
 import { normalizeAccountNumber } from '../shared/vietqr';
 import { sanitizeHalftonePreset } from '../shared/halftone';
@@ -69,6 +74,7 @@ export const TX_SUMMARY_COLUMNS =
 const CACHE_TTL_MS = 5000;
 const settingsCache = new WeakMap<object, Map<string, { value: AppSettings; expiresAt: number }>>();
 const secretsCache = new WeakMap<object, Map<string, { value: RuntimeSecrets; expiresAt: number }>>();
+const universalParserCache = new WeakMap<object, { value: UniversalParserConfig; expiresAt: number }>();
 
 function getEnvSignature(env: Env): string {
   return `${env.ADMIN_PASSWORD || ''}|${env.SESSION_SECRET || ''}|${env.INGEST_SECRET || ''}`;
@@ -78,6 +84,7 @@ function getEnvSignature(env: Env): string {
 export function invalidateSettingsCache(db: D1Database): void {
   settingsCache.delete(db as unknown as object);
   secretsCache.delete(db as unknown as object);
+  universalParserCache.delete(db as unknown as object);
 }
 
 /** Whether FTS5 full-text search is active on the given D1 instance. */
@@ -1508,6 +1515,44 @@ export async function updateSettings(
   }
 
   return getSettings(db, env);
+}
+
+/** Load Universal Notification Parser JSON config from settings (with 5s isolate cache). */
+export async function getUniversalParserConfig(db: D1Database): Promise<UniversalParserConfig> {
+  await ensureSchema(db);
+  const dbKey = db as unknown as object;
+  const cached = universalParserCache.get(dbKey);
+  const nowMs = Date.now();
+  if (cached && cached.expiresAt > nowMs) {
+    return cached.value;
+  }
+  const row = await db
+    .prepare("SELECT value FROM settings WHERE key = 'universal_parser_config' LIMIT 1")
+    .first<{ value?: string }>();
+  const config = row?.value ? parseUniversalParserConfigJson(row.value) : { ...DEFAULT_UNIVERSAL_PARSER_CONFIG };
+  universalParserCache.set(dbKey, { value: config, expiresAt: nowMs + CACHE_TTL_MS });
+  return config;
+}
+
+/** Persist Universal Notification Parser JSON config into settings and refresh isolate cache. */
+export async function saveUniversalParserConfig(
+  db: D1Database,
+  config: UniversalParserConfig,
+): Promise<UniversalParserConfig> {
+  await ensureSchema(db);
+  const normalized = parseUniversalParserConfigJson(JSON.stringify(config));
+  const nowIso = new Date().toISOString();
+  await db
+    .prepare(
+      'INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at',
+    )
+    .bind('universal_parser_config', JSON.stringify(normalized), nowIso)
+    .run();
+  universalParserCache.set(db as unknown as object, {
+    value: normalized,
+    expiresAt: Date.now() + CACHE_TTL_MS,
+  });
+  return normalized;
 }
 
 export interface TransactionQueryFilters {

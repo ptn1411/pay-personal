@@ -472,7 +472,16 @@ export function InboundView({
             Kết nối thông báo chuyển khoản từ iPhone, Android hoặc Email ngân hàng vào sổ thu chi tự động của bạn.
           </p>
         </div>
-        <div className="segmented" role="tablist" aria-label="Các mục kết nối">
+        <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap', alignItems: 'center' }}>
+          <button
+            type="button"
+            className="btn btn-sm"
+            onClick={() => onNavigate?.('parser')}
+          >
+            <Wand2 size={14} aria-hidden="true" />
+            <span>Universal Parser (Tạo Regex / Template)</span>
+          </button>
+          <div className="segmented" role="tablist" aria-label="Các mục kết nối">
           <button
             type="button"
             role="tab"
@@ -500,6 +509,7 @@ export function InboundView({
           >
             Nhật ký tin nhận
           </button>
+          </div>
         </div>
       </header>
 

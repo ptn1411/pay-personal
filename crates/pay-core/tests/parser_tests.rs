@@ -338,3 +338,87 @@ fn cake_pot_vua_tang_and_generic_cua_ban_parity() {
         Some("nhận tiền từ VPBank")
     );
 }
+
+#[test]
+fn acb_sms_tk_vnd_and_digits_after_gd_variants() {
+    let m1 = parse_bank_notification(
+        "ACB",
+        None,
+        "ACB: TK 26420041(VND) + 360,000 luc 11:27 06/12/2026. So du 32,784,325. GD: CONG TY CO PHAN DICH VU DI DONG TRUC TUYEN CK, 160482132664-01638996391-AUTO9A4FEE",
+        None,
+    );
+    assert!(m1.is_transaction);
+    assert_eq!(m1.bank_code, "ACB");
+    assert_eq!(m1.account_number.as_deref(), Some("26420041"));
+    assert_eq!(m1.amount, 360_000);
+    assert_eq!(m1.transaction_type, TransactionDirection::Credit);
+    assert_eq!(m1.balance_after, Some(32_784_325));
+    assert_eq!(
+        m1.transaction_date.as_deref(),
+        Some("2026-12-06T11:27:00+07:00")
+    );
+    assert_eq!(
+        m1.description.as_deref(),
+        Some("CONG TY CO PHAN DICH VU DI DONG TRUC TUYEN CK, 160482132664-01638996391-AUTO9A4FEE")
+    );
+    assert_eq!(
+        m1.sender_name.as_deref(),
+        Some("CONG TY CO PHAN DICH VU DI DONG TRUC TUYEN")
+    );
+    assert_eq!(m1.reference_code.as_deref(), Some("160482132664"));
+    assert_eq!(m1.order_id.as_deref(), Some("AUTO9A4FEE"));
+
+    let m2 = parse_bank_notification(
+        "ACB",
+        None,
+        "ACB: TK 26420041(VND) + 360,000 luc 20:40 05/12/2026. So du 30,934,325. GD: AUTOD44BA7D30F GD 6339IBT1fJU375YG 051226-20:40:24",
+        None,
+    );
+    assert!(m2.is_transaction);
+    assert_eq!(m2.bank_code, "ACB");
+    assert_eq!(m2.account_number.as_deref(), Some("26420041"));
+    assert_eq!(m2.amount, 360_000);
+    assert_eq!(m2.transaction_type, TransactionDirection::Credit);
+    assert_eq!(m2.balance_after, Some(30_934_325));
+    assert_eq!(
+        m2.transaction_date.as_deref(),
+        Some("2026-12-05T20:40:24+07:00")
+    );
+    assert_eq!(
+        m2.description.as_deref(),
+        Some("AUTOD44BA7D30F GD 6339IBT1fJU375YG 051226-20:40:24")
+    );
+    assert_eq!(m2.reference_code.as_deref(), Some("6339IBT1fJU375YG"));
+    assert_eq!(m2.order_id.as_deref(), Some("AUTOD44BA7D30F"));
+
+    let adv_digits = parse_bank_notification(
+        "Kiểm tra trực tiếp",
+        Some("Kiểm tra trực tiếp"),
+        "ACB: TK 26420041(VND) + 360,000 luc 11:27 06/12/2026. So du 32,784,325. GD: 160482132664-01638996391-AUTO9A4FEE",
+        None,
+    );
+    assert_eq!(adv_digits.bank_code, "ACB");
+    assert_eq!(adv_digits.amount, 360_000);
+    assert_eq!(adv_digits.reference_code.as_deref(), Some("160482132664"));
+    assert_eq!(adv_digits.order_id.as_deref(), Some("AUTO9A4FEE"));
+
+    let adv_unformatted = parse_bank_notification(
+        "MacroDroid",
+        None,
+        "ACB: TK 26420041(VND) + 360000 luc 11:27 06/12/2026. So du 32,784,325. GD: DH1024",
+        None,
+    );
+    assert_eq!(adv_unformatted.bank_code, "ACB");
+    assert_eq!(adv_unformatted.amount, 360_000);
+    assert_eq!(adv_unformatted.order_id.as_deref(), Some("DH1024"));
+
+    let adv_debit = parse_bank_notification(
+        "ACB",
+        None,
+        "ACB: TK 26420041(VND) - 150,000 luc 11:27 06/12/2026. So du 30,000,000. GD: CHUYEN KHOAN +999,000 VND",
+        None,
+    );
+    assert!(adv_debit.is_transaction);
+    assert_eq!(adv_debit.transaction_type, TransactionDirection::Debit);
+    assert_eq!(adv_debit.amount, 150_000);
+}
