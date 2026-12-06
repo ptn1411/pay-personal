@@ -4,6 +4,7 @@ import {
   CheckCircle2,
   Code2,
   Download,
+  ExternalLink,
   FileJson,
   FlaskConical,
   History,
@@ -33,9 +34,11 @@ import type {
   UniversalRuleMode,
 } from '../../shared/types';
 import {
+  buildAiRuleGeneratorPrompt,
   compileBuilderPreviewRegex,
   compileTemplateToRegex,
   DEFAULT_UNIVERSAL_PARSER_CONFIG,
+  parseAiGeneratedParserPayload,
   UNIVERSAL_PARSER_PRESETS,
   validateSafeRegex,
 } from '../../shared/universal-parser';
@@ -257,6 +260,14 @@ export const UniversalParserView: React.FC<UniversalParserViewProps> = ({
   const [importOpen, setImportOpen] = useState(false);
   const [importJsonText, setImportJsonText] = useState('');
 
+  // On-Page AI Prompt & Apply Wizard State
+  const [aiWizardOpen, setAiWizardOpen] = useState(true);
+  const [aiSampleText, setAiSampleText] = useState(BUILTIN_QUICK_SAMPLES[0].text);
+  const [aiSource, setAiSource] = useState('android_notification');
+  const [aiSender, setAiSender] = useState('ACB ONE');
+  const [aiReplyText, setAiReplyText] = useState('');
+  const [applyingAi, setApplyingAi] = useState(false);
+
   // Live Tester State
   const [testRawMessage, setTestRawMessage] = useState(BUILTIN_QUICK_SAMPLES[0].text);
   const [testSource, setTestSource] = useState<string>('android_notification');
@@ -345,6 +356,82 @@ export const UniversalParserView: React.FC<UniversalParserViewProps> = ({
     }
     return { safe: true, normalizedPattern: previewPat };
   }, [draft.mode, draft.regex_pattern, draft.template_pattern, draft.builder_fields]);
+
+  const aiPromptText = useMemo(
+    () =>
+      buildAiRuleGeneratorPrompt({
+        sampleText: aiSampleText,
+        source: aiSource,
+        sender: aiSender,
+      }),
+    [aiSampleText, aiSource, aiSender],
+  );
+
+  const aiParsedPreview = useMemo(() => {
+    if (!aiReplyText.trim()) return null;
+    return parseAiGeneratedParserPayload(aiReplyText, ownerId);
+  }, [aiReplyText, ownerId]);
+
+  const handleTestAiGeneratedRule = async () => {
+    if (!aiParsedPreview?.ok || aiParsedPreview.rules.length === 0) return;
+    const firstRule = aiParsedPreview.rules[0];
+    const nextDraft = { ...ruleToDraft(firstRule), id: undefined };
+    setDraft(nextDraft);
+    setTestRawMessage(aiSampleText);
+    setTestSource(aiSource);
+    setTestSender(aiSender);
+    setTestMode('draft');
+    setSubTab('test');
+    if (!aiSampleText.trim()) return;
+    setTesting(true);
+    try {
+      const res = await api.testParser({
+        raw_message: aiSampleText,
+        source: aiSource,
+        sender: aiSender,
+        draft_rule: draftToApiPayload(nextDraft),
+        commit: false,
+      });
+      setTestResult(res.data);
+      notify(
+        res.data.engine.matched
+          ? 'Quy tắc từ AI đã khớp mẫu kiểm thử!'
+          : 'Quy tắc từ AI chưa khớp mẫu — hãy kiểm tra lại Regex hoặc nhờ AI chỉnh lại',
+        res.data.engine.matched ? 'ok' : 'info',
+      );
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Lỗi chạy thử quy tắc từ AI', 'error');
+    } finally {
+      setTesting(false);
+    }
+  };
+
+  const handleLoadAiRuleIntoEditor = () => {
+    if (!aiParsedPreview?.ok || aiParsedPreview.rules.length === 0) return;
+    setDraft({ ...ruleToDraft(aiParsedPreview.rules[0]), id: undefined });
+    setEditingOpen(true);
+    setSubTab('rules');
+    notify('Đã nạp cấu hình từ AI vào form chỉnh sửa');
+  };
+
+  const handleApplyAiRulesNow = async () => {
+    if (!aiParsedPreview?.ok || aiParsedPreview.rules.length === 0) return;
+    setApplyingAi(true);
+    try {
+      for (const r of aiParsedPreview.rules) {
+        const payload = draftToApiPayload({ ...ruleToDraft(r), id: undefined });
+        await api.createParserRule(payload);
+      }
+      await loadConfig();
+      setAiReplyText('');
+      setSubTab('rules');
+      notify(`Đã áp dụng & lưu ${aiParsedPreview.rules.length} quy tắc từ AI thành công!`);
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Áp dụng quy tắc từ AI thất bại', 'error');
+    } finally {
+      setApplyingAi(false);
+    }
+  };
 
   const handleToggleBuiltinFallback = async () => {
     setSaving(true);
@@ -722,6 +809,14 @@ export const UniversalParserView: React.FC<UniversalParserViewProps> = ({
             </button>
             <button
               type="button"
+              className={`btn btn-sm${aiWizardOpen ? ' btn-primary' : ''}`}
+              onClick={() => setAiWizardOpen((v) => !v)}
+            >
+              <Wand2 size={14} aria-hidden="true" />
+              <span>Câu lệnh AI phân tích</span>
+            </button>
+            <button
+              type="button"
               className="btn btn-primary btn-sm"
               onClick={() => {
                 setDraft(emptyDraft());
@@ -763,6 +858,248 @@ export const UniversalParserView: React.FC<UniversalParserViewProps> = ({
           </div>
         )}
       </section>
+
+      {/* ON-PAGE AI PROMPT & APPLY WIZARD */}
+      {aiWizardOpen && (
+        <section
+          className="panel"
+          style={{
+            marginBottom: 16,
+            borderColor: 'var(--accent, #2563eb)',
+            display: 'grid',
+            gap: 14,
+          }}
+        >
+          <div className="panel-header">
+            <div>
+              <h2>Trợ lý Câu lệnh AI Phân tích Thông báo &amp; Áp dụng Ngay</h2>
+              <p className="panel-sub">
+                Bước 1: Dán thông báo mẫu và chép câu lệnh gửi ChatGPT / Claude / Gemini. Bước 2: Dán kết quả AI trả về để test thử và áp dụng một chạm.
+              </p>
+            </div>
+            <button type="button" className="btn btn-sm" onClick={() => setAiWizardOpen(false)}>
+              <X size={14} aria-hidden="true" />
+              <span>Thu gọn</span>
+            </button>
+          </div>
+
+          <div
+            style={{
+              display: 'grid',
+              gridTemplateColumns: 'repeat(auto-fit, minmax(330px, 1fr))',
+              gap: 16,
+            }}
+          >
+            {/* Step 1: Build & copy prompt */}
+            <div
+              style={{
+                display: 'grid',
+                gap: 10,
+                padding: 12,
+                borderRadius: 10,
+                border: '1px solid var(--border, #e2e8f0)',
+                alignContent: 'start',
+              }}
+            >
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 6 }}>
+                <strong style={{ fontSize: 13.5 }}>Bước 1: Dán mẫu &amp; Sao chép câu lệnh gửi AI</strong>
+                <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                  <a
+                    href="https://chatgpt.com/"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="btn btn-sm"
+                    style={{ textDecoration: 'none' }}
+                  >
+                    ChatGPT <ExternalLink size={12} aria-hidden="true" />
+                  </a>
+                  <a
+                    href="https://claude.ai/"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="btn btn-sm"
+                    style={{ textDecoration: 'none' }}
+                  >
+                    Claude <ExternalLink size={12} aria-hidden="true" />
+                  </a>
+                  <a
+                    href="https://gemini.google.com/"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="btn btn-sm"
+                    style={{ textDecoration: 'none' }}
+                  >
+                    Gemini <ExternalLink size={12} aria-hidden="true" />
+                  </a>
+                </div>
+              </div>
+
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+                {BUILTIN_QUICK_SAMPLES.map((s) => (
+                  <button
+                    key={`ai-${s.label}`}
+                    type="button"
+                    className="btn btn-sm"
+                    onClick={() => {
+                      setAiSampleText(s.text);
+                      setAiSource(s.source);
+                      setAiSender(s.sender);
+                    }}
+                  >
+                    {s.label}
+                  </button>
+                ))}
+              </div>
+
+              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
+                <label className="field">
+                  <span>Nguồn thông báo</span>
+                  <select value={aiSource} onChange={(e) => setAiSource(e.target.value)}>
+                    <option value="android_notification">android_notification</option>
+                    <option value="sms">sms</option>
+                    <option value="telegram">telegram</option>
+                    <option value="email">email</option>
+                    <option value="webhook">webhook</option>
+                  </select>
+                </label>
+                <label className="field">
+                  <span>Người gửi / App / Bot</span>
+                  <input
+                    type="text"
+                    value={aiSender}
+                    onChange={(e) => setAiSender(e.target.value)}
+                    placeholder="ACB ONE / PayBot..."
+                  />
+                </label>
+              </div>
+
+              <label className="field">
+                <span>Thông báo mẫu cần AI phân tích</span>
+                <textarea
+                  rows={3}
+                  value={aiSampleText}
+                  onChange={(e) => setAiSampleText(e.target.value)}
+                  style={{ fontFamily: 'monospace', fontSize: 12 }}
+                  placeholder="Dán 1–3 tin nhắn/thông báo giao dịch thực tế..."
+                />
+              </label>
+
+              <label className="field">
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 4 }}>
+                  <span style={{ fontWeight: 600 }}>Câu lệnh chuẩn gửi cho AI (tự cập nhật theo mẫu):</span>
+                  <CopyButton
+                    value={aiPromptText}
+                    label="câu lệnh phân tích cho AI"
+                    text="Sao chép câu lệnh"
+                    size="sm"
+                  />
+                </div>
+                <textarea
+                  rows={7}
+                  readOnly
+                  value={aiPromptText}
+                  style={{
+                    fontFamily: 'monospace',
+                    fontSize: 11.5,
+                    background: 'rgba(15,23,42,0.04)',
+                  }}
+                />
+              </label>
+            </div>
+
+            {/* Step 2: Paste AI output & apply */}
+            <div
+              style={{
+                display: 'grid',
+                gap: 10,
+                padding: 12,
+                borderRadius: 10,
+                border: '1px solid var(--border, #e2e8f0)',
+                alignContent: 'start',
+              }}
+            >
+              <strong style={{ fontSize: 13.5 }}>Bước 2: Dán kết quả AI trả về để Test &amp; Áp dụng</strong>
+              <label className="field">
+                <span>Dán toàn bộ câu trả lời hoặc JSON/Regex từ AI</span>
+                <textarea
+                  rows={8}
+                  value={aiReplyText}
+                  onChange={(e) => setAiReplyText(e.target.value)}
+                  style={{ fontFamily: 'monospace', fontSize: 12 }}
+                  placeholder={'Dán đoạn ```json { "rules": [...] } ``` hoặc biểu thức Regex chứa (?<amount>...) mà AI trả về...'}
+                />
+              </label>
+
+              {aiParsedPreview && (
+                <div
+                  style={{
+                    padding: 10,
+                    borderRadius: 8,
+                    border: aiParsedPreview.ok
+                      ? '1px solid rgba(16,185,129,0.45)'
+                      : '1px solid rgba(239,68,68,0.5)',
+                    background: aiParsedPreview.ok
+                      ? 'rgba(16,185,129,0.06)'
+                      : 'rgba(239,68,68,0.06)',
+                    display: 'grid',
+                    gap: 6,
+                    fontSize: 12.5,
+                  }}
+                >
+                  {aiParsedPreview.ok ? (
+                    <>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontWeight: 700, color: '#059669' }}>
+                        <CheckCircle2 size={14} />
+                        <span>Nhận diện {aiParsedPreview.rules.length} quy tắc hợp lệ &amp; an toàn ReDoS:</span>
+                      </div>
+                      {aiParsedPreview.rules.map((r, i) => (
+                        <div key={`${r.name}-${i}`} style={{ fontSize: 12 }}>
+                          • <strong>{r.name}</strong> ({r.mode}, ưu tiên #{r.priority}, nguồn: {r.sources.join(', ')})
+                        </div>
+                      ))}
+                    </>
+                  ) : (
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 6, color: '#dc2626', fontWeight: 600 }}>
+                      <AlertTriangle size={14} />
+                      <span>{aiParsedPreview.error}</span>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  disabled={!aiParsedPreview?.ok || testing}
+                  onClick={() => void handleTestAiGeneratedRule()}
+                >
+                  <FlaskConical size={14} aria-hidden="true" />
+                  <span>Test thử với mẫu Bước 1</span>
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  disabled={!aiParsedPreview?.ok}
+                  onClick={handleLoadAiRuleIntoEditor}
+                >
+                  <Code2 size={14} aria-hidden="true" />
+                  <span>Nạp vào Form chỉnh sửa</span>
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-primary btn-sm"
+                  disabled={!aiParsedPreview?.ok || applyingAi}
+                  onClick={() => void handleApplyAiRulesNow()}
+                >
+                  <Save size={14} aria-hidden="true" />
+                  <span>Áp dụng &amp; Lưu ngay</span>
+                </button>
+              </div>
+            </div>
+          </div>
+        </section>
+      )}
 
       {/* TAB 1: RULES */}
       {subTab === 'rules' && (
@@ -1510,6 +1847,19 @@ export const UniversalParserView: React.FC<UniversalParserViewProps> = ({
               >
                 <Save size={14} aria-hidden="true" />
                 <span>Tạo giao dịch thật</span>
+              </button>
+              <button
+                type="button"
+                className="btn"
+                onClick={() => {
+                  setAiSampleText(testRawMessage);
+                  setAiSource(testSource);
+                  setAiSender(testSender);
+                  setAiWizardOpen(true);
+                }}
+              >
+                <Wand2 size={14} aria-hidden="true" />
+                <span>Tạo quy tắc bằng Câu lệnh AI</span>
               </button>
             </div>
 

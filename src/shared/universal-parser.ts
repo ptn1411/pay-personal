@@ -1396,4 +1396,193 @@ export function filterConfigForOwner(
   };
 }
 
+/**
+ * Generates an on-page prompt that the user can copy into ChatGPT/Claude/Gemini
+ * to analyze sample bank/app notifications and return valid, ReDoS-safe Universal Parser rules JSON.
+ */
+export function buildAiRuleGeneratorPrompt(params?: {
+  sampleText?: string;
+  source?: string;
+  sender?: string;
+}): string {
+  const source = sanitizeSourceName(params?.source || 'android_notification');
+  const sender = (params?.sender || '').trim();
+  const sample = (params?.sampleText || '').trim();
+  const sampleBlock =
+    sample || '[DÁN 1–3 THÔNG BÁO GIAO DỊCH MẪU CỦA BẠN VÀO ĐÂY]';
+
+  return [
+    'Bạn là chuyên gia phân tích thông báo ngân hàng & Regex tuyến tính cho hệ thống Pay Personal (Universal Notification Parser).',
+    'Hãy phân tích thông báo mẫu bên dưới và trả về ĐÚNG 1 khối JSON theo schema quy tắc để tôi dán trực tiếp vào trang Universal Parser và bấm Áp dụng ngay.',
+    '',
+    '1) Thông tin đầu vào:',
+    `- Nguồn thông báo (source): ${source}`,
+    sender ? `- Người gửi / Ứng dụng / Bot (sender): ${sender}` : '- Người gửi / Ứng dụng / Bot (sender): (không cố định)',
+    '- Nội dung mẫu:',
+    '```text',
+    sampleBlock,
+    '```',
+    '',
+    '2) Ràng buộc kỹ thuật BẮT BUỘC (tương thích cả JavaScript RegExp & Rust regex-lite, chống ReDoS):',
+    '- KHÔNG dùng lookaround (`(?=...)`, `(?!...)`, `(?<=...)`, `(?<!...)`).',
+    '- KHÔNG dùng backreference (`\\1`, `\\k<...>`).',
+    '- KHÔNG dùng quantifier lồng nhau như `(a+)+`, tối đa 3 lần `.*` và độ dài `regex_pattern` <= 1024 ký tự.',
+    '- Với `mode: "regex"`, đặt tên Named Capture Groups chuẩn trong danh sách sau:',
+    '  `amount`, `currency`, `direction`, `transactionId`, `account`, `description`, `balance`, `occurredAt`, `senderName`, `orderId`.',
+    '- Hoặc dùng `mode: "template"` với biến `{amount}`, `{currency}`, `{direction}`, `{transactionId}`, `{account}`, `{balance}`, `{occurredAt}`, `{description}`, `{orderId}`, `{*}`.',
+    '- Giá trị `direction_mode`: `"auto"` (tự nhận diện dấu `+`/`-`), `"in"` (tiền vào), hoặc `"out"` (tiền ra).',
+    '',
+    '3) Định dạng JSON đầu ra (chỉ trả về 1 code block ```json ... ``` hợp lệ):',
+    '```json',
+    '{',
+    '  "rules": [',
+    '    {',
+    '      "name": "Tên quy tắc ngắn gọn (VD: ACB Push Biến động)",',
+    '      "mode": "regex",',
+    `      "regex_pattern": "TK\\\\s*(?<account>\\\\d+)[^+-]*(?<amount>[+-]?\\\\s*[\\\\d.,]+)",`,
+    `      "sources": ["${source}"],`,
+    sender ? `      "sender_filter": "${sender.replace(/"/g, '\\"')}",` : '      "sender_filter": "",',
+    '      "include_keywords": [],',
+    '      "exclude_keywords": ["OTP", "quang cao"],',
+    '      "direction_mode": "auto",',
+    '      "currency": "VND",',
+    '      "bank_code": "",',
+    '      "bank_name": "",',
+    '      "priority": 200,',
+    '      "case_insensitive": true,',
+    '      "required_fields": ["amount"]',
+    '    }',
+    '  ]',
+    '}',
+    '```',
+  ].join('\n');
+}
+
+function tryExtractJsonCandidates(rawText: string): unknown[] {
+  const out: unknown[] = [];
+  const trimmed = rawText.trim();
+  if (!trimmed) return out;
+
+  const fenceRe = /```(?:json|jsonc)?\s*([\s\S]*?)```/gi;
+  let m: RegExpExecArray | null;
+  while ((m = fenceRe.exec(trimmed)) !== null) {
+    try {
+      out.push(JSON.parse(m[1].trim()));
+    } catch {
+      // ignore invalid fence
+    }
+  }
+  if (out.length > 0) return out;
+
+  try {
+    out.push(JSON.parse(trimmed));
+    return out;
+  } catch {
+    // continue searching embedded object/array
+  }
+
+  const firstObj = trimmed.indexOf('{');
+  const lastObj = trimmed.lastIndexOf('}');
+  if (firstObj >= 0 && lastObj > firstObj) {
+    try {
+      out.push(JSON.parse(trimmed.slice(firstObj, lastObj + 1)));
+      return out;
+    } catch {
+      // fallback to array extraction
+    }
+  }
+
+  const firstArr = trimmed.indexOf('[');
+  const lastArr = trimmed.lastIndexOf(']');
+  if (firstArr >= 0 && lastArr > firstArr) {
+    try {
+      out.push(JSON.parse(trimmed.slice(firstArr, lastArr + 1)));
+    } catch {
+      // no valid json
+    }
+  }
+
+  return out;
+}
+
+/**
+ * Parses and validates rules from an AI response (markdown ```json```, raw JSON, single rule,
+ * or a bare regex pattern with named capture groups) for safe one-click apply in UniversalParserView.
+ */
+export function parseAiGeneratedParserPayload(
+  rawText: string,
+  ownerId = 'default',
+  nowIso = new Date().toISOString(),
+): { ok: boolean; rules: UniversalParserRule[]; error?: string } {
+  const trimmed = (rawText || '').trim();
+  if (!trimmed) {
+    return { ok: false, rules: [], error: 'Chưa có nội dung kết quả từ AI' };
+  }
+
+  const rawRuleObjects: Array<Record<string, unknown>> = [];
+  const candidates = tryExtractJsonCandidates(trimmed);
+
+  for (const cand of candidates) {
+    if (Array.isArray(cand)) {
+      for (const item of cand) {
+        if (item && typeof item === 'object' && !Array.isArray(item)) {
+          rawRuleObjects.push(item as Record<string, unknown>);
+        }
+      }
+    } else if (cand && typeof cand === 'object') {
+      const obj = cand as Record<string, unknown>;
+      if (Array.isArray(obj.rules)) {
+        for (const item of obj.rules) {
+          if (item && typeof item === 'object' && !Array.isArray(item)) {
+            rawRuleObjects.push(item as Record<string, unknown>);
+          }
+        }
+      } else if (obj.rule && typeof obj.rule === 'object' && !Array.isArray(obj.rule)) {
+        rawRuleObjects.push(obj.rule as Record<string, unknown>);
+      } else if (
+        typeof obj.regex_pattern === 'string' ||
+        typeof obj.template_pattern === 'string' ||
+        Array.isArray(obj.builder_fields)
+      ) {
+        rawRuleObjects.push(obj);
+      }
+    }
+  }
+
+  if (rawRuleObjects.length === 0 && /\(\?P?<amount>/.test(trimmed)) {
+    const cleanPattern = trimmed.replace(/^`+|`+$/g, '').trim();
+    rawRuleObjects.push({
+      name: 'Quy tắc từ AI',
+      mode: 'regex',
+      regex_pattern: cleanPattern,
+      sources: ['*'],
+      required_fields: ['amount'],
+    });
+  }
+
+  if (rawRuleObjects.length === 0) {
+    return {
+      ok: false,
+      rules: [],
+      error:
+        'Không tìm thấy JSON quy tắc hợp lệ (hoặc Regex chứa `(?<amount>...)`) trong phản hồi của AI.',
+    };
+  }
+
+  const sanitized: UniversalParserRule[] = [];
+  for (const rawRule of rawRuleObjects.slice(0, 20)) {
+    const res = sanitizeUniversalParserRuleInput(rawRule, undefined, ownerId, nowIso);
+    if (res.error || !res.rule) {
+      return {
+        ok: false,
+        rules: [],
+        error: `Quy tắc "${String(rawRule.name || '(không tên)')}" không hợp lệ: ${res.error || 'Lỗi cấu trúc'}`,
+      };
+    }
+    sanitized.push(res.rule);
+  }
+
+  return { ok: true, rules: sanitized };
+}
+
 export type { UniversalParserSample };

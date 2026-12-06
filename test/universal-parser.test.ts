@@ -4,9 +4,11 @@ import type { Env } from '../src/worker/env';
 import { createMemoryD1 } from './helpers/d1-sqlite';
 import {
   adaptInputSource,
+  buildAiRuleGeneratorPrompt,
   compileBuilderPreviewRegex,
   compileTemplateToRegex,
   DEFAULT_UNIVERSAL_PARSER_CONFIG,
+  parseAiGeneratedParserPayload,
   parseFlexibleAmount,
   parseFlexibleDateTime,
   runUniversalParserEngine,
@@ -240,6 +242,51 @@ describe('Universal Notification Parser Engine', () => {
     expect(parseFlexibleAmount('+ 1.500.000 đ').amount).toBe(1500000);
     expect(parseFlexibleDateTime('11:27 06/12/2026')).toBe('2026-12-06T11:27:00+07:00');
     expect(parseFlexibleDateTime('051226-20:40:24')).toBe('2026-12-05T20:40:24+07:00');
+  });
+
+  it('generates safe AI analysis prompts and parses markdown/JSON/regex replies from AI', () => {
+    const prompt = buildAiRuleGeneratorPrompt({
+      sampleText: 'ACB: TK 26420041(VND) + 360,000 luc 11:27 06/12/2026',
+      source: 'android_notification',
+      sender: 'ACB ONE',
+    });
+    expect(prompt).toContain('ACB ONE');
+    expect(prompt).toContain('android_notification');
+    expect(prompt).toContain('(?<amount>');
+    expect(prompt).toContain('ReDoS');
+
+    const proseWrappedJson = `Đây là cấu hình chuẩn cho thông báo của bạn:
+\`\`\`json
+{
+  "rules": [
+    {
+      "name": "ACB Push Rule",
+      "mode": "regex",
+      "regex_pattern": "TK\\\\s*(?<account>\\\\d+)\\\\(VND\\\\)\\\\s*(?<amount>[+-]\\\\s*[\\\\d,]+)",
+      "sources": ["android_notification"],
+      "priority": 200,
+      "required_fields": ["amount"]
+    }
+  ]
+}
+\`\`\`
+Chúc bạn thành công!`;
+
+    const parsedJson = parseAiGeneratedParserPayload(proseWrappedJson, 'default');
+    expect(parsedJson.ok).toBe(true);
+    expect(parsedJson.rules).toHaveLength(1);
+    expect(parsedJson.rules[0].name).toBe('ACB Push Rule');
+
+    const bareRegex = parseAiGeneratedParserPayload('TK (?<account>\\d+) (?<amount>[+-][\\d,]+)', 'default');
+    expect(bareRegex.ok).toBe(true);
+    expect(bareRegex.rules[0].mode).toBe('regex');
+
+    const redosReply = parseAiGeneratedParserPayload(
+      JSON.stringify({ name: 'Bad AI Rule', mode: 'regex', regex_pattern: '(a+)+$' }),
+      'default',
+    );
+    expect(redosReply.ok).toBe(false);
+    expect(redosReply.error).toBeTruthy();
   });
 });
 
