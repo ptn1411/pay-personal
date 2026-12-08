@@ -48,6 +48,21 @@ export interface TransactionRecord {
   deliveries?: WebhookDeliveryRecord[];
 }
 
+export interface UpdateTransactionInput {
+  amount?: number;
+  transaction_type?: TransactionDirection;
+  bank_code?: string;
+  bank_name?: string;
+  account_number?: string | null;
+  order_id?: string | null;
+  reference_code?: string | null;
+  sender_name?: string | null;
+  description?: string | null;
+  balance_after?: number | null;
+  transaction_date?: string;
+  resend_webhooks?: boolean;
+}
+
 export interface InboundEventRecord {
   id: number;
   channel: string;

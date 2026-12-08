@@ -366,7 +366,9 @@ export async function recomputeTransactionWebhookStatus(
   transactionId: number,
 ): Promise<string> {
   const { results } = await db
-    .prepare('SELECT status FROM webhook_deliveries WHERE transaction_id = ?')
+    .prepare(
+      "SELECT status FROM webhook_deliveries WHERE transaction_id = ? AND (error_code IS NULL OR error_code != 'SUPERSEDED')",
+    )
     .bind(transactionId)
     .all<{ status: string }>();
 
@@ -602,7 +604,9 @@ export async function retryTransactionDeliveries(
   settings: AppSettings,
   allowLocal = false,
 ): Promise<void> {
-  const existingFailed = (tx.deliveries || []).filter((d) => d.status !== 'success');
+  const existingFailed = (tx.deliveries || []).filter(
+    (d) => d.status !== 'success' && d.error_code !== 'SUPERSEDED',
+  );
   if (existingFailed.length === 0) {
     await dispatchWebhooksForTransaction(db, tx, settings, allowLocal);
     return;

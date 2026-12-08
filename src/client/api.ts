@@ -24,6 +24,7 @@ import type {
   ScannedMenuResult,
   SystemVersionStatus,
   TransactionRecord,
+  UpdateTransactionInput,
   UniversalParserConfig,
   UniversalParserEngineResult,
   UniversalParserRule,
@@ -156,6 +157,12 @@ export const api = {
 
   getTransaction: (id: number) =>
     requestJson<{ data: TransactionRecord }>(`/api/transactions/${id}`),
+
+  updateTransaction: (id: number, payload: UpdateTransactionInput) =>
+    requestJson<{ ok: boolean; data: TransactionRecord }>(`/api/transactions/${id}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
 
   deleteTransaction: (id: number) =>
     requestJson<{ ok: boolean }>(`/api/transactions/${id}`, { method: 'DELETE' }),

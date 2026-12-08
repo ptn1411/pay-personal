@@ -1,17 +1,19 @@
 use crate::banks::find_bank;
-use crate::db::auth::epoch_ms_to_iso;
+use crate::db::auth::{epoch_ms_to_iso, parse_iso_to_epoch_ms};
 use crate::db::executor::{
     row_i64, row_opt_i64, row_opt_str, row_str_or_empty, DbError, DbExecutor, DbRow, DbStatement,
     DbValue,
 };
 use crate::db::inbound::map_inbound_row;
+use crate::db::links_accounts::{map_payment_link_row, reconcile_payment_link_for_transaction};
 use crate::db::schema::ensure_schema;
 use crate::db::settings::list_bank_accounts;
-use crate::db::webhooks::map_delivery_row;
+use crate::db::webhooks::{map_delivery_row, recompute_transaction_webhook_status};
 use crate::types::{
-    AccountBalanceSummary, DailySeriesPoint, DashboardSummary, TransactionDirection,
-    TransactionRecord,
+    AccountBalanceSummary, DailySeriesPoint, DashboardSummary, PaymentLinkRecord, PaymentLinkStatus,
+    TransactionDirection, TransactionRecord,
 };
+use serde_json::{Map, Value};
 use crate::vietqr::normalize_account_number;
 use chrono::{DateTime, FixedOffset, NaiveDate, TimeZone};
 use regex_lite::Regex;
@@ -333,6 +335,472 @@ pub async fn get_transaction_detail(
         .await?;
     tx.deliveries = Some(deliv_rows.iter().map(map_delivery_row).collect());
     Ok(Some(tx))
+}
+
+#[derive(Debug)]
+pub enum UpdateTransactionError {
+    NotFound,
+    Validation(String),
+    Db(DbError),
+}
+
+impl From<DbError> for UpdateTransactionError {
+    fn from(value: DbError) -> Self {
+        Self::Db(value)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct UpdateTransactionOutcome {
+    pub transaction: TransactionRecord,
+    pub updated_payment_links: Vec<PaymentLinkRecord>,
+    pub core_changed: bool,
+}
+
+fn value_to_trimmed_string(val: &Value) -> Option<String> {
+    match val {
+        Value::Null => None,
+        Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        }
+        Value::Number(n) => Some(n.to_string()),
+        Value::Bool(b) => Some(b.to_string()),
+        _ => None,
+    }
+}
+
+fn value_to_f64(val: &Value) -> Option<f64> {
+    match val {
+        Value::Number(n) => n.as_f64(),
+        Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                trimmed.parse::<f64>().ok()
+            }
+        }
+        _ => None,
+    }
+}
+
+fn truncate_chars(s: &str, max_len: usize) -> String {
+    s.chars().take(max_len).collect()
+}
+
+fn normalize_nullable_string_patch(
+    patch: &Map<String, Value>,
+    key: &str,
+    existing_val: Option<String>,
+    max_len: usize,
+    uppercase: bool,
+) -> Option<String> {
+    let Some(raw) = patch.get(key) else {
+        return existing_val;
+    };
+    let trimmed = value_to_trimmed_string(raw)?;
+    let bounded = truncate_chars(&trimmed, max_len);
+    Some(if uppercase {
+        bounded.to_uppercase()
+    } else {
+        bounded
+    })
+}
+
+fn is_datetime_local_minute(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() == 16
+        && b[0..4].iter().all(u8::is_ascii_digit)
+        && b[4] == b'-'
+        && b[5..7].iter().all(u8::is_ascii_digit)
+        && b[7] == b'-'
+        && b[8..10].iter().all(u8::is_ascii_digit)
+        && b[10] == b'T'
+        && b[11..13].iter().all(u8::is_ascii_digit)
+        && b[13] == b':'
+        && b[14..16].iter().all(u8::is_ascii_digit)
+}
+
+fn is_datetime_local_second(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() == 19
+        && b[0..4].iter().all(u8::is_ascii_digit)
+        && b[4] == b'-'
+        && b[5..7].iter().all(u8::is_ascii_digit)
+        && b[7] == b'-'
+        && b[8..10].iter().all(u8::is_ascii_digit)
+        && (b[10] == b'T' || b[10] == b' ')
+        && b[11..13].iter().all(u8::is_ascii_digit)
+        && b[13] == b':'
+        && b[14..16].iter().all(u8::is_ascii_digit)
+        && b[16] == b':'
+        && b[17..19].iter().all(u8::is_ascii_digit)
+}
+
+fn normalize_transaction_date_patch(
+    patch: &Map<String, Value>,
+    existing_iso: &str,
+) -> Result<String, UpdateTransactionError> {
+    let Some(raw) = patch.get("transaction_date") else {
+        return Ok(existing_iso.to_string());
+    };
+    let Some(trimmed) = value_to_trimmed_string(raw) else {
+        return Err(UpdateTransactionError::Validation(
+            "Thời gian giao dịch không hợp lệ".to_string(),
+        ));
+    };
+    let normalized = if is_datetime_local_minute(&trimmed) {
+        format!("{trimmed}:00+07:00")
+    } else if is_datetime_local_second(&trimmed) {
+        format!("{}+07:00", trimmed.replacen(' ', "T", 1))
+    } else {
+        trimmed
+    };
+    if parse_iso_to_epoch_ms(&normalized).is_none() {
+        return Err(UpdateTransactionError::Validation(
+            "Thời gian giao dịch không hợp lệ".to_string(),
+        ));
+    }
+    Ok(normalized)
+}
+
+fn payment_link_status_str(status: PaymentLinkStatus) -> &'static str {
+    match status {
+        PaymentLinkStatus::Pending => "pending",
+        PaymentLinkStatus::Underpaid => "underpaid",
+        PaymentLinkStatus::Paid => "paid",
+        PaymentLinkStatus::Overpaid => "overpaid",
+        PaymentLinkStatus::Expired => "expired",
+        PaymentLinkStatus::Cancelled => "cancelled",
+    }
+}
+
+pub async fn update_transaction(
+    db: &dyn DbExecutor,
+    id: i64,
+    patch: &Map<String, Value>,
+    resend_webhooks: bool,
+    now_iso: &str,
+) -> Result<UpdateTransactionOutcome, UpdateTransactionError> {
+    ensure_schema(db, now_iso).await?;
+    let existing = get_transaction_detail(db, id, now_iso)
+        .await?
+        .ok_or(UpdateTransactionError::NotFound)?;
+
+    let next_amount = if let Some(raw) = patch.get("amount") {
+        let Some(n) = value_to_f64(raw) else {
+            return Err(UpdateTransactionError::Validation(
+                "Số tiền giao dịch phải là số nguyên lớn hơn 0".to_string(),
+            ));
+        };
+        if !n.is_finite() {
+            return Err(UpdateTransactionError::Validation(
+                "Số tiền giao dịch phải là số nguyên lớn hơn 0".to_string(),
+            ));
+        }
+        let rounded_f = n.round();
+        if rounded_f <= 0.0 || rounded_f > 1_000_000_000_000.0 {
+            return Err(UpdateTransactionError::Validation(
+                "Số tiền giao dịch phải là số nguyên lớn hơn 0".to_string(),
+            ));
+        }
+        rounded_f as i64
+    } else {
+        existing.amount
+    };
+
+    let next_type = if let Some(raw) = patch.get("transaction_type") {
+        match value_to_trimmed_string(raw)
+            .map(|s| s.to_lowercase())
+            .as_deref()
+        {
+            Some("credit") => TransactionDirection::Credit,
+            Some("debit") => TransactionDirection::Debit,
+            _ => {
+                return Err(UpdateTransactionError::Validation(
+                    "Loại giao dịch không hợp lệ".to_string(),
+                ));
+            }
+        }
+    } else {
+        existing.transaction_type
+    };
+
+    let next_bank_code = if let Some(raw) = patch.get("bank_code") {
+        let code = value_to_trimmed_string(raw)
+            .map(|s| truncate_chars(&s, 24).to_uppercase())
+            .unwrap_or_default();
+        if code.is_empty() {
+            return Err(UpdateTransactionError::Validation(
+                "Mã ngân hàng không được để trống".to_string(),
+            ));
+        }
+        code
+    } else {
+        existing.bank_code.clone()
+    };
+
+    let next_bank_name = if let Some(name) = patch.get("bank_name").and_then(value_to_trimmed_string)
+    {
+        truncate_chars(&name, 80)
+    } else if next_bank_code != existing.bank_code {
+        find_bank(Some(&next_bank_code))
+            .map(|b| b.short_name.to_string())
+            .unwrap_or_else(|| next_bank_code.clone())
+    } else {
+        existing.bank_name.clone()
+    };
+
+    let next_account = normalize_nullable_string_patch(
+        patch,
+        "account_number",
+        existing.account_number.clone(),
+        40,
+        false,
+    );
+    let next_order_id =
+        normalize_nullable_string_patch(patch, "order_id", existing.order_id.clone(), 64, true);
+    let next_ref = normalize_nullable_string_patch(
+        patch,
+        "reference_code",
+        existing.reference_code.clone(),
+        80,
+        false,
+    );
+    let next_sender =
+        normalize_nullable_string_patch(patch, "sender_name", existing.sender_name.clone(), 120, false);
+    let next_description =
+        normalize_nullable_string_patch(patch, "description", existing.description.clone(), 500, false);
+
+    let next_balance = if let Some(raw) = patch.get("balance_after") {
+        match value_to_trimmed_string(raw) {
+            None => None,
+            Some(_) => {
+                let Some(nb) = value_to_f64(raw) else {
+                    return Err(UpdateTransactionError::Validation(
+                        "Số dư sau giao dịch không hợp lệ".to_string(),
+                    ));
+                };
+                if !nb.is_finite() {
+                    return Err(UpdateTransactionError::Validation(
+                        "Số dư sau giao dịch không hợp lệ".to_string(),
+                    ));
+                }
+                let rounded_bal = nb.round();
+                if !(0.0..=10_000_000_000_000.0).contains(&rounded_bal) {
+                    return Err(UpdateTransactionError::Validation(
+                        "Số dư sau giao dịch không hợp lệ".to_string(),
+                    ));
+                }
+                Some(rounded_bal as i64)
+            }
+        }
+    } else {
+        existing.balance_after
+    };
+
+    let next_date = normalize_transaction_date_patch(patch, &existing.transaction_date)?;
+
+    let core_changed = next_amount != existing.amount
+        || next_type != existing.transaction_type
+        || next_bank_code != existing.bank_code
+        || next_bank_name != existing.bank_name
+        || next_account != existing.account_number
+        || next_order_id != existing.order_id
+        || next_ref != existing.reference_code
+        || next_sender != existing.sender_name
+        || next_description != existing.description
+        || next_balance != existing.balance_after
+        || next_date != existing.transaction_date;
+
+    let next_type_str = match next_type {
+        TransactionDirection::Credit => "credit",
+        TransactionDirection::Debit => "debit",
+    };
+
+    db.execute(
+        "UPDATE transactions
+         SET amount = ?, transaction_type = ?, bank_code = ?, bank_name = ?, account_number = ?,
+             order_id = ?, reference_code = ?, sender_name = ?, description = ?, balance_after = ?, transaction_date = ?
+         WHERE id = ?",
+        &[
+            DbValue::Integer(next_amount),
+            DbValue::Text(next_type_str.to_string()),
+            DbValue::Text(next_bank_code.clone()),
+            DbValue::Text(next_bank_name.clone()),
+            DbValue::from(next_account.clone()),
+            DbValue::from(next_order_id.clone()),
+            DbValue::from(next_ref.clone()),
+            DbValue::from(next_sender.clone()),
+            DbValue::from(next_description.clone()),
+            DbValue::from(next_balance),
+            DbValue::Text(next_date.clone()),
+            DbValue::Integer(id),
+        ],
+    )
+    .await?;
+
+    let mut updated_links = Vec::new();
+    let mut next_tx = TransactionRecord {
+        id: existing.id,
+        order_id: next_order_id,
+        reference_code: next_ref,
+        amount: next_amount,
+        bank_code: next_bank_code,
+        bank_name: next_bank_name,
+        account_number: next_account,
+        sender_name: next_sender,
+        transaction_type: next_type,
+        transaction_date: next_date,
+        description: next_description,
+        balance_after: next_balance,
+        source: existing.source.clone(),
+        webhook_status: existing.webhook_status.clone(),
+        raw_data: existing.raw_data.clone(),
+        created_at: existing.created_at.clone(),
+        deliveries: None,
+    };
+
+    if let Some(prev_link_row) = db
+        .query_one(
+            "SELECT * FROM payment_links WHERE matched_tx_id = ? AND status != 'cancelled' LIMIT 1",
+            &[DbValue::Integer(id)],
+        )
+        .await?
+    {
+        let prev_link = map_payment_link_row(&prev_link_row);
+        let old_contrib = if existing.transaction_type == TransactionDirection::Credit {
+            existing.amount.max(0)
+        } else {
+            0
+        };
+        let still_matches = next_tx.transaction_type == TransactionDirection::Credit
+            && next_tx
+                .order_id
+                .as_deref()
+                .map(|o| o.eq_ignore_ascii_case(&prev_link.order_code))
+                .unwrap_or(true);
+        let next_contrib = if still_matches {
+            next_tx.amount.max(0)
+        } else {
+            0
+        };
+        let next_paid = (prev_link.paid_amount - old_contrib + next_contrib).max(0);
+
+        let next_status = if next_paid <= 0 {
+            if prev_link
+                .expires_at
+                .as_deref()
+                .map(|exp| exp <= now_iso)
+                .unwrap_or(false)
+            {
+                PaymentLinkStatus::Expired
+            } else {
+                PaymentLinkStatus::Pending
+            }
+        } else if prev_link.expected_amount <= 0 {
+            PaymentLinkStatus::Paid
+        } else if next_paid < prev_link.expected_amount {
+            PaymentLinkStatus::Underpaid
+        } else if next_paid > prev_link.expected_amount {
+            PaymentLinkStatus::Overpaid
+        } else {
+            PaymentLinkStatus::Paid
+        };
+
+        let is_fully_paid = if prev_link.expected_amount <= 0 {
+            next_paid > 0
+        } else {
+            next_paid >= prev_link.expected_amount
+        };
+        let next_matched_tx_id = if next_paid <= 0 {
+            None
+        } else if still_matches {
+            Some(id)
+        } else if prev_link.matched_tx_id == Some(id) {
+            None
+        } else {
+            prev_link.matched_tx_id
+        };
+        let next_paid_at = if next_paid <= 0 {
+            None
+        } else if is_fully_paid {
+            prev_link.paid_at.clone().or_else(|| Some(now_iso.to_string()))
+        } else {
+            prev_link.paid_at.clone()
+        };
+
+        db.execute(
+            "UPDATE payment_links
+             SET paid_amount = ?, status = ?, matched_tx_id = ?, paid_at = ?, updated_at = ?
+             WHERE id = ?",
+            &[
+                DbValue::Integer(next_paid),
+                DbValue::Text(payment_link_status_str(next_status).to_string()),
+                DbValue::from(next_matched_tx_id),
+                DbValue::from(next_paid_at),
+                DbValue::Text(now_iso.to_string()),
+                DbValue::Integer(prev_link.id),
+            ],
+        )
+        .await?;
+
+        if let Some(refreshed_row) = db
+            .query_one(
+                "SELECT * FROM payment_links WHERE id = ?",
+                &[DbValue::Integer(prev_link.id)],
+            )
+            .await?
+        {
+            updated_links.push(map_payment_link_row(&refreshed_row));
+        }
+
+        if !still_matches && next_tx.transaction_type == TransactionDirection::Credit {
+            if let Some(newly_matched) =
+                reconcile_payment_link_for_transaction(db, &mut next_tx, now_iso).await?
+            {
+                updated_links.push(newly_matched);
+            }
+        }
+    } else if next_tx.transaction_type == TransactionDirection::Credit {
+        if let Some(newly_matched) =
+            reconcile_payment_link_for_transaction(db, &mut next_tx, now_iso).await?
+        {
+            updated_links.push(newly_matched);
+        }
+    }
+
+    if core_changed || resend_webhooks {
+        let sup = db
+            .execute(
+                "UPDATE webhook_deliveries
+                 SET status = 'dead',
+                     error_code = 'SUPERSEDED',
+                     error_message = 'Đã huỷ bản thử lại cũ do giao dịch được chỉnh sửa',
+                     next_attempt_at = ?
+                 WHERE transaction_id = ? AND status = 'pending'",
+                &[DbValue::Text(now_iso.to_string()), DbValue::Integer(id)],
+            )
+            .await?;
+        if sup.changes > 0 && !resend_webhooks {
+            recompute_transaction_webhook_status(db, id).await?;
+        }
+    }
+
+    let detail = get_transaction_detail(db, id, now_iso)
+        .await?
+        .unwrap_or(next_tx);
+
+    Ok(UpdateTransactionOutcome {
+        transaction: detail,
+        updated_payment_links: updated_links,
+        core_changed,
+    })
 }
 
 pub async fn delete_transaction(

@@ -61,8 +61,9 @@ pub use transactions::{
     build_fts_match_query, build_transaction_where, bulk_delete_transactions, delete_transaction,
     escape_csv_cell, export_transactions_csv, get_dashboard_summary, get_transaction_detail,
     get_transaction_summary_row, list_sepay_api_transactions, list_staff_credit_transactions,
-    list_transactions, map_transaction_row, ListTransactionsResult, SepayApiTxFilters,
-    TransactionQueryFilters, TX_SUMMARY_COLUMNS,
+    list_transactions, map_transaction_row, update_transaction, ListTransactionsResult,
+    SepayApiTxFilters, TransactionQueryFilters, UpdateTransactionError, UpdateTransactionOutcome,
+    TX_SUMMARY_COLUMNS,
 };
 pub use oauth_store::{
     authenticate_mcp_oauth_access_token, consume_oauth_code_atomic,

@@ -544,7 +544,7 @@ pub async fn recompute_transaction_webhook_status(
 ) -> Result<String, DbError> {
     let rows = db
         .query_all(
-            "SELECT status FROM webhook_deliveries WHERE transaction_id = ?",
+            "SELECT status FROM webhook_deliveries WHERE transaction_id = ? AND (error_code IS NULL OR error_code != 'SUPERSEDED')",
             &[DbValue::Integer(transaction_id)],
         )
         .await?;

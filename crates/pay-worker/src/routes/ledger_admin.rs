@@ -13,10 +13,14 @@ use pay_core::db::{
     list_payment_links, list_transactions, list_webhooks, mask_secret_preview,
     recompute_transaction_webhook_status, redact_settings_for_client,
     reset_deliveries_for_retry_lease, resolve_allowed_admin_emails, resolve_runtime_secrets,
-    revoke_google_admin_sessions, set_default_bank_account, update_settings, update_webhook,
-    CreatePaymentLinkInput, InboundEventFilters, TransactionQueryFilters, WebhookInput,
+    revoke_google_admin_sessions, set_default_bank_account, update_settings, update_transaction,
+    update_webhook, CreatePaymentLinkInput, InboundEventFilters, TransactionQueryFilters,
+    UpdateTransactionError, WebhookInput,
 };
-use pay_core::dispatcher::{execute_delivery_by_id, retry_transaction_deliveries, send_test_webhook};
+use pay_core::dispatcher::{
+    dispatch_webhooks_for_transaction, execute_delivery_by_id, retry_transaction_deliveries,
+    send_test_webhook,
+};
 use pay_core::halftone::sanitize_halftone_preset;
 use pay_core::mail::parse_stored_mail;
 use pay_core::mime::parse_mime_email;
@@ -283,6 +287,87 @@ pub async fn get_transaction_by_id(
         Ok(None) => error_json(StatusCode::NOT_FOUND, "Không tìm thấy giao dịch"),
         Err(e) => error_json(StatusCode::INTERNAL_SERVER_ERROR, &e.0),
     }
+}
+
+#[worker::send]
+pub async fn patch_transaction_by_id(
+    State(state): State<AppState>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+    body: Body,
+) -> Response<Body> {
+    let ctx = match require_admin(&state, &method, &uri, &headers).await {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    if id <= 0 {
+        return error_json(StatusCode::BAD_REQUEST, "ID giao dịch không hợp lệ");
+    }
+    let patch: Map<String, Value> =
+        match read_bounded_json_body(&headers, body, MAX_ADMIN_JSON_BYTES).await {
+            Ok(p) => p,
+            Err(r) => return r,
+        };
+    let resend_webhooks = patch.get("resend_webhooks").and_then(|v| v.as_bool()) == Some(true);
+    let iso = now_iso();
+    let update_res = match update_transaction(&ctx.db, id, &patch, resend_webhooks, &iso).await {
+        Ok(r) => r,
+        Err(UpdateTransactionError::NotFound) => {
+            return error_json(StatusCode::NOT_FOUND, "Không tìm thấy giao dịch");
+        }
+        Err(UpdateTransactionError::Validation(msg)) => {
+            return error_json(StatusCode::BAD_REQUEST, &msg);
+        }
+        Err(UpdateTransactionError::Db(e)) => {
+            return error_json(StatusCode::INTERNAL_SERVER_ERROR, &e.0);
+        }
+    };
+
+    for link in &update_res.updated_payment_links {
+        broadcast_realtime_payment_link(&state.env, link).await;
+    }
+
+    if resend_webhooks {
+        let env_cfg = state.env.runtime_env_config();
+        let settings = match get_settings(&ctx.db, &env_cfg, &iso, &mut fill_random_bytes).await {
+            Ok(s) => s,
+            Err(e) => return error_json(StatusCode::INTERNAL_SERVER_ERROR, &e.0),
+        };
+        if let Ok(Some(fresh_for_dispatch)) = get_transaction_detail(&ctx.db, id, &iso).await {
+            if let Err(e) = dispatch_webhooks_for_transaction(
+                &ctx.db,
+                &WorkerWebhookTransport,
+                &WorkerTelegramTransport,
+                &fresh_for_dispatch,
+                &settings,
+                state.env.allow_local_webhooks(),
+                &now_ms,
+            )
+            .await
+            {
+                return error_json(StatusCode::INTERNAL_SERVER_ERROR, &e.0);
+            }
+        }
+        sync_realtime_alarm_from_db(&state.env, &ctx.db).await;
+    }
+
+    let final_detail = match get_transaction_detail(&ctx.db, id, &now_iso()).await {
+        Ok(Some(t)) => t,
+        Ok(None) => update_res.transaction,
+        Err(e) => return error_json(StatusCode::INTERNAL_SERVER_ERROR, &e.0),
+    };
+    let mut realtime_tx = final_detail.clone();
+    realtime_tx.raw_data = None;
+    realtime_tx.deliveries = None;
+    broadcast_realtime_transaction_update(&state.env, &realtime_tx).await;
+
+    json_response(
+        &serde_json::json!({ "ok": true, "data": final_detail }),
+        StatusCode::OK,
+        &[],
+    )
 }
 
 #[worker::send]

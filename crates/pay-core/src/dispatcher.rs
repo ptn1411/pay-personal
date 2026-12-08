@@ -744,7 +744,7 @@ pub async fn retry_transaction_deliveries(
         .as_deref()
         .unwrap_or(&[])
         .iter()
-        .filter(|d| d.status != "success")
+        .filter(|d| d.status != "success" && d.error_code.as_deref() != Some("SUPERSEDED"))
         .collect();
     if existing_failed.is_empty() {
         dispatch_webhooks_for_transaction(

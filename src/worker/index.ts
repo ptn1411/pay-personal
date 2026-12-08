@@ -95,9 +95,11 @@ import {
   revokeOtherAdminSessions,
   saveUniversalParserConfig,
   touchAdminSession,
+  TransactionValidationError,
   TX_SUMMARY_COLUMNS,
   updateCustomAdminPassword,
   updateSettings,
+  updateTransaction,
   updateWebhook,
   validateTrackedAdminSessionWithTouch,
   verifyAdminPasswordInput,
@@ -105,9 +107,11 @@ import {
 } from './db';
 import {
   assertAllowedWebhookUrl,
+  dispatchWebhooksForTransaction,
   executeDeliveryById,
   formatVietnamSqlDateTime,
   normalizeWebhookMethod,
+  recomputeTransactionWebhookStatus,
   retryDueDeliveries,
   retryTransactionDeliveries,
   sendTelegramTransactionAlert,
@@ -2025,6 +2029,54 @@ async function handleVisionVerifyReceipt(params: {
       const detail = await getTransactionDetail(env.DB, txId);
       if (!detail) return json({ error: 'Không tìm thấy giao dịch' }, 404);
       return json({ data: detail });
+    }
+    if ((method === 'PATCH' || method === 'PUT') && !action) {
+      const body = await readJsonBody<Record<string, unknown>>(request);
+      let updateRes: Awaited<ReturnType<typeof updateTransaction>>;
+      try {
+        updateRes = await updateTransaction(env.DB, txId, body);
+      } catch (err) {
+        if (err instanceof TransactionValidationError) {
+          return json({ error: err.message }, 400);
+        }
+        throw err;
+      }
+      if (!updateRes) return json({ error: 'Không tìm thấy giao dịch' }, 404);
+
+      const resendWebhooks = body.resend_webhooks === true;
+      if (updateRes.core_changed || resendWebhooks) {
+        const nowIso = new Date().toISOString();
+        const sup = await env.DB
+          .prepare(
+            "UPDATE webhook_deliveries SET status = 'dead', error_code = 'SUPERSEDED', error_message = 'Đã huỷ bản thử lại cũ do giao dịch được chỉnh sửa', next_attempt_at = ? WHERE transaction_id = ? AND status = 'pending'",
+          )
+          .bind(nowIso, txId)
+          .run();
+        if (Number(sup.meta.changes || 0) > 0 && !resendWebhooks) {
+          await recomputeTransactionWebhookStatus(env.DB, txId);
+        }
+      }
+
+      for (const link of updateRes.updated_payment_links) {
+        await broadcastRealtimePaymentLink(env, link);
+      }
+
+      if (resendWebhooks) {
+        const settings = await getSettings(env.DB, env);
+        const freshForDispatch = await getTransactionDetail(env.DB, txId);
+        if (freshForDispatch) {
+          await dispatchWebhooksForTransaction(env.DB, freshForDispatch, settings, allowLocal);
+        }
+        await syncRealtimeAlarmFromDb(env);
+      }
+
+      const finalDetail = (await getTransactionDetail(env.DB, txId)) || updateRes.transaction;
+      await broadcastRealtimeTransactionUpdate(env, {
+        ...finalDetail,
+        raw_data: null,
+        deliveries: [],
+      });
+      return json({ ok: true, data: finalDetail });
     }
     if (method === 'DELETE' && !action) {
       await env.DB.batch([

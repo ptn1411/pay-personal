@@ -3,9 +3,11 @@ mod support;
 use async_trait::async_trait;
 use futures_lite::future::block_on;
 use pay_core::db::{
-    create_webhook, ensure_schema, epoch_ms_to_iso, export_transactions_csv, get_transaction_detail,
-    list_inbound_events, list_transactions, list_webhooks, DbExecutor, DbValue, InboundEventFilters,
-    RuntimeEnvConfig, TransactionQueryFilters, WebhookInput,
+    create_payment_link, create_webhook, ensure_schema, epoch_ms_to_iso, export_transactions_csv,
+    get_settings, get_transaction_detail, list_inbound_events, list_payment_links,
+    list_transactions, list_webhooks, update_transaction, CreatePaymentLinkInput, DbExecutor,
+    DbValue, InboundEventFilters, RuntimeEnvConfig, TransactionQueryFilters,
+    UpdateTransactionError, WebhookInput,
 };
 use pay_core::dispatcher::{
     dispatch_webhooks_for_transaction, retry_due_deliveries, retry_transaction_deliveries,
@@ -516,5 +518,208 @@ fn raw_mime_spoof_rejection_and_dispatcher_lease_backoff_and_apps_script_redirec
             list_webhooks(&db, false, &now_iso).await,
             dispatch_webhooks_for_transaction,
         );
+    });
+}
+
+#[test]
+fn update_transaction_reconciles_fts_payment_links_and_supersedes_pending_deliveries() {
+    block_on(async {
+        let db = SqliteTestDb::new_migrated();
+        let env_cfg = RuntimeEnvConfig {
+            allow_local_webhooks: false,
+            ..Default::default()
+        };
+        let mut rng = TestRng::new(777);
+        let now_ms = 1_796_740_700_000i64;
+        let now_iso = epoch_ms_to_iso(now_ms);
+        ensure_schema(&db, &now_iso).await.unwrap();
+
+        let empty_patch = Map::new();
+        assert!(matches!(
+            update_transaction(&db, 999_999, &empty_patch, false, &now_iso).await,
+            Err(UpdateTransactionError::NotFound)
+        ));
+
+        let settings = get_settings(&db, &env_cfg, &now_iso, &mut |b| rng.fill(b))
+            .await
+            .unwrap();
+
+        create_payment_link(
+            &db,
+            CreatePaymentLinkInput {
+                title: "Don chinh sua #153".to_string(),
+                order_code: Some("EDIT153".to_string()),
+                customer_name: Some("Khach hang A".to_string()),
+                expected_amount: Some(360_000),
+                discount: None,
+                items: vec![],
+                bank_code: "ACB".to_string(),
+                account_number: "26420041".to_string(),
+                account_holder: "PHAM THANH NAM".to_string(),
+                expires_in_minutes: Some(120),
+            },
+            now_ms,
+            &mut |b| rng.fill(b),
+        )
+        .await
+        .unwrap();
+
+        create_webhook(
+            &db,
+            &WebhookInput {
+                name: Some("Order Hook".to_string()),
+                url: Some("https://shop.example.com/webhook".to_string()),
+                payload_format: Some("standard".to_string()),
+                auth_type: Some("none".to_string()),
+                ..Default::default()
+            },
+            &now_iso,
+        )
+        .await
+        .unwrap();
+
+        let body = serde_json::json!({
+            "event_id": "edit-153",
+            "sender": "ACB",
+            "message": "ACB: +160925989257 VND vao TK 26420041. GD: AUTO8B3A8C4886"
+        });
+        let ingest_res = ingest_webhook_json(
+            &db,
+            &env_cfg,
+            &body.to_string(),
+            body.as_object().unwrap(),
+            &NoopAiRefineHook,
+            now_ms,
+            &mut |b| rng.fill(b),
+        )
+        .await
+        .unwrap();
+        let tx_id = ingest_res
+            .outcome
+            .transaction
+            .expect("created transaction")
+            .id;
+
+        // Seed a stale pending delivery simulating an earlier failed attempt before admin fixed the amount
+        db.execute(
+            "INSERT INTO webhook_deliveries (transaction_id, webhook_id, webhook_name, url, payload_json, status, error_code, error_message, attempt_number, next_attempt_at, created_at)
+             VALUES (?, 1, 'Order Hook', 'https://shop.example.com/webhook', '{\"amount\":160925989257}', 'pending', 'HTTP_500', 'Server busy', 1, ?, ?)",
+            &[
+                DbValue::Integer(tx_id),
+                DbValue::Text(now_iso.clone()),
+                DbValue::Text(now_iso.clone()),
+            ],
+        )
+        .await
+        .unwrap();
+
+        let bad_amount = serde_json::json!({ "amount": 0 });
+        assert!(matches!(
+            update_transaction(&db, tx_id, bad_amount.as_object().unwrap(), false, &now_iso).await,
+            Err(UpdateTransactionError::Validation(_))
+        ));
+
+        let bad_date = serde_json::json!({ "transaction_date": "invalid-date" });
+        assert!(matches!(
+            update_transaction(&db, tx_id, bad_date.as_object().unwrap(), false, &now_iso).await,
+            Err(UpdateTransactionError::Validation(_))
+        ));
+
+        let fix_patch = serde_json::json!({
+            "amount": 360_000,
+            "order_id": "edit153",
+            "transaction_date": "2026-12-08T20:57",
+            "description": "Da sua so tien don EDIT153 cho khach",
+            "resend_webhooks": true
+        });
+        let outcome = update_transaction(
+            &db,
+            tx_id,
+            fix_patch.as_object().unwrap(),
+            true,
+            &now_iso,
+        )
+        .await
+        .unwrap();
+        assert!(outcome.core_changed);
+        assert_eq!(outcome.transaction.amount, 360_000);
+        assert_eq!(outcome.transaction.order_id.as_deref(), Some("EDIT153"));
+        assert_eq!(
+            outcome.transaction.transaction_date,
+            "2026-12-08T20:57:00+07:00"
+        );
+        assert_eq!(outcome.updated_payment_links.len(), 1);
+        assert_eq!(outcome.updated_payment_links[0].status, PaymentLinkStatus::Paid);
+        assert_eq!(outcome.updated_payment_links[0].paid_amount, 360_000);
+
+        // Stale delivery must be SUPERSEDED
+        let stale_deliveries = outcome.transaction.deliveries.as_ref().unwrap();
+        assert_eq!(stale_deliveries.len(), 1);
+        assert_eq!(stale_deliveries[0].status, "dead");
+        assert_eq!(stale_deliveries[0].error_code.as_deref(), Some("SUPERSEDED"));
+
+        // FTS5 index should reflect edited order_id & description
+        let fts_hits = list_transactions(
+            &db,
+            &TransactionQueryFilters {
+                search: Some("EDIT153".to_string()),
+                ..Default::default()
+            },
+            &now_iso,
+        )
+        .await
+        .unwrap();
+        assert_eq!(fts_hits.data.len(), 1);
+        assert_eq!(fts_hits.data[0].amount, 360_000);
+
+        // Resend webhook using updated detail -> webhook_status should reach 'success', NOT 'partial'
+        let transport = MockHttpTransport::with_responses(vec![Ok(OutboundHttpResponse {
+            status: 200,
+            body: r#"{"ok":true}"#.to_string(),
+            location: None,
+        })]);
+        let refreshed = get_transaction_detail(&db, tx_id, &now_iso)
+            .await
+            .unwrap()
+            .unwrap();
+        dispatch_webhooks_for_transaction(
+            &db,
+            &transport,
+            &NoopTelegramTransport,
+            &refreshed,
+            &settings,
+            false,
+            &|| now_ms + 1_000,
+        )
+        .await
+        .unwrap();
+
+        let after_dispatch = get_transaction_detail(&db, tx_id, &now_iso)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(after_dispatch.webhook_status, "success");
+        assert_eq!(transport.calls.borrow().len(), 1);
+        let sent_body = transport.calls.borrow()[0].3.clone().unwrap();
+        assert!(sent_body.contains("360000"), "Expected updated amount in webhook payload: {sent_body}");
+
+        // Editing amount down without resend_webhooks reconciles payment link to underpaid
+        let underpay_patch = serde_json::json!({ "amount": 180_000 });
+        let underpay_outcome = update_transaction(
+            &db,
+            tx_id,
+            underpay_patch.as_object().unwrap(),
+            false,
+            &now_iso,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            underpay_outcome.updated_payment_links[0].status,
+            PaymentLinkStatus::Underpaid
+        );
+        let links = list_payment_links(&db, None, 20, &now_iso).await.unwrap();
+        assert_eq!(links[0].paid_amount, 180_000);
+        assert_eq!(links[0].status, PaymentLinkStatus::Underpaid);
     });
 }

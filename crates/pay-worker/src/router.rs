@@ -165,7 +165,10 @@ pub fn build_router_inner() -> Router {
         )
         .route(
             "/api/transactions/{id}",
-            get(ledger_admin::get_transaction_by_id).delete(ledger_admin::delete_transaction_by_id),
+            get(ledger_admin::get_transaction_by_id)
+                .patch(ledger_admin::patch_transaction_by_id)
+                .put(ledger_admin::patch_transaction_by_id)
+                .delete(ledger_admin::delete_transaction_by_id),
         )
         .route(
             "/api/transactions/{id}/retry",

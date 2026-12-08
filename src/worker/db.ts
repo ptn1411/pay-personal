@@ -17,6 +17,7 @@ import type {
   PaymentLinkRecord,
   PaymentLinkStatus,
   PublicPaymentCheckout,
+  TransactionDirection,
   TransactionRecord,
   UniversalParserConfig,
   WebhookDeliveryRecord,
@@ -1696,6 +1697,238 @@ export async function getTransactionDetail(db: D1Database, id: number): Promise<
     .all<Record<string, unknown>>();
   tx.deliveries = results.map(mapDeliveryRow);
   return tx;
+}
+
+export class TransactionValidationError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'TransactionValidationError';
+  }
+}
+
+function normalizeNullableStringPatch(
+  raw: unknown,
+  existingVal: string | null,
+  maxLen: number,
+  uppercase = false,
+): string | null {
+  if (raw === undefined) return existingVal;
+  if (raw === null) return null;
+  const trimmed = String(raw).trim();
+  if (!trimmed) return null;
+  const bounded = trimmed.slice(0, maxLen);
+  return uppercase ? bounded.toUpperCase() : bounded;
+}
+
+function normalizeTransactionDatePatch(raw: unknown, existingIso: string): string {
+  if (raw === undefined) return existingIso;
+  const s = String(raw ?? '').trim();
+  if (!s) throw new TransactionValidationError('Thời gian giao dịch không hợp lệ');
+  let normalized = s;
+  if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/.test(s)) {
+    normalized = `${s}:00+07:00`;
+  } else if (/^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}$/.test(s)) {
+    normalized = `${s.replace(' ', 'T')}+07:00`;
+  }
+  if (!Number.isFinite(Date.parse(normalized))) {
+    throw new TransactionValidationError('Thời gian giao dịch không hợp lệ');
+  }
+  return normalized;
+}
+
+export async function updateTransaction(
+  db: D1Database,
+  id: number,
+  patch: Record<string, unknown>,
+): Promise<{
+  transaction: TransactionRecord;
+  updated_payment_links: PaymentLinkRecord[];
+  core_changed: boolean;
+} | null> {
+  await ensureSchema(db);
+  const existing = await getTransactionDetail(db, id);
+  if (!existing) return null;
+
+  let nextAmount = existing.amount;
+  if (patch.amount !== undefined) {
+    const n = Number(patch.amount);
+    const rounded = Math.round(n);
+    if (!Number.isFinite(n) || rounded <= 0 || rounded > 1_000_000_000_000) {
+      throw new TransactionValidationError('Số tiền giao dịch phải là số nguyên lớn hơn 0');
+    }
+    nextAmount = rounded;
+  }
+
+  let nextType: TransactionDirection = existing.transaction_type;
+  if (patch.transaction_type !== undefined) {
+    const rawType = String(patch.transaction_type ?? '').trim().toLowerCase();
+    if (rawType !== 'credit' && rawType !== 'debit') {
+      throw new TransactionValidationError('Loại giao dịch không hợp lệ');
+    }
+    nextType = rawType;
+  }
+
+  let nextBankCode = existing.bank_code;
+  if (patch.bank_code !== undefined) {
+    const code = String(patch.bank_code ?? '').trim().toUpperCase().slice(0, 24);
+    if (!code) {
+      throw new TransactionValidationError('Mã ngân hàng không được để trống');
+    }
+    nextBankCode = code;
+  }
+
+  let nextBankName = existing.bank_name;
+  if (patch.bank_name !== undefined && String(patch.bank_name ?? '').trim()) {
+    nextBankName = String(patch.bank_name).trim().slice(0, 80);
+  } else if (nextBankCode !== existing.bank_code) {
+    nextBankName = findBank(nextBankCode)?.shortName || nextBankCode;
+  }
+
+  const nextAccount = normalizeNullableStringPatch(patch.account_number, existing.account_number, 40);
+  const nextOrderId = normalizeNullableStringPatch(patch.order_id, existing.order_id, 64, true);
+  const nextRef = normalizeNullableStringPatch(patch.reference_code, existing.reference_code, 80);
+  const nextSender = normalizeNullableStringPatch(patch.sender_name, existing.sender_name, 120);
+  const nextDescription = normalizeNullableStringPatch(patch.description, existing.description, 500);
+
+  let nextBalance = existing.balance_after;
+  if (patch.balance_after !== undefined) {
+    if (patch.balance_after === null || patch.balance_after === '') {
+      nextBalance = null;
+    } else {
+      const nb = Number(patch.balance_after);
+      const roundedBal = Math.round(nb);
+      if (!Number.isFinite(nb) || roundedBal < 0 || roundedBal > 10_000_000_000_000) {
+        throw new TransactionValidationError('Số dư sau giao dịch không hợp lệ');
+      }
+      nextBalance = roundedBal;
+    }
+  }
+
+  const nextDate = normalizeTransactionDatePatch(patch.transaction_date, existing.transaction_date);
+
+  const coreChanged =
+    nextAmount !== existing.amount ||
+    nextType !== existing.transaction_type ||
+    nextBankCode !== existing.bank_code ||
+    nextBankName !== existing.bank_name ||
+    nextAccount !== existing.account_number ||
+    nextOrderId !== existing.order_id ||
+    nextRef !== existing.reference_code ||
+    nextSender !== existing.sender_name ||
+    nextDescription !== existing.description ||
+    nextBalance !== existing.balance_after ||
+    nextDate !== existing.transaction_date;
+
+  await db
+    .prepare(
+      `UPDATE transactions
+       SET amount = ?, transaction_type = ?, bank_code = ?, bank_name = ?, account_number = ?,
+           order_id = ?, reference_code = ?, sender_name = ?, description = ?, balance_after = ?, transaction_date = ?
+       WHERE id = ?`,
+    )
+    .bind(
+      nextAmount,
+      nextType,
+      nextBankCode,
+      nextBankName,
+      nextAccount,
+      nextOrderId,
+      nextRef,
+      nextSender,
+      nextDescription,
+      nextBalance,
+      nextDate,
+      id,
+    )
+    .run();
+
+  const updatedLinks: PaymentLinkRecord[] = [];
+  const nextTx: TransactionRecord = {
+    ...existing,
+    amount: nextAmount,
+    transaction_type: nextType,
+    bank_code: nextBankCode,
+    bank_name: nextBankName,
+    account_number: nextAccount,
+    order_id: nextOrderId,
+    reference_code: nextRef,
+    sender_name: nextSender,
+    description: nextDescription,
+    balance_after: nextBalance,
+    transaction_date: nextDate,
+  };
+
+  const prevLinkRow = await db
+    .prepare("SELECT * FROM payment_links WHERE matched_tx_id = ? AND status != 'cancelled' LIMIT 1")
+    .bind(id)
+    .first<Record<string, unknown>>();
+  const nowIso = new Date().toISOString();
+
+  if (prevLinkRow) {
+    const prevLink = mapPaymentLinkRow(prevLinkRow);
+    const oldContrib = existing.transaction_type === 'credit' ? Math.max(0, existing.amount) : 0;
+    const stillMatches =
+      nextTx.transaction_type === 'credit' &&
+      (!nextTx.order_id || nextTx.order_id.toUpperCase() === prevLink.order_code.toUpperCase());
+    const nextPaid = Math.max(0, prevLink.paid_amount - oldContrib + (stillMatches ? nextTx.amount : 0));
+
+    let nextStatus: PaymentLinkStatus;
+    if (nextPaid <= 0) {
+      nextStatus = prevLink.expires_at && prevLink.expires_at <= nowIso ? 'expired' : 'pending';
+    } else if (prevLink.expected_amount <= 0) {
+      nextStatus = 'paid';
+    } else if (nextPaid < prevLink.expected_amount) {
+      nextStatus = 'underpaid';
+    } else if (nextPaid > prevLink.expected_amount) {
+      nextStatus = 'overpaid';
+    } else {
+      nextStatus = 'paid';
+    }
+
+    const isFullyPaid =
+      prevLink.expected_amount <= 0 ? nextPaid > 0 : nextPaid >= prevLink.expected_amount;
+    const nextMatchedTxId =
+      nextPaid <= 0
+        ? null
+        : stillMatches
+          ? id
+          : prevLink.matched_tx_id === id
+            ? null
+            : prevLink.matched_tx_id;
+    const nextPaidAt = nextPaid <= 0 ? null : isFullyPaid ? prevLink.paid_at || nowIso : prevLink.paid_at;
+
+    await db
+      .prepare(
+        `UPDATE payment_links
+         SET paid_amount = ?, status = ?, matched_tx_id = ?, paid_at = ?, updated_at = ?
+         WHERE id = ?`,
+      )
+      .bind(nextPaid, nextStatus, nextMatchedTxId, nextPaidAt, nowIso, prevLink.id)
+      .run();
+
+    const refreshedPrevLink = await db
+      .prepare('SELECT * FROM payment_links WHERE id = ?')
+      .bind(prevLink.id)
+      .first<Record<string, unknown>>();
+    if (refreshedPrevLink) {
+      updatedLinks.push(mapPaymentLinkRow(refreshedPrevLink));
+    }
+
+    if (!stillMatches && nextTx.transaction_type === 'credit') {
+      const newlyMatched = await reconcilePaymentLinkForTransaction(db, nextTx);
+      if (newlyMatched) updatedLinks.push(newlyMatched);
+    }
+  } else if (nextTx.transaction_type === 'credit') {
+    const newlyMatched = await reconcilePaymentLinkForTransaction(db, nextTx);
+    if (newlyMatched) updatedLinks.push(newlyMatched);
+  }
+
+  const updatedDetail = await getTransactionDetail(db, id);
+  return {
+    transaction: updatedDetail ?? nextTx,
+    updated_payment_links: updatedLinks,
+    core_changed: coreChanged,
+  };
 }
 
 export async function exportTransactionsCsv(db: D1Database, filters: TransactionQueryFilters): Promise<string> {
