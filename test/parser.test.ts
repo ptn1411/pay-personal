@@ -701,6 +701,7 @@ describe('Unified Bank Email & Notification Parser', () => {
     expect(m2.description).toBe('AUTO9F8E7D6C5B GD 1122IBT9xYZ000AB 021226-18:30:45');
     expect(m2.reference_code).toBe('1122IBT9xYZ000AB');
     expect(m2.order_id).toBe('AUTO9F8E7D6C5B');
+    expect(m2.sender_name).toBeNull();
 
     // Adversarial: digits immediately after GD: must never hijack amount
     const advDigits = parseBankNotification({
@@ -730,5 +731,81 @@ describe('Unified Bank Email & Notification Parser', () => {
     expect(advDebit.is_transaction).toBe(true);
     expect(advDebit.transaction_type).toBe('debit');
     expect(advDebit.amount).toBe(150000);
+  });
+
+  it('parses real-world ACB TK(VND) notifications with and without dots after date/balance, MacroDroid prefix, and generic fallback', () => {
+    const expectedDesc = '160925989257 0377733251 AUTO8B3A8C4886 GD 6342BIDVELQ4BYZI 081226-20:57:27';
+
+    // Variant A: user exact message (with dot after date)
+    const acbWithDot = parseBankNotification({
+      sender: 'Thông báo điện thoại',
+      text: 'ACB: TK 26420041(VND) + 360,000 luc 20:57 08/12/2026. So du 43,914,325. GD: 160925989257 0377733251 AUTO8B3A8C4886 GD 6342BIDVELQ4BYZI 081226-20:57:27',
+    });
+    expect(acbWithDot.is_transaction).toBe(true);
+    expect(acbWithDot.bank_code).toBe('ACB');
+    expect(acbWithDot.account_number).toBe('26420041');
+    expect(acbWithDot.amount).toBe(360000);
+    expect(acbWithDot.transaction_type).toBe('credit');
+    expect(acbWithDot.balance_after).toBe(43914325);
+    expect(acbWithDot.transaction_date).toBe('2026-12-08T20:57:27+07:00');
+    expect(acbWithDot.description).toBe(expectedDesc);
+    expect(acbWithDot.reference_code).toBe('6342BIDVELQ4BYZI');
+    expect(acbWithDot.order_id).toBe('AUTO8B3A8C4886');
+    expect(acbWithDot.sender_name).toBeNull();
+
+    // Variant B: screenshot notification (NO period after 08/12/2026)
+    const acbNoDotAfterDate = parseBankNotification({
+      sender: 'Thông báo điện thoại',
+      text: 'ACB: TK 26420041(VND) + 360,000 luc 20:57 08/12/2026 So du 43,914,325. GD: 160925989257 0377733251 AUTO8B3A8C4886 GD 6342BIDVELQ4BYZI 081226-20:57:27',
+    });
+    expect(acbNoDotAfterDate.is_transaction).toBe(true);
+    expect(acbNoDotAfterDate.bank_code).toBe('ACB');
+    expect(acbNoDotAfterDate.account_number).toBe('26420041');
+    expect(acbNoDotAfterDate.amount).toBe(360000);
+    expect(acbNoDotAfterDate.transaction_type).toBe('credit');
+    expect(acbNoDotAfterDate.balance_after).toBe(43914325);
+    expect(acbNoDotAfterDate.transaction_date).toBe('2026-12-08T20:57:27+07:00');
+    expect(acbNoDotAfterDate.description).toBe(expectedDesc);
+    expect(acbNoDotAfterDate.reference_code).toBe('6342BIDVELQ4BYZI');
+    expect(acbNoDotAfterDate.order_id).toBe('AUTO8B3A8C4886');
+    expect(acbNoDotAfterDate.sender_name).toBeNull();
+
+    // Variant C: no period after date AND no period before GD: AND "VND" inside GD description
+    const acbNoDotBeforeGd = parseBankNotification({
+      sender: 'Thông báo điện thoại',
+      text: 'ACB: TK 26420041(VND) + 360,000 luc 20:57 08/12/2026 So du 43,914,325 GD: 160925989257 THANH TOAN 360000 VND AUTO8B3A8C4886',
+    });
+    expect(acbNoDotBeforeGd.is_transaction).toBe(true);
+    expect(acbNoDotBeforeGd.bank_code).toBe('ACB');
+    expect(acbNoDotBeforeGd.amount).toBe(360000);
+    expect(acbNoDotBeforeGd.balance_after).toBe(43914325);
+    expect(acbNoDotBeforeGd.transaction_date).toBe('2026-12-08T20:57:00+07:00');
+    expect(acbNoDotBeforeGd.description).toBe('160925989257 THANH TOAN 360000 VND AUTO8B3A8C4886');
+    expect(acbNoDotBeforeGd.order_id).toBe('AUTO8B3A8C4886');
+    expect(acbNoDotBeforeGd.sender_name).toBeNull();
+
+    // Variant D: MacroDroid multiline title before ACB: TK ... (without (VND))
+    const acbMacroDroid = parseBankNotification({
+      sender: 'MacroDroid',
+      text: `Thông báo biến động số dư\nACB: TK 26420041 + 360,000 luc 20:57 08/12/2026. So du 43,914,325. GD: ${expectedDesc}`,
+    });
+    expect(acbMacroDroid.is_transaction).toBe(true);
+    expect(acbMacroDroid.bank_code).toBe('ACB');
+    expect(acbMacroDroid.amount).toBe(360000);
+    expect(acbMacroDroid.account_number).toBe('26420041');
+    expect(acbMacroDroid.order_id).toBe('AUTO8B3A8C4886');
+    expect(acbMacroDroid.reference_code).toBe('6342BIDVELQ4BYZI');
+    expect(acbMacroDroid.sender_name).toBeNull();
+
+    // Generic parser defense-in-depth (no ACB anywhere)
+    const genericNoAcb = parseBankNotification({
+      sender: 'Thông báo điện thoại',
+      text: 'TK 26420041 + 360,000 luc 20:57 08/12/2026 So du 43,914,325. GD: 160925989257 0377733251 AUTO8B3A8C4886',
+    });
+    expect(genericNoAcb.is_transaction).toBe(true);
+    expect(genericNoAcb.amount).toBe(360000);
+    expect(genericNoAcb.balance_after).toBe(43914325);
+    expect(genericNoAcb.order_id).toBe('AUTO8B3A8C4886');
+    expect(extractOrderId(expectedDesc)).toBe('AUTO8B3A8C4886');
   });
 });

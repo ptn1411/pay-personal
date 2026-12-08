@@ -267,7 +267,7 @@ export function extractOrderId(
   // Narrow to ND / Nội dung / Mô tả clause if present, then strip interbank wrappers
   const rawClean = normalizePushNotificationText(stripNoiseForBankParsing(text));
   const ndMatch = rawClean.match(
-    /(?:\bND\b|\bNoiDung\b|ma don|don hang|m[oô]\s*t[aả]|description|l[oờ]i\s*nh[aắ]n|loi\s*nhan|n[oộ]i dung(?: giao d[iị]ch)?|noi dung(?: giao dich)?|\.\s*GD)[:\s\t-]+([^\n\r|]+)/i,
+    /(?:(?:\bND\b|\bNoiDung\b|ma don|don hang|m[oô]\s*t[aả]|description|l[oờ]i\s*nh[aắ]n|loi\s*nhan|n[oộ]i dung(?: giao d[iị]ch)?|noi dung(?: giao dich)?)[:\s\t-]+|(?:\.\s*|(?:[0-9]|VND|vnd|đ|Đ|₫)\s+)GD\s*:\s*)([^\n\r|]+)/i,
   );
   const candidateSource = ndMatch ? ndMatch[1].trim() : rawClean;
   const cleaned = stripInterbankWrapperNoise(candidateSource);
@@ -492,7 +492,7 @@ function parseAcbEmail(
   // ACB SMS / App Push format:
   // "ACB: TK 10203040(VND) + 250,000 luc 09:15 03/12/2026. So du 15,250,000. GD: ..."
   const smsHeaderMatch = cleanText.match(
-    /(?:^|\bACB\s*:\s*)TK\s+([0-9xX*]{6,19})(?:\s*\(([A-Za-z]{3})\))?\s*([+-]\s*[0-9][0-9.,]*)\s*(?:VND|vnd|đ|Đ|₫)?(?:\s+(?:luc|lúc)\s+([^\r\n.]+))?/i,
+    /\bTK\s+([0-9xX*]{6,19})(?:\s*\(([A-Za-z]{3})\))?\s*([+-]\s*[0-9][0-9.,]*)\s*(?:VND|vnd|đ|Đ|₫)?(?:\s+(?:luc|lúc)\s+(\d{1,2}:\d{2}(?::\d{2})?[,\s]+\d{1,2}[/-]\d{1,2}[/-]\d{2,4}|\d{1,2}[/-]\d{1,2}[/-]\d{2,4}[,\s]+\d{1,2}:\d{2}(?::\d{2})?|[^\r\n.]+))?/i,
   );
   if (smsHeaderMatch) {
     if (!res.account_number) res.account_number = smsHeaderMatch[1].trim();
@@ -520,7 +520,7 @@ function parseAcbEmail(
   if (!res.description) {
     const m =
       cleanText.match(/(?:n[oộ]i dung giao d[iị]ch|content)[^\n\r:]{0,10}[:\t]([^\n\r]+)/i) ||
-      cleanText.match(/(?:\.\s*|\n)GD\s*:\s*(?![+-]\s*\d)([^\n\r]+)/i);
+      cleanText.match(/(?:\.\s*|\n|(?:[0-9]|VND|vnd|đ|Đ|₫)\s+)GD\s*:\s*(?![+-]\s*\d)([^\n\r]+)/i);
     if (m) res.description = m[1].replace(/\s*\.\s*$/, '').trim();
   }
 
@@ -552,8 +552,13 @@ function parseAcbEmail(
   }
 
   if (res.description) {
-    const senderMatch = res.description.match(/^([A-Z0-9\s]{3,60}?)\s+(?:CHUYEN TIEN|CHUYEN KHOAN|CK|THANH TOAN|GD)\b/i);
-    if (senderMatch && !/^(ACB|MB|VCB|TCB|TPB|VPB|BIDV|TIMO|NGAN HANG)$/i.test(senderMatch[1].trim())) {
+    const senderMatch = res.description.match(/^([A-Z\s]{3,60}?)\s+(?:CHUYEN TIEN|CHUYEN KHOAN|CK|THANH TOAN|GD)\b/i);
+    if (
+      senderMatch &&
+      !/^(?:ACB|MB|VCB|TCB|TPB|VPB|BIDV|TIMO|NGAN HANG|CHUYEN TIEN|CHUYEN KHOAN|THANH TOAN|NAP TIEN|RUT TIEN|HOA DON|DON HANG|MUA HANG|GUI TIEN|NHAN TIEN)$/i.test(
+        senderMatch[1].trim(),
+      )
+    ) {
       res.sender_name = senderMatch[1].replace(/,\s*$/, '').trim();
     }
   }
@@ -787,8 +792,9 @@ function parseGenericBankContent(
   if (!rawAmount) {
     const hasUnsignedTxContext = UNSIGNED_TX_CONTEXT_RE.test(strippedFoldedClean);
     const preDescRaw =
-      clean.split(/(?:\|ND|\bND|N[oộ]i\s+dung|Noi\s+dung|L[oờ]i\s+nh[aắ]n|Loi\s+nhan|M[oô]\s+t[aả]|\.\s*GD)\s*:/i)[0] ||
-      clean;
+      clean.split(
+        /(?:\|ND|\bND|N[oộ]i\s+dung|Noi\s+dung|L[oờ]i\s+nh[aắ]n|Loi\s+nhan|M[oô]\s+t[aả]|(?:\.\s*|(?:[0-9]|VND|vnd|đ|Đ|₫)\s+)GD)\s*:/i,
+      )[0] || clean;
     const matchAmountIn = (probe: string): string | null => {
       const hit =
         // 1. Explicit labeled or verb-anchored transaction amount (require sign for bare GD: so description tokens starting with digits cannot hijack)
@@ -946,7 +952,8 @@ export function parseBankEmail(input: {
     headerProbe.includes('acb.com.vn') ||
     /\bacb\b/.test(headerProbe) ||
     bodyProbe.includes('acb trân trọng thông báo') ||
-    /^\s*acb\s*:/.test(bodyProbe) ||
+    /(?:^|[\r\n])\s*acb\s*:/.test(bodyProbe) ||
+    /\bacb\s*:\s*tk\b/.test(bodyProbe) ||
     /\btk\s+[0-9x*]{6,19}\s*\(vnd\)\s*[+-]/.test(bodyProbe)
   ) {
     const acbRes = parseAcbEmail(html, text, input.customPrefixes);

@@ -676,7 +676,7 @@ pub fn extract_order_id(
     static ND_RE: OnceLock<Regex> = OnceLock::new();
     let nd_re = ND_RE.get_or_init(|| {
         Regex::new(
-            r"(?i)(?:\bND\b|\bNoiDung\b|ma don|don hang|m[oô]\s*t[aả]|description|l[oờ]i\s*nh[aắ]n|loi\s*nhan|n[oộ]i dung(?: giao d[iị]ch)?|noi dung(?: giao dich)?|\.\s*GD)[:\s\t-]+([^\n\r|]+)",
+            r"(?i)(?:(?:\bND\b|\bNoiDung\b|ma don|don hang|m[oô]\s*t[aả]|description|l[oờ]i\s*nh[aắ]n|loi\s*nhan|n[oộ]i dung(?: giao d[iị]ch)?|noi dung(?: giao dich)?)[:\s\t-]+|(?:\.\s*|(?:[0-9]|VND|vnd|đ|Đ|₫)\s+)GD\s*:\s*)([^\n\r|]+)",
         )
         .unwrap()
     });

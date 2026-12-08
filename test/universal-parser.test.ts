@@ -654,4 +654,33 @@ describe('Universal Notification Parser HTTP API & Pipeline Integration', () => 
     });
     expect(sameOriginPut.status).toBe(200);
   });
+
+  it('ACB preset matches both with-dot and no-dot notifications after date and balance', () => {
+    const acbPreset = UNIVERSAL_PARSER_PRESETS.find((p) => p.bank_code === 'ACB')!;
+    const acbRule = sanitizeUniversalParserRuleInput(acbPreset, null, 'owner_acb').rule!;
+    const cfg: UniversalParserConfig = {
+      ...DEFAULT_UNIVERSAL_PARSER_CONFIG,
+      rules: [acbRule],
+      builtin_fallback_enabled: false,
+    };
+
+    for (const payload of [
+      'ACB: TK 26420041(VND) + 360,000 luc 20:57 08/12/2026. So du 43,914,325. GD: 160925989257 0377733251 AUTO8B3A8C4886 GD 6342BIDVELQ4BYZI 081226-20:57:27',
+      'ACB: TK 26420041(VND) + 360,000 luc 20:57 08/12/2026 So du 43,914,325. GD: 160925989257 0377733251 AUTO8B3A8C4886 GD 6342BIDVELQ4BYZI 081226-20:57:27',
+      'ACB: TK 26420041(VND) + 360,000 luc 20:57 08/12/2026 So du 43,914,325 GD: 160925989257 0377733251 AUTO8B3A8C4886 GD 6342BIDVELQ4BYZI 081226-20:57:27',
+    ]) {
+      const res = runUniversalParserEngine({
+        payload,
+        source: 'android_notification',
+        ownerId: 'owner_acb',
+        config: cfg,
+        extractOrderFn: (t) => extractOrderId(t),
+      });
+      expect(res.matched).toBe(true);
+      expect(res.normalized.amount).toBe(360000);
+      expect(res.normalized.balance).toBe(43914325);
+      expect(res.normalized.account).toBe('26420041');
+      expect(res.order_id).toBe('AUTO8B3A8C4886');
+    }
+  });
 });

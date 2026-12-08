@@ -1814,7 +1814,7 @@ pub fn universal_parser_presets_json() -> Value {
             "version": 1,
             "name": "ACB SMS / App TK(VND) Regex chuẩn",
             "mode": "regex",
-            "regex_pattern": "ACB:\\s*TK\\s+(?<account>[0-9xX*]{6,19})(?:\\((?<currency>[A-Z]{3})\\))?\\s*(?<amount>[+-]\\s*[0-9.,]+)\\s*luc\\s+(?<occurredAt>[0-9:]+\\s+[0-9/]+)\\.\\s*So\\s+du\\s+(?<balance>[0-9.,]+)\\.\\s*GD:\\s*(?<description>[^\\r\\n]+)",
+            "regex_pattern": "ACB:\\s*TK\\s+(?<account>[0-9xX*]{6,19})(?:\\((?<currency>[A-Z]{3})\\))?\\s*(?<amount>[+-]\\s*[0-9.,]+)\\s*(?:luc|lúc)\\s+(?<occurredAt>[0-9:]+\\s+[0-9/]+)\\.?\\s*So\\s+du\\s+(?<balance>[0-9.,]+)\\.?\\s*GD:\\s*(?<description>[^\\r\\n]+)",
             "template_pattern": "ACB: TK {account}({currency}) {amount} luc {occurredAt}. So du {balance}. GD: {description}",
             "builder_fields": [],
             "field_mappings": {},

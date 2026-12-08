@@ -390,6 +390,7 @@ fn acb_sms_tk_vnd_and_digits_after_gd_variants() {
     );
     assert_eq!(m2.reference_code.as_deref(), Some("1122IBT9xYZ000AB"));
     assert_eq!(m2.order_id.as_deref(), Some("AUTO9F8E7D6C5B"));
+    assert_eq!(m2.sender_name, None);
 
     let adv_digits = parse_bank_notification(
         "Kiểm tra trực tiếp",
@@ -421,4 +422,112 @@ fn acb_sms_tk_vnd_and_digits_after_gd_variants() {
     assert!(adv_debit.is_transaction);
     assert_eq!(adv_debit.transaction_type, TransactionDirection::Debit);
     assert_eq!(adv_debit.amount, 150_000);
+}
+
+#[test]
+fn acb_real_world_tk_vnd_variants_without_false_sender_or_gd_hijack() {
+    let expected_desc =
+        "160925989257 0377733251 AUTO8B3A8C4886 GD 6342BIDVELQ4BYZI 081226-20:57:27";
+
+    // Variant A: with period after date
+    let with_dot = parse_bank_notification(
+        "Thông báo điện thoại",
+        None,
+        "ACB: TK 26420041(VND) + 360,000 luc 20:57 08/12/2026. So du 43,914,325. GD: 160925989257 0377733251 AUTO8B3A8C4886 GD 6342BIDVELQ4BYZI 081226-20:57:27",
+        None,
+    );
+    assert!(with_dot.is_transaction);
+    assert_eq!(with_dot.bank_code, "ACB");
+    assert_eq!(with_dot.account_number.as_deref(), Some("26420041"));
+    assert_eq!(with_dot.amount, 360_000);
+    assert_eq!(with_dot.transaction_type, TransactionDirection::Credit);
+    assert_eq!(with_dot.balance_after, Some(43_914_325));
+    assert_eq!(
+        with_dot.transaction_date.as_deref(),
+        Some("2026-12-08T20:57:27+07:00")
+    );
+    assert_eq!(with_dot.description.as_deref(), Some(expected_desc));
+    assert_eq!(with_dot.reference_code.as_deref(), Some("6342BIDVELQ4BYZI"));
+    assert_eq!(with_dot.order_id.as_deref(), Some("AUTO8B3A8C4886"));
+    assert_eq!(with_dot.sender_name, None);
+
+    // Variant B: screenshot notification (NO period after 08/12/2026)
+    let no_dot_after_date = parse_bank_notification(
+        "Thông báo điện thoại",
+        None,
+        "ACB: TK 26420041(VND) + 360,000 luc 20:57 08/12/2026 So du 43,914,325. GD: 160925989257 0377733251 AUTO8B3A8C4886 GD 6342BIDVELQ4BYZI 081226-20:57:27",
+        None,
+    );
+    assert!(no_dot_after_date.is_transaction);
+    assert_eq!(no_dot_after_date.bank_code, "ACB");
+    assert_eq!(no_dot_after_date.account_number.as_deref(), Some("26420041"));
+    assert_eq!(no_dot_after_date.amount, 360_000);
+    assert_eq!(no_dot_after_date.transaction_type, TransactionDirection::Credit);
+    assert_eq!(no_dot_after_date.balance_after, Some(43_914_325));
+    assert_eq!(
+        no_dot_after_date.transaction_date.as_deref(),
+        Some("2026-12-08T20:57:27+07:00")
+    );
+    assert_eq!(no_dot_after_date.description.as_deref(), Some(expected_desc));
+    assert_eq!(
+        no_dot_after_date.reference_code.as_deref(),
+        Some("6342BIDVELQ4BYZI")
+    );
+    assert_eq!(no_dot_after_date.order_id.as_deref(), Some("AUTO8B3A8C4886"));
+    assert_eq!(no_dot_after_date.sender_name, None);
+
+    // Variant C: no period after date AND no period before GD: AND "VND" inside GD description
+    let no_dot_before_gd = parse_bank_notification(
+        "Thông báo điện thoại",
+        None,
+        "ACB: TK 26420041(VND) + 360,000 luc 20:57 08/12/2026 So du 43,914,325 GD: 160925989257 THANH TOAN 360000 VND AUTO8B3A8C4886",
+        None,
+    );
+    assert!(no_dot_before_gd.is_transaction);
+    assert_eq!(no_dot_before_gd.bank_code, "ACB");
+    assert_eq!(no_dot_before_gd.amount, 360_000);
+    assert_eq!(no_dot_before_gd.balance_after, Some(43_914_325));
+    assert_eq!(
+        no_dot_before_gd.transaction_date.as_deref(),
+        Some("2026-12-08T20:57:00+07:00")
+    );
+    assert_eq!(
+        no_dot_before_gd.description.as_deref(),
+        Some("160925989257 THANH TOAN 360000 VND AUTO8B3A8C4886")
+    );
+    assert_eq!(no_dot_before_gd.order_id.as_deref(), Some("AUTO8B3A8C4886"));
+    assert_eq!(no_dot_before_gd.sender_name, None);
+
+    // Variant D: MacroDroid multiline title before ACB: TK ... (without (VND))
+    let macrodroid = parse_bank_notification(
+        "MacroDroid",
+        None,
+        &format!(
+            "Thông báo biến động số dư\nACB: TK 26420041 + 360,000 luc 20:57 08/12/2026. So du 43,914,325. GD: {expected_desc}"
+        ),
+        None,
+    );
+    assert!(macrodroid.is_transaction);
+    assert_eq!(macrodroid.bank_code, "ACB");
+    assert_eq!(macrodroid.amount, 360_000);
+    assert_eq!(macrodroid.account_number.as_deref(), Some("26420041"));
+    assert_eq!(macrodroid.order_id.as_deref(), Some("AUTO8B3A8C4886"));
+    assert_eq!(macrodroid.reference_code.as_deref(), Some("6342BIDVELQ4BYZI"));
+    assert_eq!(macrodroid.sender_name, None);
+
+    // Generic parser defense-in-depth (no ACB anywhere)
+    let generic_no_acb = parse_bank_notification(
+        "Thông báo điện thoại",
+        None,
+        "TK 26420041 + 360,000 luc 20:57 08/12/2026 So du 43,914,325. GD: 160925989257 0377733251 AUTO8B3A8C4886",
+        None,
+    );
+    assert!(generic_no_acb.is_transaction);
+    assert_eq!(generic_no_acb.amount, 360_000);
+    assert_eq!(generic_no_acb.balance_after, Some(43_914_325));
+    assert_eq!(generic_no_acb.order_id.as_deref(), Some("AUTO8B3A8C4886"));
+    assert_eq!(
+        pay_core::parser::extract_order_id(Some(expected_desc), &[], None).as_deref(),
+        Some("AUTO8B3A8C4886")
+    );
 }

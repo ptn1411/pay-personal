@@ -331,7 +331,7 @@ pub fn parse_acb_email(
     let sms_hdr_caps = SMS_HDR_RE
         .get_or_init(|| {
             Regex::new(
-                r"(?i)(?:^|\bACB\s*:\s*)TK\s+([0-9xX*]{6,19})(?:\s*\(([A-Za-z]{3})\))?\s*([+-]\s*[0-9][0-9.,]*)\s*(?:VND|vnd|đ|Đ|₫)?(?:\s+(?:luc|lúc)\s+([^\r\n.]+))?",
+                r"(?i)\bTK\s+([0-9xX*]{6,19})(?:\s*\(([A-Za-z]{3})\))?\s*([+-]\s*[0-9][0-9.,]*)\s*(?:VND|vnd|đ|Đ|₫)?(?:\s+(?:luc|lúc)\s+(\d{1,2}:\d{2}(?::\d{2})?[,\s]+\d{1,2}[/-]\d{1,2}[/-]\d{2,4}|\d{1,2}[/-]\d{1,2}[/-]\d{2,4}[,\s]+\d{1,2}:\d{2}(?::\d{2})?|[^\r\n.]+))?",
             )
             .unwrap()
         })
@@ -406,19 +406,22 @@ pub fn parse_acb_email(
             .map(|c| c[1].to_string())
             .or_else(|| {
                 RE_SMS_GD
-                    .get_or_init(|| Regex::new(r"(?i)(?:\.\s*|\n)GD\s*:\s*([^\n\r]+)").unwrap())
+                    .get_or_init(|| {
+                        Regex::new(
+                            r"(?i)(?:\.\s*|\n|(?:[0-9]|VND|vnd|đ|Đ|₫)\s+)GD\s*:\s*([^\n\r]+)",
+                        )
+                        .unwrap()
+                    })
                     .captures(&clean_text)
                     .and_then(|c| {
                         let s = c[1].trim_start();
-                        let starts_signed_amt = s.starts_with('+')
-                            || s.starts_with('-')
-                            || s.as_bytes()
-                                .first()
-                                .is_some_and(|b| b.is_ascii_digit())
-                                && s.contains("VND");
                         let signed_num = (s.starts_with('+') || s.starts_with('-'))
-                            && s[1..].trim_start().as_bytes().first().is_some_and(|b| b.is_ascii_digit());
-                        if signed_num || starts_signed_amt {
+                            && s[1..]
+                                .trim_start()
+                                .as_bytes()
+                                .first()
+                                .is_some_and(|b| b.is_ascii_digit());
+                        if signed_num {
                             None
                         } else {
                             Some(c[1].to_string())
@@ -498,7 +501,7 @@ pub fn parse_acb_email(
         if let Some(c) = SENDER_RE
             .get_or_init(|| {
                 Regex::new(
-                    r"(?i)^([A-Z0-9\s]{3,60}?)\s+(?:CHUYEN TIEN|CHUYEN KHOAN|CK|THANH TOAN|GD)\b",
+                    r"(?i)^([A-Z\s]{3,60}?)\s+(?:CHUYEN TIEN|CHUYEN KHOAN|CK|THANH TOAN|GD)\b",
                 )
                 .unwrap()
             })
@@ -507,7 +510,7 @@ pub fn parse_acb_email(
             let name = c[1].trim_end_matches([',', ' ']).trim();
             if !BANK_WORD_RE
                 .get_or_init(|| {
-                    Regex::new(r"(?i)^(?:ACB|MB|VCB|TCB|TPB|VPB|BIDV|TIMO|NGAN HANG)$").unwrap()
+                    Regex::new(r"(?i)^(?:ACB|MB|VCB|TCB|TPB|VPB|BIDV|TIMO|NGAN HANG|CHUYEN TIEN|CHUYEN KHOAN|THANH TOAN|NAP TIEN|RUT TIEN|HOA DON|DON HANG|MUA HANG|GUI TIEN|NHAN TIEN)$").unwrap()
                 })
                 .is_match(name)
             {
@@ -837,7 +840,7 @@ pub fn parse_generic_bank_content(
         let pre_desc_raw = AMT_PRE_SPLIT_RE
             .get_or_init(|| {
                 Regex::new(
-                    r"(?i)(?:\|ND|\bND|N[oộ]i\s+dung|Noi\s+dung|L[oờ]i\s+nh[aắ]n|Loi\s+nhan|M[oô]\s+t[aả]|\.\s*GD)\s*:",
+                    r"(?i)(?:\|ND|\bND|N[oộ]i\s+dung|Noi\s+dung|L[oờ]i\s+nh[aắ]n|Loi\s+nhan|M[oô]\s+t[aả]|(?:\.\s*|(?:[0-9]|VND|vnd|đ|Đ|₫)\s+)GD)\s*:",
                 )
                 .unwrap()
             })
