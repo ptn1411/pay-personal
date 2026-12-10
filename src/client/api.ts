@@ -6,31 +6,39 @@ import type {
   AiGeneratedRuleOutcome,
   AiProviderMode,
   AiTestMode,
+  NotificationPipelineStages,
+  ParserAiStatus,
+  UniversalParsedTransaction,
   AppSettings,
   BankAccountRecord,
+  KnownAccountOption,
   CatalogFieldMapping,
   CatalogItem,
+  CreateDebtInput,
+  CreateDebtPaymentInput,
   DashboardSummary,
+  DebtRecord,
+  DebtSummary,
+  UpdateDebtInput,
   EdgeCapabilities,
   HalftonePreset,
   InboundEventRecord,
   McpOauthClientRecord,
   McpOauthSessionRecord,
   McpToolGroupId,
-  NotificationPipelineStages,
   OrderLineItem,
   ParsedTransactionResult,
-  ParserAiStatus,
   PaymentLinkRecord,
   PublicLegalInfo,
   PublicPaymentCheckout,
   ReceiptVerificationResult,
+  ReportExcludeRule,
   ScannedMenuResult,
   SystemDiagnosticsSnapshot,
   SystemVersionStatus,
   TransactionRecord,
+  TransactionTagRecord,
   UpdateTransactionInput,
-  UniversalParsedTransaction,
   UniversalParserConfig,
   UniversalParserEngineResult,
   UniversalParserRule,
@@ -67,27 +75,86 @@ export function setOnUnauthorized(cb: (() => void) | null) {
   onUnauthorizedCallback = cb;
 }
 
+function isTransientNetworkError(err: unknown): boolean {
+  if (err instanceof DOMException && err.name === 'AbortError') return false;
+  if (!(err instanceof Error)) return true;
+  const msg = err.message.toLowerCase();
+  return (
+    err.name === 'TypeError' ||
+    msg.includes('failed to fetch') ||
+    msg.includes('networkerror') ||
+    msg.includes('load failed') ||
+    msg.includes('network request failed')
+  );
+}
+
+async function fetchWithRetry(path: string, init?: RequestInit): Promise<Response> {
+  const method = (init?.method || 'GET').toUpperCase();
+  const canRetry = method === 'GET' || method === 'HEAD';
+  const maxAttempts = canRetry ? 3 : 1;
+  let lastErr: unknown;
+
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    if (init?.signal?.aborted) {
+      throw new DOMException('Aborted', 'AbortError');
+    }
+    let timeoutId: ReturnType<typeof setTimeout> | undefined;
+    let controller: AbortController | undefined;
+    let signal = init?.signal;
+    if (!signal && typeof AbortController !== 'undefined') {
+      controller = new AbortController();
+      signal = controller.signal;
+      timeoutId = setTimeout(() => controller?.abort(), 15_000);
+    }
+    try {
+      const res = await fetch(path, {
+        credentials: 'same-origin',
+        ...init,
+        signal,
+        headers: {
+          ...(init?.body && !(init.body instanceof ArrayBuffer) && !(init.body instanceof Blob)
+            ? { 'Content-Type': 'application/json' }
+            : {}),
+          ...(init?.headers || {}),
+        },
+      });
+      if (timeoutId) clearTimeout(timeoutId);
+      if (canRetry && res.status >= 502 && res.status <= 504 && attempt < maxAttempts - 1) {
+        await new Promise((r) => setTimeout(r, attempt === 0 ? 300 : 800));
+        continue;
+      }
+      return res;
+    } catch (err) {
+      if (timeoutId) clearTimeout(timeoutId);
+      lastErr = err;
+      const timedOut = controller?.signal.aborted && !init?.signal?.aborted;
+      const retryable = (timedOut || isTransientNetworkError(err)) && attempt < maxAttempts - 1;
+      if (retryable) {
+        await new Promise((r) => setTimeout(r, attempt === 0 ? 300 : 800));
+        continue;
+      }
+      throw err;
+    }
+  }
+  throw lastErr;
+}
+
 async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
   const isDiagnostics = path.startsWith('/api/system/diagnostics');
   let res: Response;
   try {
-    res = await fetch(path, {
-      credentials: 'same-origin',
-      ...init,
-      headers: {
-        ...(init?.body && !(init.body instanceof ArrayBuffer) && !(init.body instanceof Blob)
-          ? { 'Content-Type': 'application/json' }
-          : {}),
-        ...(init?.headers || {}),
-      },
-    });
+    res = await fetchWithRetry(path, init);
   } catch (err) {
-    if (!(err instanceof DOMException && err.name === 'AbortError') && !isDiagnostics) {
+    const isCallerAbort = err instanceof DOMException && err.name === 'AbortError' && init?.signal?.aborted;
+    if (!isCallerAbort && !isDiagnostics) {
       recordClientError({
         kind: 'network',
         source: path,
         message: err instanceof Error ? err.message : 'Network request failed',
       });
+    }
+    if (!isCallerAbort && isTransientNetworkError(err)) {
+      throw new Error('Mất kết nối mạng tạm thời, vui lòng thử lại');
     }
     throw err;
   }
@@ -184,6 +251,22 @@ export const api = {
     );
   },
 
+  createTransaction: (payload: {
+    transaction_type: 'credit' | 'debit';
+    amount: number;
+    bank_code?: string;
+    bank_name?: string;
+    account_number?: string | null;
+    description?: string;
+    transaction_date?: string;
+    sender_name?: string | null;
+    exclude_from_report?: boolean;
+  }) =>
+    requestJson<{ ok: boolean; data: TransactionRecord }>('/api/transactions', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
   getTransaction: (id: number) =>
     requestJson<{ data: TransactionRecord }>(`/api/transactions/${id}`),
 
@@ -191,6 +274,30 @@ export const api = {
     requestJson<{ ok: boolean; data: TransactionRecord }>(`/api/transactions/${id}`, {
       method: 'PATCH',
       body: JSON.stringify(payload),
+    }),
+
+  listTransactionTags: () =>
+    requestJson<{ data: TransactionTagRecord[] }>('/api/transaction-tags'),
+
+  createTransactionTag: (payload: { name: string; color?: string }) =>
+    requestJson<{ data: TransactionTagRecord }>('/api/transaction-tags', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  deleteTransactionTag: (id: number) =>
+    requestJson<{ ok: boolean }>(`/api/transaction-tags/${id}`, { method: 'DELETE' }),
+
+  setTransactionTags: (txId: number, tagIds: number[]) =>
+    requestJson<{ ok: boolean; data: TransactionTagRecord[] }>(`/api/transactions/${txId}/tags`, {
+      method: 'PUT',
+      body: JSON.stringify({ tag_ids: tagIds }),
+    }),
+
+  bulkTagTransactions: (ids: number[], tagId: number, action: 'add' | 'remove' = 'add') =>
+    requestJson<{ ok: boolean; updated: number }>('/api/transactions/bulk-tag', {
+      method: 'POST',
+      body: JSON.stringify({ ids, tag_id: tagId, action }),
     }),
 
   deleteTransaction: (id: number) =>
@@ -203,7 +310,11 @@ export const api = {
     }),
 
   retryTransactionWebhook: (id: number) =>
-    requestJson<{ ok: boolean; data: TransactionRecord }>(`/api/transactions/${id}/retry`, {
+    requestJson<{
+      ok: boolean;
+      data: TransactionRecord;
+      telegram?: { ok: boolean; skipped?: boolean; description?: string };
+    }>(`/api/transactions/${id}/retry`, {
       method: 'POST',
     }),
 
@@ -228,18 +339,75 @@ export const api = {
   },
 
   listInboundEvents: (
-    params: { channel?: string; status?: string; limit?: number; view?: 'summary' | 'full' } = {},
+    params: {
+      channel?: string;
+      status?: string;
+      box?: 'inbox' | 'spam';
+      q?: string;
+      limit?: number;
+      offset?: number;
+      view?: 'summary' | 'full';
+    } = {},
   ) => {
     const qs = new URLSearchParams();
     if (params.channel) qs.set('channel', params.channel);
     if (params.status) qs.set('status', params.status);
+    if (params.box) qs.set('box', params.box);
+    if (params.q) qs.set('q', params.q);
     if (params.limit) qs.set('limit', String(params.limit));
+    if (params.offset) qs.set('offset', String(params.offset));
     if (params.view) qs.set('view', params.view);
     return requestJson<{ data: InboundEventRecord[] }>(`/api/inbound-events?${qs.toString()}`);
   },
 
   getInboundEvent: (id: number) =>
-    requestJson<{ data: InboundEventRecord; mail: StoredMail | null }>(`/api/inbound-events/${id}`),
+    requestJson<{ data: InboundEventRecord; mail: StoredMail | null; webhook_payload?: string | null }>(
+      `/api/inbound-events/${id}`,
+    ),
+
+  deleteInboundEvent: (id: number, deleteTransaction = false) =>
+    requestJson<{ ok: boolean; deleted_transactions?: number }>(
+      `/api/inbound-events/${id}${deleteTransaction ? '?delete_transaction=1' : ''}`,
+      { method: 'DELETE' },
+    ),
+
+  bulkDeleteInboundEvents: (payload: {
+    ids?: number[];
+    channel?: string;
+    status?: string;
+    all?: boolean;
+    delete_transaction?: boolean;
+  }) =>
+    requestJson<{ ok: boolean; deleted: number; deleted_transactions?: number }>('/api/inbound-events/bulk-delete', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  bulkReparseInboundEvents: (ids: number[]) =>
+    requestJson<{
+      ok: boolean;
+      total: number;
+      processed: number;
+      skipped: number;
+      duplicate: number;
+      already_linked: number;
+      failed: number;
+    }>('/api/inbound-events/bulk-reparse', {
+      method: 'POST',
+      body: JSON.stringify({ ids }),
+    }),
+
+  markInboundEventSpam: (id: number) =>
+    requestJson<{ ok: boolean }>(`/api/inbound-events/${id}/mark-spam`, { method: 'POST' }),
+
+  reparseInboundEvent: (id: number) =>
+    requestJson<{
+      ok: boolean;
+      status: string;
+      message: string;
+      used_ai: boolean;
+      transaction?: TransactionRecord | null;
+    }>(`/api/inbound-events/${id}/reparse`, { method: 'POST' }),
 
   dismissInboundEvent: (id: number) =>
     requestJson<{ ok: boolean }>(`/api/inbound-events/${id}/dismiss`, { method: 'POST' }),
@@ -332,6 +500,8 @@ export const api = {
       },
     ),
 
+  listKnownAccounts: () => requestJson<{ data: KnownAccountOption[] }>('/api/known-accounts'),
+
   listBankAccounts: () => requestJson<{ data: BankAccountRecord[] }>('/api/bank-accounts'),
 
   createBankAccount: (payload: {
@@ -339,10 +509,24 @@ export const api = {
     account_number: string;
     account_holder: string;
     default_prefix?: string;
+    aliases?: string[] | string;
     is_default?: boolean;
   }) =>
     requestJson<{ data: BankAccountRecord[] }>('/api/bank-accounts', {
       method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  updateBankAccount: (
+    id: number,
+    payload: {
+      aliases?: string[] | string;
+      account_holder?: string;
+      default_prefix?: string;
+    },
+  ) =>
+    requestJson<{ data: BankAccountRecord[] }>(`/api/bank-accounts/${id}`, {
+      method: 'PUT',
       body: JSON.stringify(payload),
     }),
 
@@ -358,6 +542,15 @@ export const api = {
       method: 'PUT',
       body: JSON.stringify(patch),
     }),
+
+  applyReportExcludeRules: (rules?: ReportExcludeRule[]) =>
+    requestJson<{ ok: boolean; data: { matched: number; updated: number } }>(
+      '/api/settings/report-exclude-apply',
+      {
+        method: 'POST',
+        body: JSON.stringify(rules ? { rules } : {}),
+      },
+    ),
 
   rotateKeys: (target: 'api_key' | 'hmac' | 'both' | 'staff_token' | 'mcp_key') =>
     requestJson<{ data: AppSettingsWithOtter }>('/api/settings/rotate-keys', {
@@ -523,6 +716,31 @@ export const api = {
       method: 'POST',
     }),
 
+  getTelegramWebhookInfo: () =>
+    requestJson<{
+      data: {
+        url: string;
+        pending_update_count: number;
+        last_error_date?: number;
+        last_error_message?: string;
+      } | null;
+    }>('/api/telegram/webhook-info'),
+
+  setupTelegramBot: () =>
+    requestJson<{
+      data: {
+        ok: boolean;
+        webhook_url: string;
+        description?: string;
+        info?: {
+          url: string;
+          pending_update_count: number;
+          last_error_date?: number;
+          last_error_message?: string;
+        } | null;
+      };
+    }>('/api/telegram/setup-webhook', { method: 'POST' }),
+
   testAi: (payload?: {
     text?: string;
     sender?: string;
@@ -619,6 +837,55 @@ export const api = {
   sendTestWebPush: () =>
     requestJson<{ data: { sent: number; failed: number; pruned: number } }>('/api/push/test', {
       method: 'POST',
+    }),
+
+  // ── Quản lý Vay / Nợ (Debts & Loans) ───────────────────────────────────────
+  listDebts: (params?: { direction?: string; status?: string; q?: string }) => {
+    const qs = new URLSearchParams();
+    if (params?.direction) qs.set('direction', params.direction);
+    if (params?.status) qs.set('status', params.status);
+    if (params?.q) qs.set('q', params.q);
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return requestJson<{ items: DebtRecord[]; summary: DebtSummary }>(`/api/debts${suffix}`);
+  },
+
+  exportDebtsCsvUrl: (params?: { direction?: string; status?: string; q?: string }) => {
+    const qs = new URLSearchParams();
+    if (params?.direction) qs.set('direction', params.direction);
+    if (params?.status) qs.set('status', params.status);
+    if (params?.q) qs.set('q', params.q);
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return `/api/debts/export.csv${suffix}`;
+  },
+
+  getDebt: (id: number) => requestJson<DebtRecord>(`/api/debts/${id}`),
+
+  createDebt: (payload: CreateDebtInput) =>
+    requestJson<DebtRecord>('/api/debts', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  updateDebt: (id: number, payload: UpdateDebtInput) =>
+    requestJson<DebtRecord>(`/api/debts/${id}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
+
+  deleteDebt: (id: number) =>
+    requestJson<{ ok: boolean; id: number }>(`/api/debts/${id}`, {
+      method: 'DELETE',
+    }),
+
+  addDebtPayment: (debtId: number, payload: CreateDebtPaymentInput) =>
+    requestJson<DebtRecord>(`/api/debts/${debtId}/payments`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  deleteDebtPayment: (debtId: number, paymentId: number) =>
+    requestJson<DebtRecord>(`/api/debts/${debtId}/payments/${paymentId}`, {
+      method: 'DELETE',
     }),
 
   verifyTransferReceipt: (payload: {

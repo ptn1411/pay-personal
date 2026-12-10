@@ -1,12 +1,13 @@
 import type {
   AppSettings,
+  TransactionTagRecord,
   TransactionRecord,
   WebhookDeliveryRecord,
   WebhookRule,
 } from '../shared/types';
 import { formatVND } from '../shared/vietqr';
 import { hmacSha256Hex } from './crypto';
-import { getWebhookById, listWebhooks, mapDeliveryRow } from './db';
+import { getWebhookById, listTransactionTags, listWebhooks, mapDeliveryRow } from './db';
 
 const RETRY_DELAYS_SECONDS = [0, 5, 15, 45, 120, 300, 480, 780] as const;
 const MAX_ATTEMPTS = 8;
@@ -588,18 +589,48 @@ export async function executeDeliveryById(
   return updated ? mapDeliveryRow(updated) : null;
 }
 
+export interface TelegramAlertDispatchResult {
+  ok: boolean;
+  skipped?: boolean;
+  description?: string;
+}
+
+export async function dispatchTelegramAlertForTransaction(
+  db: D1Database,
+  tx: TransactionRecord,
+  settings: AppSettings,
+): Promise<TelegramAlertDispatchResult> {
+  if (!settings.telegram_enabled) {
+    return { ok: true, skipped: true, description: 'Thông báo Telegram đang tắt' };
+  }
+  const targetChatIds = resolveTelegramTargetChatIds(settings, tx);
+  if (!settings.telegram_bot_token?.trim() || targetChatIds.length === 0) {
+    return { ok: false, skipped: true, description: 'Thiếu Bot Token hoặc Chat ID Telegram' };
+  }
+  try {
+    const tags = await listTransactionTags(db).catch(() => [] as TransactionTagRecord[]);
+    const res = await sendTelegramTransactionAlert(settings, tx, tags);
+    if (!res.ok) {
+      console.error('[pay-personal] Telegram alert failed:', res.description || 'Unknown error');
+    }
+    return res;
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : String(err);
+    console.error('[pay-personal] Telegram alert error:', err);
+    return { ok: false, description: msg };
+  }
+}
+
 export async function dispatchWebhooksForTransaction(
   db: D1Database,
   tx: TransactionRecord,
   settings: AppSettings,
   allowLocal = false,
+  options?: { skipTelegram?: boolean },
 ): Promise<number[]> {
-  const telegramPromise =
-    settings.telegram_enabled && settings.telegram_bot_token && settings.telegram_chat_id
-      ? sendTelegramTransactionAlert(settings, tx).catch((err) => {
-          console.error('[pay-personal] Telegram alert error:', err);
-        })
-      : Promise.resolve();
+  const telegramPromise = options?.skipTelegram
+    ? Promise.resolve<TelegramAlertDispatchResult>({ ok: true, skipped: true })
+    : dispatchTelegramAlertForTransaction(db, tx, settings);
 
   const webhookWork = (async (): Promise<number[]> => {
     const rules = await listWebhooks(db, true);
@@ -656,13 +687,17 @@ export async function retryTransactionDeliveries(
   tx: TransactionRecord,
   settings: AppSettings,
   allowLocal = false,
-): Promise<void> {
+): Promise<{ deliveries_retried: number; telegram: TelegramAlertDispatchResult }> {
+  const telegramPromise = dispatchTelegramAlertForTransaction(db, tx, settings);
   const existingFailed = (tx.deliveries || []).filter(
     (d) => d.status !== 'success' && d.error_code !== 'SUPERSEDED',
   );
   if (existingFailed.length === 0) {
-    await dispatchWebhooksForTransaction(db, tx, settings, allowLocal);
-    return;
+    const [, createdIds] = await Promise.all([
+      telegramPromise,
+      dispatchWebhooksForTransaction(db, tx, settings, allowLocal, { skipTelegram: true }),
+    ]);
+    return { deliveries_retried: createdIds.length, telegram: await telegramPromise };
   }
 
   const nowMs = Date.now();
@@ -671,7 +706,7 @@ export async function retryTransactionDeliveries(
     (d) => !(d.status === 'pending' && d.attempt_number === 0 && d.next_attempt_at > nowIso),
   );
   if (eligible.length === 0) {
-    return;
+    return { deliveries_retried: 0, telegram: await telegramPromise };
   }
 
   const leaseIso = new Date(nowMs + 30_000).toISOString();
@@ -683,8 +718,12 @@ export async function retryTransactionDeliveries(
         .run(),
     ),
   );
-  await Promise.allSettled(eligible.map((d) => executeDeliveryById(db, d.id, allowLocal)));
+  await Promise.allSettled([
+    telegramPromise,
+    ...eligible.map((d) => executeDeliveryById(db, d.id, allowLocal)),
+  ]);
   await recomputeTransactionWebhookStatus(db, tx.id);
+  return { deliveries_retried: eligible.length, telegram: await telegramPromise };
 }
 
 export async function retryDueDeliveries(
@@ -695,7 +734,7 @@ export async function retryDueDeliveries(
   const nowIso = new Date().toISOString();
   const { results } = await db
     .prepare(
-      "SELECT id, transaction_id FROM webhook_deliveries WHERE status = 'pending' AND next_attempt_at <= ? ORDER BY next_attempt_at ASC LIMIT 25",
+      "SELECT id, transaction_id FROM webhook_deliveries WHERE status = 'pending' AND next_attempt_at <= ? ORDER BY next_attempt_at ASC LIMIT 15",
     )
     .bind(nowIso)
     .all<{ id: number; transaction_id: number | null }>();
@@ -792,60 +831,258 @@ export async function sendTestWebhook(
   }
 }
 
+export function parseTelegramChatIds(raw: string | null | undefined): string[] {
+  if (!raw) return [];
+  return Array.from(
+    new Set(
+      String(raw)
+        .split(/[\s,;]+/)
+        .map((s) => s.trim())
+        .filter((s) => /^(?:-?\d{4,20}|@[A-Za-z0-9_]{5,64})$/.test(s)),
+    ),
+  );
+}
+
+export async function telegramApiCall<T = unknown>(
+  botToken: string,
+  method: string,
+  payload: Record<string, unknown>,
+): Promise<{ ok: boolean; description?: string; result?: T }> {
+  const token = botToken.trim();
+  if (!token || !/^\d{5,20}:[A-Za-z0-9_-]{20,100}$/.test(token)) {
+    return { ok: false, description: 'Telegram Bot Token không đúng định dạng' };
+  }
+  const resp = await fetch(`https://api.telegram.org/bot${token}/${method}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+    signal: AbortSignal.timeout(7000),
+  });
+  const data = (await resp.json().catch(() => ({}))) as { ok?: boolean; description?: string; result?: T };
+  return { ok: Boolean(resp.ok && data.ok !== false), description: data.description, result: data.result };
+}
+
+export async function sendTelegramPhoto(
+  botToken: string,
+  chatId: string,
+  pngBytes: Uint8Array,
+  caption: string,
+  extra?: { reply_markup?: unknown },
+): Promise<{ ok: boolean; description?: string; message_id?: number }> {
+  const token = botToken.trim();
+  const chat = chatId.trim();
+  if (!token || !chat) return { ok: false, description: 'Thiếu Bot Token hoặc Chat ID' };
+  const form = new FormData();
+  form.append('chat_id', chat);
+  form.append('caption', caption.slice(0, 1024));
+  form.append('parse_mode', 'HTML');
+  if (extra?.reply_markup) {
+    form.append('reply_markup', JSON.stringify(extra.reply_markup));
+  }
+  const ab = pngBytes.buffer.slice(pngBytes.byteOffset, pngBytes.byteOffset + pngBytes.byteLength) as ArrayBuffer;
+  form.append('photo', new Blob([ab], { type: 'image/png' }), 'vietqr.png');
+  const resp = await fetch(`https://api.telegram.org/bot${token}/sendPhoto`, {
+    method: 'POST',
+    body: form,
+    signal: AbortSignal.timeout(10000),
+  });
+  const data = (await resp.json().catch(() => ({}))) as {
+    ok?: boolean;
+    description?: string;
+    result?: { message_id?: number };
+  };
+  return {
+    ok: Boolean(resp.ok && data.ok !== false),
+    description: data.description,
+    message_id: data.result?.message_id,
+  };
+}
+
+export async function sendTelegramDocument(
+  botToken: string,
+  chatId: string,
+  filename: string,
+  content: string,
+  mimeType = 'text/csv; charset=utf-8',
+  caption?: string,
+): Promise<{ ok: boolean; description?: string }> {
+  const token = botToken.trim();
+  const chat = chatId.trim();
+  if (!token || !chat) return { ok: false, description: 'Thiếu Bot Token hoặc Chat ID' };
+  const form = new FormData();
+  form.append('chat_id', chat);
+  if (caption) {
+    form.append('caption', caption.slice(0, 1024));
+    form.append('parse_mode', 'HTML');
+  }
+  form.append('document', new Blob([content], { type: mimeType }), filename);
+  const resp = await fetch(`https://api.telegram.org/bot${token}/sendDocument`, {
+    method: 'POST',
+    body: form,
+    signal: AbortSignal.timeout(10000),
+  });
+  const data = (await resp.json().catch(() => ({}))) as { ok?: boolean; description?: string };
+  return { ok: Boolean(resp.ok && data.ok !== false), description: data.description };
+}
+
 export async function sendTelegramMessage(
   botToken: string,
   chatId: string,
   htmlText: string,
-): Promise<{ ok: boolean; description?: string }> {
+  extra?: { reply_markup?: unknown },
+): Promise<{ ok: boolean; description?: string; message_id?: number }> {
   const token = botToken.trim();
   const chat = chatId.trim();
   if (!token || !chat) return { ok: false, description: 'Thiếu Bot Token hoặc Chat ID' };
   if (!/^\d{5,20}:[A-Za-z0-9_-]{20,100}$/.test(token)) {
     return { ok: false, description: 'Telegram Bot Token không đúng định dạng' };
   }
-  const resp = await fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      chat_id: chat,
-      text: htmlText,
-      parse_mode: 'HTML',
-      disable_web_page_preview: true,
-    }),
-    signal: AbortSignal.timeout(6000),
+  const res = await telegramApiCall<{ message_id?: number }>(token, 'sendMessage', {
+    chat_id: chat,
+    text: htmlText,
+    parse_mode: 'HTML',
+    disable_web_page_preview: true,
+    ...(extra?.reply_markup ? { reply_markup: extra.reply_markup } : {}),
   });
-  let data: { ok?: boolean; description?: string } = {};
-  try {
-    const raw = await readResponseTextPrefix(resp);
-    if (raw) data = JSON.parse(raw) as { ok?: boolean; description?: string };
-  } catch {
-    data = {};
+  return { ok: res.ok, description: res.description, message_id: res.result?.message_id };
+}
+
+export function formatTransactionAlertHtml(tx: TransactionRecord): string {
+  const sign = tx.transaction_type === 'debit' ? '🔻 -' : '💰 +';
+  const tagLabels =
+    tx.tags && tx.tags.length > 0
+      ? `🏷️ Thẻ: ${tx.tags.map((t) => `#${escapeHtml(t.name)}`).join(' ')}`
+      : null;
+  const lines = [
+    `<b>${sign}${formatVND(tx.amount)}</b> — <b>${escapeHtml(tx.bank_name || tx.bank_code || 'Ngân hàng')}</b> (<code>#${tx.id}</code>)`,
+    tx.order_id ? `🧾 Mã đơn: <code>${escapeHtml(tx.order_id)}</code>` : null,
+    tx.account_number ? `🏦 STK: <code>${escapeHtml(tx.account_number)}</code>` : null,
+    tx.sender_name ? `👤 Người gửi: ${escapeHtml(tx.sender_name)}` : null,
+    `📝 Nội dung: ${escapeHtml((tx.description || '—').slice(0, 220))}`,
+    tagLabels,
+    tx.exclude_from_report ? '🙈 Báo cáo: <i>Đã ẩn khỏi báo cáo thu chi</i>' : null,
+    `🕒 Thời gian giao dịch: <code>${formatVietnamSqlDateTime(tx.transaction_date)}</code>`,
+    `📌 Thời gian lưu sổ: <code>${formatVietnamSqlDateTime(tx.created_at || tx.transaction_date)}</code>`,
+  ].filter(Boolean);
+  return lines.join('\n');
+}
+
+export function buildTransactionInlineKeyboard(
+  tx: TransactionRecord,
+  allTags: TransactionTagRecord[] = [],
+  tagPage = 1,
+): { inline_keyboard: Array<Array<{ text: string; callback_data: string }>> } {
+  const perPage = 6;
+  const totalPages = Math.max(1, Math.ceil(allTags.length / perPage));
+  const safePage = Math.min(totalPages, Math.max(1, Math.floor(tagPage) || 1));
+  const sliceTags = allTags.slice((safePage - 1) * perPage, safePage * perPage);
+
+  const tagRows: Array<Array<{ text: string; callback_data: string }>> = [];
+  for (let i = 0; i < sliceTags.length; i += 3) {
+    tagRows.push(
+      sliceTags.slice(i, i + 3).map((tg) => {
+        const active = Boolean(tx.tags?.some((x) => x.id === tg.id));
+        return {
+          text: `${active ? '✅ ' : '🏷️ '}${tg.name}`,
+          callback_data: `tx:tag:${tx.id}:${tg.id}:${safePage}`,
+        };
+      }),
+    );
   }
-  return { ok: Boolean(resp.ok && data.ok !== false), description: data.description };
+  if (totalPages > 1) {
+    const navRow: Array<{ text: string; callback_data: string }> = [];
+    if (safePage > 1) navRow.push({ text: '⬅️ Thẻ trước', callback_data: `tx:tagpage:${tx.id}:${safePage - 1}` });
+    navRow.push({ text: `📑 Thẻ ${safePage}/${totalPages}`, callback_data: 'ui:noop' });
+    if (safePage < totalPages) navRow.push({ text: 'Thẻ sau ➡️', callback_data: `tx:tagpage:${tx.id}:${safePage + 1}` });
+    tagRows.push(navRow);
+  }
+  const actionRow1 = [
+    { text: '✏️ Sửa nội dung', callback_data: `tx:editprompt:${tx.id}` },
+    { text: '➕ Thêm thẻ', callback_data: `tx:addtagprompt:${tx.id}` },
+    {
+      text: tx.exclude_from_report ? '👁️ Hiện trong BC' : '🙈 Ẩn khỏi BC',
+      callback_data: `tx:togglereport:${tx.id}`,
+    },
+  ];
+  const actionRow2 = [
+    ...(allTags.length > 0 ? [{ text: '🗑️ Xóa thẻ', callback_data: `tx:deltagmenu:${tx.id}` }] : []),
+    { text: '🗑️ Xóa GD', callback_data: `tx:del:${tx.id}` },
+    { text: '✖️ Đóng', callback_data: 'tx:hidekbd' },
+  ];
+  return {
+    inline_keyboard: [...tagRows, actionRow1, actionRow2],
+  };
+}
+
+export function resolveTelegramTargetChatIds(
+  settings: AppSettings,
+  tx?: Pick<TransactionRecord, 'exclude_from_report'>,
+): string[] {
+  const mainIds = parseTelegramChatIds(settings.telegram_chat_id);
+  const hiddenIds = parseTelegramChatIds(settings.telegram_hidden_chat_id || '');
+  const mode = settings.telegram_hidden_mode || 'same';
+
+  if (tx?.exclude_from_report && hiddenIds.length > 0) {
+    if (mode === 'only_hidden') {
+      return hiddenIds;
+    }
+    if (mode === 'parallel') {
+      const seen = new Set<string>();
+      const combined: string[] = [];
+      for (const id of [...mainIds, ...hiddenIds]) {
+        const key = id.toLowerCase();
+        if (!seen.has(key)) {
+          seen.add(key);
+          combined.push(id);
+        }
+      }
+      return combined;
+    }
+  }
+  return mainIds;
 }
 
 export async function sendTelegramTransactionAlert(
   settings: AppSettings,
   tx: TransactionRecord,
+  allTags: TransactionTagRecord[] = [],
 ): Promise<{ ok: boolean; description?: string }> {
   const token = settings.telegram_bot_token.trim();
-  const chatId = settings.telegram_chat_id.trim();
-  if (!token || !chatId) return { ok: false, description: 'Thiếu Bot Token hoặc Chat ID' };
+  const chatIds = resolveTelegramTargetChatIds(settings, tx);
+  if (!token || chatIds.length === 0) return { ok: false, description: 'Thiếu Bot Token hoặc Chat ID' };
   if (!/^\d{5,20}:[A-Za-z0-9_-]{20,100}$/.test(token)) {
     return { ok: false, description: 'Telegram Bot Token không đúng định dạng' };
   }
 
-  const sign = tx.transaction_type === 'debit' ? '🔻 -' : '💰 +';
-  const lines = [
-    `<b>${sign}${formatVND(tx.amount)}</b> — <b>${escapeHtml(tx.bank_name)}</b>`,
-    tx.order_id ? `🧾 Mã đơn: <code>${escapeHtml(tx.order_id)}</code>` : null,
-    tx.account_number ? `🏦 STK: <code>${escapeHtml(tx.account_number)}</code>` : null,
-    tx.sender_name ? `👤 Người gửi: ${escapeHtml(tx.sender_name)}` : null,
-    tx.description ? `📝 Nội dung: ${escapeHtml(tx.description.slice(0, 220))}` : null,
-    `🕒 Thời gian: <code>${formatVietnamSqlDateTime(tx.transaction_date)}</code>`,
-  ].filter(Boolean);
-
-  return sendTelegramMessage(token, chatId, lines.join('\n'));
+  const bodyText = formatTransactionAlertHtml(tx);
+  const replyMarkup = tx.id === 999999 ? undefined : buildTransactionInlineKeyboard(tx, allTags);
+  const results = await Promise.all(
+    chatIds.map(async (id) => {
+      const first = await sendTelegramMessage(
+        token,
+        id,
+        bodyText,
+        replyMarkup ? { reply_markup: replyMarkup } : undefined,
+      );
+      if (!first.ok && replyMarkup) {
+        console.warn('[pay-personal] Telegram sendMessage with reply_markup failed, retrying plain:', first.description);
+        const plain = await sendTelegramMessage(token, id, bodyText);
+        if (plain.ok) return plain;
+      }
+      return first;
+    }),
+  );
+  const okCount = results.filter((r) => r.ok).length;
+  if (okCount > 0) {
+    return {
+      ok: true,
+      description: okCount < chatIds.length ? `Đã gửi ${okCount}/${chatIds.length} người nhận` : undefined,
+    };
+  }
+  return {
+    ok: false,
+    description: results.map((r) => r.description).filter(Boolean).join('; ') || 'Gửi Telegram thất bại',
+  };
 }
 
 export function escapeHtml(s: string): string {

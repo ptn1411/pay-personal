@@ -383,6 +383,8 @@ export function InboundView({
 
   const macroNotifBody = 'APP: [not_app_name]\nTITLE: [not_title]\nBIG: [not_text_big]\nTEXT: [notification]';
   const macroSmsBody = 'SMS_FROM: [sms_number]\nSMS_BODY: [sms_message]';
+  const macroExcludeRegex =
+    '(?is).*(otp|mã xác thực|verification code|security code|one-time password|không chia sẻ|khong chia se|do not share|never share|khám phá ngay|xem ngay|explore now|learn more|apply now|quay số|lucky draw|tặng đến|tặng tới|tặng phí|giảm đến|flash sale|săn vé|cashback up to|hoàn tiền đến|kiếm tiền|tiền triệu|giới thiệu bạn bè|tiền lẻ sinh lời|tích điểm|starpoint|thưởng ngay|nhận quà|vào app|chuyển khoản ngay|mở app ngay|thêm data|gói cước|thần số học|chưa xem báo cáo|điều chỉnh chi tiêu|monthly report|spending report|thẻ áp dụng|thời gian chương trình|thời gian ưu đãi|mở thẻ|đến kỳ thanh toán|bill due|payment due|login alert|new sign-in|declined|unsuccessful|nâng cấp hệ thống|bảo trì|gián đoạn).*';
 
   const emlDryInputRef = useRef<HTMLInputElement>(null);
   const emlPersistInputRef = useRef<HTMLInputElement>(null);
@@ -1263,6 +1265,24 @@ export function InboundView({
                   </table>
                 </div>
 
+                <div className="flat-well" style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                    <strong style={{ fontSize: '13.5px', color: 'var(--ink-primary)' }}>
+                      Bộ lọc chặn tin rác / OTP / quảng cáo ngay trên MacroDroid (Khuyên dùng)
+                    </strong>
+                    <CopyButton value={macroExcludeRegex} label="Regex lọc spam MacroDroid" text="Chép Regex lọc spam" size="sm" />
+                  </div>
+                  <p style={{ margin: 0, fontSize: '12.5px', color: 'var(--ink-secondary)', lineHeight: 1.55 }}>
+                    Trong Trigger <em>Notification Received</em> → mục <strong>Tiêu đề</strong> và <strong>Nội dung tin nhắn</strong>, chọn{' '}
+                    <strong>Không bao gồm (Excludes)</strong>, tích chọn <strong>Enable Regex</strong> và dán nguyên chuỗi bên dưới.{' '}
+                    <strong>Quan trọng:</strong> MacroDroid so khớp toàn bộ chuỗi, nên bắt buộc phải có <code className="mono">(?is).*(</code> ở đầu và{' '}
+                    <code className="mono">).*</code> ở cuối — nếu chỉ dùng <code className="mono">(?i)(...)</code> thì các tin quảng cáo có chữ xung quanh (như Starpoint, Flash sale) vẫn lọt qua.
+                  </p>
+                  <pre className="code-block" style={{ margin: 0, padding: '8px 10px', fontSize: '11.5px', whiteSpace: 'pre-wrap', wordBreak: 'break-all' }}>
+                    {macroExcludeRegex}
+                  </pre>
+                </div>
+
                 <div className="notice notice-info" style={{ marginBottom: 0 }}>
                   <div style={{ fontSize: '13px', lineHeight: 1.55 }}>
                     <strong>Lưu ý cho máy Samsung / Xiaomi / OPPO:</strong> Tắt mục <em>Làm mờ / Ẩn nội dung thông báo ngoài màn hình khóa</em> (Show sensitive content) để <code className="mono">[not_text_big]</code> đọc đủ nội dung chuyển khoản &amp; mã <code className="mono">Ref</code>. Với VCB Digibank trên một số máy, hãy thử bằng chuyển 1.000đ rồi kiểm tra ngay tab <strong>Nhật ký tin nhận</strong>.
@@ -1822,9 +1842,9 @@ export function InboundView({
                         {ev.transaction_id && (
                           <span className="badge badge-success mono">GD #{ev.transaction_id}</span>
                         )}
-                        {ev.channel === 'email' && onOpenMail ? (
+                        {onOpenMail ? (
                           <button type="button" className="btn btn-sm" onClick={() => onOpenMail(ev.id)}>
-                            Đọc thư
+                            {ev.channel === 'email' ? 'Đọc thư' : 'Xem chi tiết'}
                           </button>
                         ) : null}
                         {!ev.transaction_id &&
@@ -1905,9 +1925,9 @@ export function InboundView({
                               ) : (
                                 friendlyEventExplanation(ev)
                               )}
-                              {ev.channel === 'email' && onOpenMail ? (
+                              {onOpenMail ? (
                                 <button type="button" className="btn btn-sm" onClick={() => onOpenMail(ev.id)}>
-                                  Đọc thư
+                                  {ev.channel === 'email' ? 'Đọc thư' : 'Xem chi tiết'}
                                 </button>
                               ) : null}
                               {!ev.transaction_id &&

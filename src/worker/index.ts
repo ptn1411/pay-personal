@@ -1,3 +1,4 @@
+import { expireDueTelegramQrSessions, getTelegramWebhookInfo, handleTelegramWebhookUpdate, setupTelegramBotWebhook } from './telegram-bot';
 import QRCode from 'qrcode';
 import { findBank, VIETQR_BANKS } from '../shared/banks';
 import { BANK_APP_DEEPLINKS } from '../shared/deeplinks';
@@ -34,7 +35,7 @@ import {
 import { inspectCatalogPayload } from '../shared/catalog';
 import { fetchRemoteCatalogPayload, loadMergedCatalog, readResponseBytesBounded } from './catalog-fetcher';
 import { renderVietQrPng } from './qr-png';
-import { generateVietQRPayload, normalizeAccountNumber } from '../shared/vietqr';
+import { generateVietQRPayload, normalizeAccountNumber, parseAccountAliases } from '../shared/vietqr';
 import {
   buildParserAiStatus,
   classifyWithWorkersAi,
@@ -58,6 +59,9 @@ import {
   verifyWebhookSignature,
 } from './crypto';
 import {
+  applyReportExcludeRulesToExistingTransactions,
+  bulkDeleteInboundEvents,
+  bulkTagTransactions,
   cancelPaymentLink,
   checkLoginRateLimit,
   clearLoginFailures,
@@ -65,7 +69,18 @@ import {
   createAdminSessionRecord,
   createManualMcpOauthClient,
   createPaymentLink,
+  addDebtPayment,
+  createDebt,
+  createTransactionTag,
+  deleteDebt,
+  deleteDebtPayment,
+  exportDebtsCsv,
+  getDebtById,
+  listDebts,
+  updateDebt,
   createWebhook,
+  deleteInboundEvent,
+  deleteTransactionTag,
   deleteMcpOauthClient,
   ensureSchema,
   expireDuePaymentLinks,
@@ -81,6 +96,7 @@ import {
   isFtsAvailable,
   listActiveAdminSessions,
   listBankAccounts,
+  listKnownAccounts,
   listDeliveries,
   listInboundEvents,
   listMcpOauthClients,
@@ -88,6 +104,7 @@ import {
   listPaymentLinks,
   listSepayApiTransactions,
   listStaffCreditTransactions,
+  listTransactionTags,
   listTransactions,
   listWebhooks,
   mapDeliveryRow,
@@ -107,9 +124,11 @@ import {
   saveUniversalParserConfig,
   touchAdminSession,
   TransactionValidationError,
+  setTransactionTags,
   TX_SUMMARY_COLUMNS,
   updateCustomAdminPassword,
   updateSettings,
+  createManualTransaction,
   updateTransaction,
   updateWebhook,
   validateTrackedAdminSessionWithTouch,
@@ -145,6 +164,7 @@ import {
   ingestWebhookJson,
   parseMacroDroidTextEnvelope,
   parseWebhookPayload,
+  reparseInboundEventWithAi,
   resolveMergedOrderPrefixes,
   tryUniversalRulesOverride,
   unwrapNestedNotificationJson,
@@ -196,6 +216,7 @@ const MAX_JSON_BYTES = 256 * 1024;
 const MAX_EMAIL_BYTES = 2 * 1024 * 1024;
 
 const SECURITY_HEADERS: Record<string, string> = {
+  'Strict-Transport-Security': 'max-age=31536000; includeSubDomains',
   'X-Content-Type-Options': 'nosniff',
   'X-Frame-Options': 'DENY',
   'Referrer-Policy': 'strict-origin-when-cross-origin',
@@ -1032,6 +1053,33 @@ async function handleApiRequest(
     return json({ ok: true }, 200, {
       'Set-Cookie': buildSessionCookie('', url, 0),
     });
+  }
+
+  // ─── Telegram Bot Interactive Webhook ───────────────────────────────────
+  if (method === 'POST' && path === '/api/telegram/webhook') {
+    await ensureSchema(env.DB);
+    const settings = await getSettings(env.DB, env);
+    const expectedSecret = (settings.telegram_webhook_secret || '').trim();
+    const suppliedSecret = (request.headers.get('x-telegram-bot-api-secret-token') || '').trim();
+    if (!expectedSecret || !suppliedSecret || !(await timingSafeEqualStr(suppliedSecret, expectedSecret))) {
+      return json({ error: 'Unauthorized Telegram webhook' }, 401);
+    }
+    const rawBody = await readBoundedText(request, MAX_JSON_BYTES);
+    let update: Record<string, unknown>;
+    try {
+      update = JSON.parse(rawBody) as Record<string, unknown>;
+    } catch {
+      return json({ error: 'Invalid JSON' }, 400);
+    }
+    const runTelegramUpdate = handleTelegramWebhookUpdate(env, update, url.origin).catch((err: unknown) => {
+      console.error('[pay-personal] Telegram webhook handler error:', err);
+    });
+    if (waitUntil) {
+      waitUntil(runTelegramUpdate);
+    } else {
+      await runTelegramUpdate;
+    }
+    return json({ ok: true });
   }
 
   // ─── Inbound Gateways (Email HTTP & Webhook HTTP) ────────────────────────
@@ -2031,6 +2079,36 @@ async function handleVisionVerifyReceipt(params: {
   }
 
   // Transactions
+  if (method === 'POST' && path === '/api/transactions') {
+    const body = await readJsonBody<{
+      transaction_type?: 'credit' | 'debit';
+      amount?: number;
+      bank_code?: string;
+      bank_name?: string;
+      account_number?: string | null;
+      description?: string;
+      transaction_date?: string;
+      sender_name?: string | null;
+      exclude_from_report?: boolean;
+    }>(request);
+    try {
+      const created = await createManualTransaction(env.DB, {
+        transaction_type: body?.transaction_type === 'credit' ? 'credit' : 'debit',
+        amount: Number(body?.amount || 0),
+        bank_code: body?.bank_code,
+        bank_name: body?.bank_name,
+        account_number: body?.account_number,
+        description: body?.description,
+        transaction_date: body?.transaction_date,
+        sender_name: body?.sender_name,
+        exclude_from_report: Boolean(body?.exclude_from_report),
+      });
+      return json({ ok: true, data: created }, 201);
+    } catch (err) {
+      return json({ ok: false, error: err instanceof Error ? err.message : 'Không thể tạo giao dịch' }, 400);
+    }
+  }
+
   if (method === 'GET' && path === '/api/transactions') {
     const result = await listTransactions(env.DB, {
       page: Number(url.searchParams.get('page') || 1),
@@ -2042,11 +2120,15 @@ async function handleVisionVerifyReceipt(params: {
       webhook_status: url.searchParams.get('webhook_status') || undefined,
       date_from: url.searchParams.get('date_from') || undefined,
       date_to: url.searchParams.get('date_to') || undefined,
+      tag_id: url.searchParams.get('tag_id') ? Number(url.searchParams.get('tag_id')) : undefined,
     });
     return json(result);
   }
 
   if (method === 'GET' && path === '/api/transactions/export.csv') {
+    const rv = url.searchParams.get('report_visibility');
+    const reportVisibility = rv === 'visible' || rv === 'hidden' ? rv : undefined;
+    const tagIdParam = Number(url.searchParams.get('tag_id'));
     const csv = await exportTransactionsCsv(env.DB, {
       search: url.searchParams.get('search') || undefined,
       bank_code: url.searchParams.get('bank_code') || undefined,
@@ -2055,6 +2137,8 @@ async function handleVisionVerifyReceipt(params: {
       webhook_status: url.searchParams.get('webhook_status') || undefined,
       date_from: url.searchParams.get('date_from') || undefined,
       date_to: url.searchParams.get('date_to') || undefined,
+      tag_id: Number.isInteger(tagIdParam) && tagIdParam > 0 ? tagIdParam : undefined,
+      report_visibility: reportVisibility,
     });
     return new Response(csv, {
       status: 200,
@@ -2065,6 +2149,168 @@ async function handleVisionVerifyReceipt(params: {
         ...SECURITY_HEADERS,
       },
     });
+  }
+
+  if (path === '/api/transaction-tags') {
+    if (method === 'GET') {
+      return json({ data: await listTransactionTags(env.DB) });
+    }
+    if (method === 'POST') {
+      const body = await readJsonBody<{ name?: string; color?: string }>(request);
+      try {
+        const tag = await createTransactionTag(env.DB, {
+          name: body?.name || '',
+          color: body?.color,
+        });
+        return json({ data: tag }, 201);
+      } catch (err) {
+        return json({ error: err instanceof Error ? err.message : 'Không thể tạo thẻ' }, 400);
+      }
+    }
+  }
+
+  const tagIdMatch = path.match(/^\/api\/transaction-tags\/(\d+)$/);
+  if (method === 'DELETE' && tagIdMatch) {
+    const deleted = await deleteTransactionTag(env.DB, Number(tagIdMatch[1]));
+    if (!deleted) return json({ error: 'Không tìm thấy thẻ' }, 404);
+    return json({ ok: true });
+  }
+
+  // ── Quản lý Vay / Nợ (Debts & Loans) ───────────────────────────────────────
+  if (method === 'GET' && path === '/api/debts') {
+    const data = await listDebts(env.DB, {
+      direction: url.searchParams.get('direction') || undefined,
+      status: url.searchParams.get('status') || undefined,
+      q: url.searchParams.get('q') || undefined,
+    });
+    return json(data);
+  }
+
+  if (method === 'GET' && path === '/api/debts/export.csv') {
+    const csv = await exportDebtsCsv(env.DB, {
+      direction: url.searchParams.get('direction') || undefined,
+      status: url.searchParams.get('status') || undefined,
+      q: url.searchParams.get('q') || undefined,
+    });
+    return new Response(csv, {
+      status: 200,
+      headers: {
+        'Content-Type': 'text/csv; charset=utf-8',
+        'Content-Disposition': `attachment; filename="so-vay-no-${new Date().toISOString().slice(0, 10)}.csv"`,
+        'Cache-Control': 'no-store',
+      },
+    });
+  }
+
+  if (method === 'POST' && path === '/api/debts') {
+    try {
+      const body = (await request.json().catch(() => null)) as Record<string, unknown> | null;
+      if (!body) return json({ ok: false, error: 'Dữ liệu không hợp lệ' }, 400);
+      const created = await createDebt(env.DB, {
+        direction: body.direction === 'borrow' ? 'borrow' : 'lend',
+        counterparty_name: String(body.counterparty_name || ''),
+        counterparty_phone: body.counterparty_phone ? String(body.counterparty_phone) : '',
+        title: String(body.title || ''),
+        principal_amount: Number(body.principal_amount || 0),
+        interest_rate: body.interest_rate != null ? Number(body.interest_rate) : 0,
+        started_at: body.started_at ? String(body.started_at) : undefined,
+        due_date: body.due_date ? String(body.due_date) : null,
+        note: body.note ? String(body.note) : '',
+        linked_transaction_id: body.linked_transaction_id ? Number(body.linked_transaction_id) : null,
+        create_transaction: Boolean(body.create_transaction),
+      });
+      return json(created, 201);
+    } catch (err) {
+      return json({ ok: false, error: err instanceof Error ? err.message : 'Không thể tạo khoản vay/nợ' }, 400);
+    }
+  }
+
+  const debtPaymentDelMatch = path.match(/^\/api\/debts\/(\d+)\/payments\/(\d+)$/);
+  if (debtPaymentDelMatch && method === 'DELETE') {
+    const debtId = Number(debtPaymentDelMatch[1]);
+    const paymentId = Number(debtPaymentDelMatch[2]);
+    const updated = await deleteDebtPayment(env.DB, debtId, paymentId);
+    if (!updated) return json({ ok: false, error: 'Không tìm thấy khoản vay/nợ' }, 404);
+    return json(updated);
+  }
+
+  const debtPaymentMatch = path.match(/^\/api\/debts\/(\d+)\/payments$/);
+  if (debtPaymentMatch && method === 'POST') {
+    try {
+      const debtId = Number(debtPaymentMatch[1]);
+      const body = (await request.json().catch(() => null)) as Record<string, unknown> | null;
+      if (!body) return json({ ok: false, error: 'Dữ liệu không hợp lệ' }, 400);
+      const updated = await addDebtPayment(env.DB, debtId, {
+        amount: Number(body.amount || 0),
+        paid_at: body.paid_at ? String(body.paid_at) : undefined,
+        note: body.note ? String(body.note) : '',
+        linked_transaction_id: body.linked_transaction_id ? Number(body.linked_transaction_id) : null,
+        create_transaction: Boolean(body.create_transaction),
+      });
+      if (!updated) return json({ ok: false, error: 'Không tìm thấy khoản vay/nợ' }, 404);
+      return json(updated);
+    } catch (err) {
+      return json({ ok: false, error: err instanceof Error ? err.message : 'Không thể ghi nhận thanh toán' }, 400);
+    }
+  }
+
+  const debtItemMatch = path.match(/^\/api\/debts\/(\d+)$/);
+  if (debtItemMatch) {
+    const debtId = Number(debtItemMatch[1]);
+    if (method === 'GET') {
+      const item = await getDebtById(env.DB, debtId);
+      if (!item) return json({ ok: false, error: 'Không tìm thấy khoản vay/nợ' }, 404);
+      return json(item);
+    }
+    if (method === 'PATCH') {
+      try {
+        const body = (await request.json().catch(() => null)) as Record<string, unknown> | null;
+        if (!body) return json({ ok: false, error: 'Dữ liệu không hợp lệ' }, 400);
+        const updated = await updateDebt(env.DB, debtId, {
+          direction: body.direction === 'borrow' ? 'borrow' : body.direction === 'lend' ? 'lend' : undefined,
+          counterparty_name: body.counterparty_name !== undefined ? String(body.counterparty_name) : undefined,
+          counterparty_phone: body.counterparty_phone !== undefined ? String(body.counterparty_phone) : undefined,
+          title: body.title !== undefined ? String(body.title) : undefined,
+          principal_amount: body.principal_amount !== undefined ? Number(body.principal_amount) : undefined,
+          interest_rate: body.interest_rate !== undefined ? Number(body.interest_rate) : undefined,
+          started_at: body.started_at !== undefined ? String(body.started_at) : undefined,
+          due_date: body.due_date !== undefined ? (body.due_date ? String(body.due_date) : null) : undefined,
+          note: body.note !== undefined ? String(body.note) : undefined,
+          status: typeof body.status === 'string' ? (body.status as 'open' | 'partial' | 'settled' | 'cancelled') : undefined,
+        });
+        if (!updated) return json({ ok: false, error: 'Không tìm thấy khoản vay/nợ' }, 404);
+        return json(updated);
+      } catch (err) {
+        return json({ ok: false, error: err instanceof Error ? err.message : 'Không thể cập nhật khoản vay/nợ' }, 400);
+      }
+    }
+    if (method === 'DELETE') {
+      const ok = await deleteDebt(env.DB, debtId);
+      if (!ok) return json({ ok: false, error: 'Không tìm thấy khoản vay/nợ' }, 404);
+      return json({ ok: true, id: debtId });
+    }
+  }
+
+  if (method === 'POST' && path === '/api/transactions/bulk-tag') {
+    const body = await readJsonBody<{ ids?: number[]; tag_id?: number; action?: 'add' | 'remove' }>(request);
+    const updated = await bulkTagTransactions(
+      env.DB,
+      Array.isArray(body?.ids) ? body.ids : [],
+      Number(body?.tag_id || 0),
+      body?.action === 'remove' ? 'remove' : 'add',
+    );
+    return json({ ok: true, updated });
+  }
+
+  const txTagsMatch = path.match(/^\/api\/transactions\/(\d+)\/tags$/);
+  if (method === 'PUT' && txTagsMatch) {
+    const body = await readJsonBody<{ tag_ids?: number[] }>(request);
+    const tags = await setTransactionTags(
+      env.DB,
+      Number(txTagsMatch[1]),
+      Array.isArray(body?.tag_ids) ? body.tag_ids : [],
+    );
+    return json({ ok: true, data: tags });
   }
 
   if (method === 'POST' && path === '/api/transactions/bulk-delete') {
@@ -2082,6 +2328,10 @@ async function handleVisionVerifyReceipt(params: {
         const chunk = ids.slice(i, i + 90);
         const placeholders = chunk.map(() => '?').join(', ');
         statements.push(
+          env.DB.prepare(
+            `UPDATE inbound_events SET status = 'skipped', transaction_id = NULL, error_message = 'Giao dịch liên kết đã bị xóa', processed_at = NULL WHERE transaction_id IN (${placeholders})`,
+          ).bind(...chunk),
+          env.DB.prepare(`DELETE FROM transaction_tag_links WHERE transaction_id IN (${placeholders})`).bind(...chunk),
           env.DB.prepare(`DELETE FROM webhook_deliveries WHERE transaction_id IN (${placeholders})`).bind(...chunk),
           env.DB.prepare(`DELETE FROM transactions WHERE id IN (${placeholders})`).bind(...chunk),
         );
@@ -2154,6 +2404,10 @@ async function handleVisionVerifyReceipt(params: {
     }
     if (method === 'DELETE' && !action) {
       await env.DB.batch([
+        env.DB.prepare(
+          "UPDATE inbound_events SET status = 'skipped', transaction_id = NULL, error_message = 'Giao dịch liên kết đã bị xóa', processed_at = NULL WHERE transaction_id = ?",
+        ).bind(txId),
+        env.DB.prepare('DELETE FROM transaction_tag_links WHERE transaction_id = ?').bind(txId),
         env.DB.prepare('DELETE FROM webhook_deliveries WHERE transaction_id = ?').bind(txId),
         env.DB.prepare('DELETE FROM transactions WHERE id = ?').bind(txId),
       ]);
@@ -2163,7 +2417,7 @@ async function handleVisionVerifyReceipt(params: {
       const detail = await getTransactionDetail(env.DB, txId);
       if (!detail) return json({ error: 'Không tìm thấy giao dịch' }, 404);
       const settings = await getSettings(env.DB, env);
-      await retryTransactionDeliveries(env.DB, detail, settings, allowLocal);
+      const retryResult = await retryTransactionDeliveries(env.DB, detail, settings, allowLocal);
       await syncRealtimeAlarmFromDb(env);
       const updatedDetail = await getTransactionDetail(env.DB, txId);
       if (updatedDetail) {
@@ -2173,28 +2427,143 @@ async function handleVisionVerifyReceipt(params: {
           deliveries: [],
         });
       }
-      return json({ ok: true, data: updatedDetail });
+      return json({ ok: true, data: updatedDetail, telegram: retryResult.telegram });
     }
   }
 
   // Inbound Events
   if (method === 'GET' && path === '/api/inbound-events') {
     const summary = url.searchParams.get('view') === 'summary';
+    const boxParam = url.searchParams.get('box');
+    const box = boxParam === 'inbox' || boxParam === 'spam' ? boxParam : undefined;
     const data = await listInboundEvents(env.DB, {
       channel: url.searchParams.get('channel') || undefined,
       status: url.searchParams.get('status') || undefined,
+      box,
+      q: url.searchParams.get('q') || undefined,
       limit: Number(url.searchParams.get('limit') || 60),
+      offset: Number(url.searchParams.get('offset') || 0),
       includePayload: !summary,
     });
     return json({ data });
   }
 
+  if (method === 'POST' && path === '/api/inbound-events/bulk-reparse') {
+    const body = await readJsonBody<{ ids?: number[] }>(request);
+    const ids = Array.from(
+      new Set(
+        (Array.isArray(body?.ids) ? body.ids : [])
+          .map((n) => Math.floor(Number(n)))
+          .filter((n) => Number.isInteger(n) && n > 0),
+      ),
+    ).slice(0, 30);
+    if (ids.length === 0) {
+      return json({ error: 'Vui lòng chọn ít nhất 1 tin nhắn để phân tích' }, 400);
+    }
+    let processed = 0;
+    let skipped = 0;
+    let duplicate = 0;
+    let alreadyLinked = 0;
+    let failed = 0;
+    for (const id of ids) {
+      try {
+        const res = await reparseInboundEventWithAi({
+          db: env.DB,
+          env,
+          eventId: id,
+          waitUntil,
+        });
+        if (res.status === 'processed') processed++;
+        else if (res.status === 'duplicate') duplicate++;
+        else if (res.status === 'already_linked') alreadyLinked++;
+        else skipped++;
+      } catch {
+        failed++;
+      }
+    }
+    return json({
+      ok: true,
+      total: ids.length,
+      processed,
+      skipped,
+      duplicate,
+      already_linked: alreadyLinked,
+      failed,
+    });
+  }
+
+  if (method === 'POST' && path === '/api/inbound-events/bulk-delete') {
+    const body = await readJsonBody<{
+      ids?: number[];
+      channel?: string;
+      status?: string;
+      all?: boolean;
+      delete_transaction?: boolean;
+    }>(request);
+    const result = await bulkDeleteInboundEvents(env.DB, {
+      ids: body?.ids,
+      channel: body?.channel,
+      status: body?.status,
+      all: body?.all,
+      deleteTransaction: Boolean(body?.delete_transaction),
+    });
+    return json({
+      ok: true,
+      deleted: result.deleted,
+      deleted_transactions: result.deletedTransactions,
+    });
+  }
+
   const inboundReadMatch = path.match(/^\/api\/inbound-events\/(\d+)$/);
-  if (method === 'GET' && inboundReadMatch) {
-    const row = await getInboundEvent(env.DB, Number(inboundReadMatch[1]));
-    if (!row) return json({ error: 'Không tìm thấy thư' }, 404);
-    const mail = row.channel === 'email' ? parseStoredMail(row.payload_json) : null;
-    return json({ data: row, mail });
+  if (inboundReadMatch) {
+    const evId = Number(inboundReadMatch[1]);
+    if (method === 'GET') {
+      const row = await getInboundEvent(env.DB, evId);
+      if (!row) return json({ error: 'Không tìm thấy tin đến' }, 404);
+      const mail = row.channel === 'email' ? parseStoredMail(row.payload_json) : null;
+      let webhook_payload: string | null = null;
+      if (row.channel !== 'email' && row.payload_json) {
+        try {
+          webhook_payload = JSON.stringify(JSON.parse(row.payload_json), null, 2);
+        } catch {
+          webhook_payload = row.payload_json;
+        }
+      }
+      return json({ data: row, mail, webhook_payload });
+    }
+    if (method === 'DELETE') {
+      const deleteTransaction = url.searchParams.get('delete_transaction') === '1' || url.searchParams.get('delete_transaction') === 'true';
+      const result = await deleteInboundEvent(env.DB, evId, { deleteTransaction });
+      if (!result.deleted) return json({ error: 'Không tìm thấy tin đến' }, 404);
+      return json({ ok: true, deleted_transactions: result.deletedTransactions });
+    }
+  }
+
+  const markSpamMatch = path.match(/^\/api\/inbound-events\/(\d+)\/mark-spam$/);
+  if (method === 'POST' && markSpamMatch) {
+    const evId = Number(markSpamMatch[1]);
+    await env.DB
+      .prepare(
+        "UPDATE inbound_events SET status = 'skipped', error_message = 'Đã chuyển vào hộp thư Spam' WHERE id = ? AND transaction_id IS NULL",
+      )
+      .bind(evId)
+      .run();
+    return json({ ok: true });
+  }
+
+  const reparseMatch = path.match(/^\/api\/inbound-events\/(\d+)\/reparse$/);
+  if (method === 'POST' && reparseMatch) {
+    try {
+      const res = await reparseInboundEventWithAi({
+        db: env.DB,
+        env,
+        eventId: Number(reparseMatch[1]),
+        waitUntil,
+      });
+      return json(res);
+    } catch (err) {
+      return json({ error: err instanceof Error ? err.message : 'Không phân tích lại được tin này' }, 400);
+    }
   }
 
   const dismissMatch = path.match(/^\/api\/inbound-events\/(\d+)\/dismiss$/);
@@ -2328,6 +2697,10 @@ async function handleVisionVerifyReceipt(params: {
   }
 
   // Bank Accounts (for VietQR)
+  if (method === 'GET' && path === '/api/known-accounts') {
+    return json({ data: await listKnownAccounts(env.DB) });
+  }
+
   if (path === '/api/bank-accounts') {
     if (method === 'GET') {
       return json({ data: await listBankAccounts(env.DB) });
@@ -2338,6 +2711,7 @@ async function handleVisionVerifyReceipt(params: {
         account_number?: string;
         account_holder?: string;
         default_prefix?: string;
+        aliases?: string[] | string;
         is_default?: boolean;
       }>(request);
       const bank = findBank(body.bank_code);
@@ -2345,12 +2719,13 @@ async function handleVisionVerifyReceipt(params: {
       if (!bank || !accNum || !body.account_holder?.trim()) {
         return json({ error: 'Vui lòng chọn ngân hàng, số tài khoản và tên chủ tài khoản' }, 400);
       }
+      const aliases = parseAccountAliases(body.aliases);
       const nowIso = new Date().toISOString();
       const insertStmt = env.DB
         .prepare(
           `INSERT INTO bank_accounts (
-            bank_code, bank_bin, bank_name, account_number, account_holder, default_prefix, is_default, created_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+            bank_code, bank_bin, bank_name, account_number, account_holder, default_prefix, aliases_json, is_default, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .bind(
           bank.code,
@@ -2359,6 +2734,7 @@ async function handleVisionVerifyReceipt(params: {
           accNum,
           body.account_holder.trim().toUpperCase(),
           (body.default_prefix || 'DH').trim().toUpperCase(),
+          JSON.stringify(aliases),
           body.is_default ? 1 : 0,
           nowIso,
         );
@@ -2384,6 +2760,35 @@ async function handleVisionVerifyReceipt(params: {
       env.DB.prepare('UPDATE bank_accounts SET is_default = 0'),
       env.DB.prepare('UPDATE bank_accounts SET is_default = 1 WHERE id = ?').bind(id),
     ]);
+    invalidateBankAccountsCache(env.DB);
+    return json({ data: await listBankAccounts(env.DB) });
+  }
+  if (method === 'PUT' && bankAccMatch && !bankAccMatch[2]) {
+    const id = Number(bankAccMatch[1]);
+    const existing = await env.DB
+      .prepare('SELECT id, account_holder, default_prefix, aliases_json FROM bank_accounts WHERE id = ?')
+      .bind(id)
+      .first<{ id: number; account_holder: string; default_prefix: string; aliases_json?: string }>();
+    if (!existing) return json({ error: 'Không tìm thấy tài khoản ngân hàng' }, 404);
+    const body = await readJsonBody<{
+      aliases?: string[] | string;
+      account_holder?: string;
+      default_prefix?: string;
+    }>(request);
+    const nextHolder =
+      body.account_holder !== undefined && body.account_holder.trim()
+        ? body.account_holder.trim().toUpperCase()
+        : existing.account_holder;
+    const nextPrefix =
+      body.default_prefix !== undefined && body.default_prefix.trim()
+        ? body.default_prefix.trim().toUpperCase()
+        : existing.default_prefix;
+    const nextAliases =
+      body.aliases !== undefined ? JSON.stringify(parseAccountAliases(body.aliases)) : existing.aliases_json || '[]';
+    await env.DB
+      .prepare('UPDATE bank_accounts SET account_holder = ?, default_prefix = ?, aliases_json = ? WHERE id = ?')
+      .bind(nextHolder, nextPrefix, nextAliases, id)
+      .run();
     invalidateBankAccountsCache(env.DB);
     return json({ data: await listBankAccounts(env.DB) });
   }
@@ -2544,6 +2949,14 @@ async function handleVisionVerifyReceipt(params: {
     return json({ data: res });
   }
 
+  if (method === 'POST' && path === '/api/settings/report-exclude-apply') {
+    const settings = await getSettings(env.DB, env);
+    const body = await readJsonBody<{ rules?: unknown }>(request).catch(() => ({} as { rules?: unknown }));
+    const rules = Array.isArray(body?.rules) ? body.rules : (settings.report_exclude_rules || []);
+    const res = await applyReportExcludeRulesToExistingTransactions(env.DB, rules as never);
+    return json({ ok: true, data: res });
+  }
+
   if (method === 'POST' && path === '/api/settings/test-telegram') {
     const settings = await getSettings(env.DB, env);
     const sampleTx = {
@@ -2566,6 +2979,28 @@ async function handleVisionVerifyReceipt(params: {
     };
     const res = await sendTelegramTransactionAlert(settings, sampleTx);
     return json({ data: res }, res.ok ? 200 : 400);
+  }
+
+  if (method === 'GET' && path === '/api/telegram/webhook-info') {
+    try {
+      const info = await getTelegramWebhookInfo(env.DB, env);
+      return json({ data: info });
+    } catch (err) {
+      return json({ error: err instanceof Error ? err.message : 'Không lấy được thông tin Webhook' }, 400);
+    }
+  }
+
+  if (method === 'POST' && path === '/api/telegram/setup-webhook') {
+    try {
+      const res = await setupTelegramBotWebhook({
+        db: env.DB,
+        env,
+        origin: url.origin,
+      });
+      return json({ data: res }, res.ok ? 200 : 400);
+    } catch (err) {
+      return json({ error: err instanceof Error ? err.message : 'Không cài đặt được Telegram Webhook' }, 400);
+    }
   }
 
   // Product / Service Catalog API (SSRF-protected remote sync + JSON mapping + saved preset menu)
@@ -3807,7 +4242,13 @@ export default {
     }
 
     if (env.ASSETS) {
-      const assetRes = await env.ASSETS.fetch(request);
+      if (request.method === 'POST') {
+        return Response.redirect(url.toString(), 303);
+      }
+      let assetRes = await env.ASSETS.fetch(request);
+      if (assetRes.status === 405) {
+        assetRes = await env.ASSETS.fetch(new Request(url.toString(), { method: 'GET', headers: request.headers }));
+      }
       const secured = withSecurityHeaders(assetRes);
       if (url.pathname === '/sw.js') {
         const headers = new Headers(secured.headers);
@@ -3879,8 +4320,10 @@ export default {
     }
   },
 
-  async scheduled(_controller: ScheduledController, env: Env, ctx: ExecutionContext): Promise<void> {
+  async scheduled(controller: ScheduledController, env: Env, ctx: ExecutionContext): Promise<void> {
     const allowLocal = env.ALLOW_LOCAL_WEBHOOKS === 'true';
+    const scheduledMinute = new Date(controller?.scheduledTime || Date.now()).getUTCMinutes();
+    const shouldPruneAuth = scheduledMinute < 5;
     const work = Promise.all([
       retryDueDeliveries(env.DB, allowLocal, async (txId) => {
         const row = await env.DB
@@ -3896,7 +4339,8 @@ export default {
           await Promise.all(expired.map((link) => broadcastRealtimePaymentLink(env, link)));
         }
       }),
-      pruneExpiredAuthArtifacts(env.DB),
+      shouldPruneAuth ? pruneExpiredAuthArtifacts(env.DB) : Promise.resolve(),
+      expireDueTelegramQrSessions(env.DB, env),
     ]).then(() => syncRealtimeAlarmFromDb(env));
     if (ctx?.waitUntil) ctx.waitUntil(work);
     await work;

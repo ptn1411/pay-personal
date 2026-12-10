@@ -27,6 +27,7 @@ import {
   Sparkles,
   FlaskConical,
   Bug,
+  HandCoins,
 } from 'lucide-react';
 import type {
   BugReportInitialContext,
@@ -62,6 +63,7 @@ import { LoginView } from './views/LoginView';
 import { DashboardView } from './views/DashboardView';
 import type { SettingsSection } from './views/SettingsView';
 
+const DebtsView = lazy(() => import('./views/DebtsView'));
 const TransactionsView = lazy(() =>
   import('./views/TransactionsView').then((m) => ({ default: m.TransactionsView })),
 );
@@ -127,6 +129,7 @@ function RouteFallback() {
 export type ActiveTab =
   | 'dashboard'
   | 'transactions'
+  | 'debts'
   | 'orders'
   | 'vietqr'
   | 'qrdisplay'
@@ -142,6 +145,7 @@ export type ActiveTab =
 const VALID_TABS: readonly ActiveTab[] = [
   'dashboard',
   'transactions',
+  'debts',
   'orders',
   'vietqr',
   'qrdisplay',
@@ -157,7 +161,8 @@ const VALID_TABS: readonly ActiveTab[] = [
 
 const TAB_META: Record<ActiveTab, { label: string; shortDesc: string }> = {
   dashboard: { label: 'Tổng quan', shortDesc: 'Thu chi hôm nay & tình hình cửa hàng' },
-  transactions: { label: 'Lịch sử giao dịch', shortDesc: 'Tra cứu tiền vào, tiền ra & tải bảng kê Excel' },
+  transactions: { label: 'Lịch sử giao dịch', shortDesc: 'Tra cứu tiền vào, tiền ra & xuất file CSV' },
+  debts: { label: 'Quản lý vay / nợ', shortDesc: 'Theo dõi cho vay, đi vay, trả nhiều đợt & tạo QR thu nợ' },
   orders: { label: 'Link thu tiền', shortDesc: 'Gửi link cho khách & tự kiểm tra đủ, thiếu, dư tiền' },
   vietqr: { label: 'Tạo mã QR nhận tiền', shortDesc: 'Tạo ảnh mã QR kèm số tiền và mã đơn hàng' },
   qrdisplay: { label: 'Màn hình QR tại quầy', shortDesc: 'Hiện mã QR cỡ lớn cho khách quét & báo tiền về ngay' },
@@ -584,6 +589,7 @@ function WorkspaceShell() {
       label: 'Sổ giao dịch & Tự động',
       items: [
         { key: 'transactions', label: 'Lịch sử giao dịch', icon: <ListOrdered size={16} strokeWidth={1.85} aria-hidden="true" /> },
+        { key: 'debts', label: 'Quản lý vay / nợ', icon: <HandCoins size={16} strokeWidth={1.85} aria-hidden="true" /> },
         { key: 'inbound', label: 'Kết nối nhận tin', icon: <Inbox size={16} strokeWidth={1.85} aria-hidden="true" /> },
         { key: 'parser', label: 'Universal Parser', icon: <FlaskConical size={16} strokeWidth={1.85} aria-hidden="true" /> },
         { key: 'mailbox', label: 'Hộp thư đến', icon: <Mail size={16} strokeWidth={1.85} aria-hidden="true" /> },
@@ -907,6 +913,16 @@ function WorkspaceShell() {
                 onNavigate={navigate}
               />
             )}
+            {tab === 'debts' && (
+              <DebtsView
+                refreshTrigger={refreshTick}
+                onTransactionCreated={() => {
+                  setRefreshTick((n) => n + 1);
+                  setLastSyncClock(formatClock(new Date()));
+                }}
+                onOpenSettings={(section) => openSettings(section)}
+              />
+            )}
             {tab === 'webhooks' && <WebhooksView refreshTrigger={refreshTick} />}
             {tab === 'mcp' && (
               <McpControlView
@@ -1013,7 +1029,7 @@ function WorkspaceShell() {
         open={bugModalOpen}
         initialContext={bugInitialContext}
         activeTab={tab}
-        upstreamRepo={versionStatus?.upstream_repo}
+        upstreamRepo="trunghieuth10/pay-personal"
         realtimeStatus={realtimeStatus}
         isOnline={pwa.isOnline}
         onClose={() => setBugModalOpen(false)}

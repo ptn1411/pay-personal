@@ -6,7 +6,7 @@ import {
   runUniversalParserEngine,
 } from '../shared/universal-parser';
 import { callOpenAiCompatibleChat, extractOpenAiTextAndJson } from './openai-compat';
-import { extractOrderId, isExplicitNonTransactionNotice } from './parser';
+import { extractOrderId, isExplicitNonTransactionNotice, parseNumericVnd } from './parser';
 
 export type AiClassifierProviderUsed =
   | 'openai_compatible'
@@ -81,10 +81,12 @@ export function shouldInvokeAiFallback(
     return true;
   }
 
-  // Regex rejected, but text contains currency/payment cues -> let AI rescue novel app/wallet formats
+  // Regex rejected, but text contains currency/payment/bank cues -> let AI extract transaction details
   const hasMoneyOrPaymentCue =
-    /\d[\d.,]*\s*(?:k|đ|₫|d|vnd|vnđ)(?![A-Za-z0-9_])/i.test(cleanText) ||
-    /(?:nhận|nhan|chuyển|chuyen|thanh toán|thanh toan|nạp|nap|tiền|tien|số dư|so du|thu hộ|thu ho|giao dịch|giao dich|balance|credit|debit)/i.test(
+    /\d[\d.,]*\s*(?:k|tr|triệu|trieu|đ|₫|d|vnd|vnđ)(?![A-Za-z0-9_])/i.test(cleanText) ||
+    /\b(?:vnd|vnđ)\s*\d/i.test(cleanText) ||
+    /[+-]\s*\d{1,3}(?:[.,]\d{3})+/.test(cleanText) ||
+    /(?:nhận|nhan|chuyển|chuyen|thanh toán|thanh toan|nạp|nap|rút|rut|tiền|tien|số dư|so du|biến động|bien dong|sao kê|sao ke|thu hộ|thu ho|giao dịch|giao dich|tài khoản|tai khoan|\btk\s*\d|\bck\b|momo|zalopay|vnpay|vietcombank|vcb|techcombank|tcb|mbbank|\bmb\b|acb|bidv|vietinbank|tpbank|vpbank|sacombank|\bvib\b|hdbank|\bmsb\b|\bocb\b|seabank|cake|timo|balance|credit|debit|transfer|payment|received|credited|debited)/i.test(
       cleanText,
     );
   return hasMoneyOrPaymentCue;
@@ -99,6 +101,24 @@ export function isAiRuntimeAvailable(
     Boolean(settings.ai_custom_base_url?.trim()) &&
     Boolean(settings.ai_custom_text_model?.trim());
   return hasCustom || Boolean(env.AI);
+}
+
+function parseAiAmount(raw: unknown): number {
+  if (typeof raw === 'number') {
+    return Number.isFinite(raw) && raw > 0 ? Math.round(raw) : 0;
+  }
+  if (typeof raw !== 'string') return 0;
+  const trimmed = raw.trim();
+  if (!trimmed) return 0;
+  const shorthand = trimmed.match(/^([+-]?\d+(?:[.,]\d+)?)\s*(k|nghin|ngàn|tr|trieu|triệu)$/i);
+  if (shorthand) {
+    const num = Number(shorthand[1].replace(',', '.'));
+    if (!Number.isFinite(num) || num <= 0) return 0;
+    const unit = shorthand[2].toLowerCase();
+    const mult = unit.startsWith('tr') ? 1_000_000 : 1_000;
+    return Math.round(num * mult);
+  }
+  return parseNumericVnd(trimmed).amount;
 }
 
 function applyClassifiedPayload(params: {
@@ -123,7 +143,7 @@ function applyClassifiedPayload(params: {
     };
   }
 
-  const numericAmt = Math.round(Number(data.amount || 0));
+  const numericAmt = parseAiAmount(data.amount);
   if (!Number.isFinite(numericAmt) || numericAmt <= 0) {
     return {
       usedAi: true,

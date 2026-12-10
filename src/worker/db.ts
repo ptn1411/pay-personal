@@ -1,3 +1,4 @@
+import { normalizeReportExcludeRules, shouldAutoExcludeFromReport } from '../shared/report-exclude';
 import type {
   AccountBalanceSummary,
   AdminAuthMethod,
@@ -5,10 +6,20 @@ import type {
   AdminSessionRecord,
   AiProviderMode,
   AppSettings,
+  ReportExcludeRule,
   BankAccountRecord,
+  KnownAccountOption,
   BillSeqMode,
   CatalogItem,
+  CreateDebtInput,
+  CreateDebtPaymentInput,
   DashboardSummary,
+  DebtDirection,
+  DebtPaymentRecord,
+  DebtRecord,
+  DebtStatus,
+  DebtSummary,
+  UpdateDebtInput,
   HalftonePreset,
   InboundEventRecord,
   McpOauthClientRecord,
@@ -19,6 +30,7 @@ import type {
   PublicPaymentCheckout,
   TransactionDirection,
   TransactionRecord,
+  TransactionTagRecord,
   UniversalParserConfig,
   WebhookDeliveryRecord,
   WebhookRule,
@@ -28,7 +40,7 @@ import {
   parseUniversalParserConfigJson,
 } from '../shared/universal-parser';
 import { DEFAULT_AUTHORIZED_EMAIL_SENDERS, findBank } from '../shared/banks';
-import { normalizeAccountNumber } from '../shared/vietqr';
+import { matchSavedBankAccount, normalizeAccountNumber, parseAccountAliases } from '../shared/vietqr';
 import { sanitizeHalftonePreset } from '../shared/halftone';
 import {
   DEFAULT_CATALOG_MAPPING,
@@ -63,20 +75,26 @@ export function redactSettingsForClient(settings: AppSettings): AppSettings {
     ai_custom_api_key: maskSecretPreview(settings.ai_custom_api_key),
     catalog_api_key: maskSecretPreview(settings.catalog_api_key),
     telegram_bot_token: maskSecretPreview(settings.telegram_bot_token),
+    telegram_webhook_has_secret: Boolean(settings.telegram_webhook_secret),
+    telegram_webhook_secret: '',
   };
 }
 
 const initializedDbs = new WeakSet<object>();
+const inFlightSchemaPromises = new WeakMap<object, Promise<void>>();
 const ftsAvailableDbs = new WeakSet<object>();
 
 export const TX_SUMMARY_COLUMNS =
-  'id, order_id, reference_code, amount, bank_code, bank_name, account_number, sender_name, transaction_type, transaction_date, description, balance_after, source, webhook_status, created_at';
+  'id, order_id, reference_code, amount, bank_code, bank_name, account_number, sender_name, transaction_type, transaction_date, description, balance_after, source, webhook_status, exclude_from_report, created_at';
 
 const CACHE_TTL_MS = 5000;
+const KNOWN_ACCOUNTS_CACHE_TTL_MS = 30_000;
 const settingsCache = new WeakMap<object, Map<string, { value: AppSettings; expiresAt: number }>>();
 const secretsCache = new WeakMap<object, Map<string, { value: RuntimeSecrets; expiresAt: number }>>();
 const universalParserCache = new WeakMap<object, { value: UniversalParserConfig; expiresAt: number }>();
 const bankAccountsCache = new WeakMap<object, { value: BankAccountRecord[]; expiresAt: number }>();
+const knownAccountsCache = new WeakMap<object, { value: KnownAccountOption[]; expiresAt: number }>();
+const dashboardCache = new WeakMap<object, { value: DashboardSummary; expiresAt: number }>();
 
 function getEnvSignature(env: Env): string {
   return `${env.ADMIN_PASSWORD || ''}|${env.SESSION_SECRET || ''}|${env.INGEST_SECRET || ''}`;
@@ -84,15 +102,28 @@ function getEnvSignature(env: Env): string {
 
 /** Invalidate cached bank accounts list for a D1 instance after mutation. */
 export function invalidateBankAccountsCache(db: D1Database): void {
-  bankAccountsCache.delete(db as unknown as object);
+  const dbKey = db as unknown as object;
+  bankAccountsCache.delete(dbKey);
+  knownAccountsCache.delete(dbKey);
+  dashboardCache.delete(dbKey);
+}
+
+/** Invalidate short-lived dashboard and known-account caches after transaction mutations. */
+export function invalidateTransactionCaches(db: D1Database): void {
+  const dbKey = db as unknown as object;
+  knownAccountsCache.delete(dbKey);
+  dashboardCache.delete(dbKey);
 }
 
 /** Invalidate in-isolate micro-caches for settings and runtime secrets on a D1 instance. */
 export function invalidateSettingsCache(db: D1Database): void {
-  settingsCache.delete(db as unknown as object);
-  secretsCache.delete(db as unknown as object);
-  universalParserCache.delete(db as unknown as object);
-  bankAccountsCache.delete(db as unknown as object);
+  const dbKey = db as unknown as object;
+  settingsCache.delete(dbKey);
+  secretsCache.delete(dbKey);
+  universalParserCache.delete(dbKey);
+  bankAccountsCache.delete(dbKey);
+  knownAccountsCache.delete(dbKey);
+  dashboardCache.delete(dbKey);
 }
 
 /** Whether FTS5 full-text search is active on the given D1 instance. */
@@ -137,6 +168,7 @@ const BOOTSTRAP_STATEMENTS = [
     balance_after INTEGER,
     source TEXT NOT NULL DEFAULT 'email',
     webhook_status TEXT NOT NULL DEFAULT 'pending',
+    exclude_from_report INTEGER NOT NULL DEFAULT 0,
     raw_data TEXT,
     created_at TEXT NOT NULL
   )`,
@@ -189,6 +221,7 @@ const BOOTSTRAP_STATEMENTS = [
     account_number TEXT NOT NULL,
     account_holder TEXT NOT NULL,
     default_prefix TEXT NOT NULL DEFAULT 'DH',
+    aliases_json TEXT NOT NULL DEFAULT '[]',
     is_default INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL
   )`,
@@ -322,6 +355,67 @@ const BOOTSTRAP_STATEMENTS = [
     updated_at TEXT NOT NULL
   )`,
   `CREATE INDEX IF NOT EXISTS idx_api_keys_active ON api_keys(is_active, id DESC)`,
+  `CREATE TABLE IF NOT EXISTS transaction_tags (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL COLLATE NOCASE UNIQUE,
+    color TEXT NOT NULL DEFAULT '#2563eb',
+    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+  )`,
+  `CREATE TABLE IF NOT EXISTS transaction_tag_links (
+    transaction_id INTEGER NOT NULL,
+    tag_id INTEGER NOT NULL,
+    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+    PRIMARY KEY (transaction_id, tag_id),
+    FOREIGN KEY (transaction_id) REFERENCES transactions(id) ON DELETE CASCADE,
+    FOREIGN KEY (tag_id) REFERENCES transaction_tags(id) ON DELETE CASCADE
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_tag_links_tag ON transaction_tag_links(tag_id, transaction_id DESC)`,
+  `CREATE INDEX IF NOT EXISTS idx_tag_links_tx ON transaction_tag_links(transaction_id)`,
+  `CREATE TABLE IF NOT EXISTS telegram_qr_sessions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    chat_id TEXT NOT NULL,
+    message_id INTEGER NOT NULL,
+    payment_link_id INTEGER,
+    order_code TEXT NOT NULL,
+    expected_amount INTEGER NOT NULL DEFAULT 0,
+    ttl_minutes INTEGER NOT NULL DEFAULT 10,
+    status TEXT NOT NULL DEFAULT 'pending',
+    expires_at TEXT NOT NULL,
+    created_at TEXT NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_tg_qr_pending ON telegram_qr_sessions(status, expires_at)`,
+  `CREATE TABLE IF NOT EXISTS debts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    direction TEXT NOT NULL CHECK (direction IN ('lend', 'borrow')),
+    counterparty_name TEXT NOT NULL,
+    counterparty_phone TEXT NOT NULL DEFAULT '',
+    title TEXT NOT NULL,
+    principal_amount REAL NOT NULL CHECK (principal_amount > 0),
+    paid_amount REAL NOT NULL DEFAULT 0,
+    interest_rate REAL NOT NULL DEFAULT 0,
+    status TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open', 'partial', 'settled', 'cancelled')),
+    started_at TEXT NOT NULL,
+    due_date TEXT,
+    settled_at TEXT,
+    linked_transaction_id INTEGER,
+    note TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+    updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_debts_dir_status ON debts(direction, status, id DESC)`,
+  `CREATE INDEX IF NOT EXISTS idx_debts_due ON debts(due_date)`,
+  `CREATE INDEX IF NOT EXISTS idx_debts_counterparty ON debts(counterparty_name)`,
+  `CREATE TABLE IF NOT EXISTS debt_payments (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    debt_id INTEGER NOT NULL,
+    amount REAL NOT NULL CHECK (amount > 0),
+    paid_at TEXT NOT NULL,
+    note TEXT NOT NULL DEFAULT '',
+    linked_transaction_id INTEGER,
+    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+    FOREIGN KEY (debt_id) REFERENCES debts(id) ON DELETE CASCADE
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_debt_payments_debt ON debt_payments(debt_id, paid_at DESC, id DESC)`,
   `CREATE TABLE IF NOT EXISTS tx_global_stats (
     id INTEGER PRIMARY KEY CHECK (id = 1),
     total_count INTEGER NOT NULL DEFAULT 0,
@@ -478,6 +572,18 @@ export async function consumeActionRateLimit(
 export async function ensureSchema(db: D1Database): Promise<void> {
   const dbKey = db as unknown as object;
   if (initializedDbs.has(dbKey)) return;
+  const existingPromise = inFlightSchemaPromises.get(dbKey);
+  if (existingPromise) return existingPromise;
+
+  const initPromise = runEnsureSchema(db, dbKey).finally(() => {
+    inFlightSchemaPromises.delete(dbKey);
+  });
+  inFlightSchemaPromises.set(dbKey, initPromise);
+  return initPromise;
+}
+
+async function runEnsureSchema(db: D1Database, dbKey: object): Promise<void> {
+  if (initializedDbs.has(dbKey)) return;
 
   // Ensure older mcp_oauth_tokens tables have previous_refresh_token_hash before creating idx_mcp_oauth_tokens_prev_rt
   const oauthInfo = await db.prepare('PRAGMA table_info(mcp_oauth_tokens)').all<{ name: string }>();
@@ -495,6 +601,18 @@ export async function ensureSchema(db: D1Database): Promise<void> {
   } catch {
     // Exotic SQLite shim lacking FTS5: fall back to escaped LIKE transparently
     ftsOk = false;
+  }
+
+  // Migrate older databases that created bank_accounts without aliases_json
+  const bankAccInfo = await db.prepare('PRAGMA table_info(bank_accounts)').all<{ name: string }>();
+  if (bankAccInfo.results.length > 0 && !bankAccInfo.results.some((r) => String(r.name) === 'aliases_json')) {
+    await db.prepare("ALTER TABLE bank_accounts ADD COLUMN aliases_json TEXT NOT NULL DEFAULT '[]'").run();
+  }
+
+  // Migrate older databases that created transactions without exclude_from_report
+  const txInfo = await db.prepare('PRAGMA table_info(transactions)').all<{ name: string }>();
+  if (txInfo.results.length > 0 && !txInfo.results.some((r) => String(r.name) === 'exclude_from_report')) {
+    await db.prepare('ALTER TABLE transactions ADD COLUMN exclude_from_report INTEGER NOT NULL DEFAULT 0').run();
   }
 
   // Migrate older databases that created payment_links prior to 0004
@@ -601,6 +719,19 @@ function parseJsonArray(raw: unknown): string[] {
   return [];
 }
 
+function parseJsonObjectArray(raw: unknown): unknown[] {
+  if (Array.isArray(raw)) return raw;
+  if (typeof raw === 'string' && raw.trim()) {
+    try {
+      const parsed = JSON.parse(raw);
+      return Array.isArray(parsed) ? parsed : [];
+    } catch {
+      return [];
+    }
+  }
+  return [];
+}
+
 function mapWebhookRow(row: Record<string, unknown>): WebhookRule {
   return {
     id: Number(row.id),
@@ -642,6 +773,7 @@ function mapTransactionRow(row: Record<string, unknown>): TransactionRecord {
     balance_after: row.balance_after !== null && row.balance_after !== undefined ? Number(row.balance_after) : null,
     source: String(row.source || 'email'),
     webhook_status: String(row.webhook_status || 'pending'),
+    exclude_from_report: Boolean(Number(row.exclude_from_report || 0)),
     raw_data: row.raw_data ? String(row.raw_data) : null,
     created_at: String(row.created_at || ''),
   };
@@ -1052,10 +1184,25 @@ export async function getSettings(db: D1Database, env: Env): Promise<AppSettings
     telegram_bot_token: map.get('telegram_bot_token') || '',
     telegram_chat_id: map.get('telegram_chat_id') || '',
     telegram_enabled: map.get('telegram_enabled') === 'true',
+    telegram_allowed_users: parseJsonArray(map.get('telegram_allowed_users')),
+    telegram_webhook_secret: map.get('telegram_webhook_secret') || '',
+    telegram_webhook_has_secret: Boolean(map.get('telegram_webhook_secret')),
+    telegram_qr_ttl_minutes: Math.min(1440, Math.max(1, Number(map.get('telegram_qr_ttl_minutes') || 10) || 10)),
+    telegram_hidden_chat_id: map.get('telegram_hidden_chat_id') || '',
+    telegram_hidden_mode:
+      map.get('telegram_hidden_mode') === 'parallel' || map.get('telegram_hidden_mode') === 'only_hidden'
+        ? (map.get('telegram_hidden_mode') as 'parallel' | 'only_hidden')
+        : 'same',
+    report_exclude_rules: map.has('report_exclude_rules')
+      ? normalizeReportExcludeRules(parseJsonObjectArray(map.get('report_exclude_rules')))
+      : [],
     ai_fallback_enabled: map.has('ai_fallback_enabled')
       ? map.get('ai_fallback_enabled') === 'true'
       : true,
-    ai_model: map.get('ai_model')?.trim() || '@cf/meta/llama-3.1-8b-instruct-fp8',
+    ai_model:
+      !map.get('ai_model')?.trim() || ['@cf/meta/llama-3.1-8b-instruct-fp8', '@cf/qwen/qwen3-30b-a3b-fp8', '@cf/google/gemma-3-12b-it'].includes(map.get('ai_model')!.trim())
+        ? '@cf/meta/llama-3.2-3b-instruct'
+        : map.get('ai_model')!.trim(),
     ai_provider: map.get('ai_provider') === 'openai_compatible' ? 'openai_compatible' : 'workers_ai',
     ai_custom_base_url: map.get('ai_custom_base_url') ?? '',
     ai_custom_api_key: map.get('ai_custom_api_key') ?? '',
@@ -1177,6 +1324,35 @@ export async function updateSettings(
   }
   if (patch.telegram_enabled !== undefined) {
     entries.push(['telegram_enabled', patch.telegram_enabled ? 'true' : 'false']);
+  }
+  if (patch.telegram_allowed_users !== undefined) {
+    const rawList = Array.isArray(patch.telegram_allowed_users)
+      ? patch.telegram_allowed_users
+      : String(patch.telegram_allowed_users || '').split(/[\s,;]+/);
+    const cleanUsers = Array.from(
+      new Set(rawList.map((u) => String(u).trim()).filter((u) => /^-?\d{4,20}$/.test(u))),
+    );
+    entries.push(['telegram_allowed_users', JSON.stringify(cleanUsers)]);
+  }
+  if (patch.telegram_webhook_secret !== undefined) {
+    const cleanSec = String(patch.telegram_webhook_secret || '').trim();
+    if (cleanSec) entries.push(['telegram_webhook_secret', cleanSec]);
+  }
+  if (patch.telegram_qr_ttl_minutes !== undefined) {
+    const ttl = Math.min(1440, Math.max(1, Math.round(Number(patch.telegram_qr_ttl_minutes) || 10)));
+    entries.push(['telegram_qr_ttl_minutes', String(ttl)]);
+  }
+  if (patch.telegram_hidden_chat_id !== undefined) {
+    entries.push(['telegram_hidden_chat_id', String(patch.telegram_hidden_chat_id || '').trim()]);
+  }
+  if (patch.telegram_hidden_mode !== undefined) {
+    const rawMode = String(patch.telegram_hidden_mode || '').trim();
+    const cleanMode = rawMode === 'parallel' || rawMode === 'only_hidden' ? rawMode : 'same';
+    entries.push(['telegram_hidden_mode', cleanMode]);
+  }
+  if (patch.report_exclude_rules !== undefined) {
+    const cleanRules = normalizeReportExcludeRules(patch.report_exclude_rules);
+    entries.push(['report_exclude_rules', JSON.stringify(cleanRules)]);
   }
   if (patch.ai_fallback_enabled !== undefined) {
     entries.push(['ai_fallback_enabled', patch.ai_fallback_enabled ? 'true' : 'false']);
@@ -1573,6 +1749,9 @@ export interface TransactionQueryFilters {
   webhook_status?: string;
   date_from?: string;
   date_to?: string;
+  tag_id?: number;
+  exclude_hidden?: boolean;
+  report_visibility?: 'all' | 'visible' | 'hidden';
 }
 
 function vnDateStartUtcIso(ymd: string): string | null {
@@ -1639,6 +1818,15 @@ export function buildTransactionWhere(
     clauses.push('transaction_date <= ?');
     params.push(endIso);
   }
+  if (filters.tag_id && Number.isInteger(Number(filters.tag_id)) && Number(filters.tag_id) > 0) {
+    clauses.push('id IN (SELECT transaction_id FROM transaction_tag_links WHERE tag_id = ?)');
+    params.push(Number(filters.tag_id));
+  }
+  if (filters.report_visibility === 'hidden') {
+    clauses.push('COALESCE(exclude_from_report, 0) = 1');
+  } else if (filters.report_visibility === 'visible' || filters.exclude_hidden) {
+    clauses.push('COALESCE(exclude_from_report, 0) = 0');
+  }
   if (filters.search?.trim()) {
     const rawSearch = filters.search.trim();
     const ftsQuery = useFts ? buildFtsMatchQuery(rawSearch) : null;
@@ -1684,9 +1872,11 @@ export async function listTransactions(
 
   const [countRes, dataRes] = await db.batch([countStmt, dataStmt]);
   const countRow = countRes.results[0] as { cnt?: number } | undefined;
+  const rows = (dataRes.results as Record<string, unknown>[]).map(mapTransactionRow);
+  await attachTagsToTransactions(db, rows);
 
   return {
-    data: (dataRes.results as Record<string, unknown>[]).map(mapTransactionRow),
+    data: rows,
     total: Number(countRow?.cnt || 0),
     page,
     limit,
@@ -1703,7 +1893,208 @@ export async function getTransactionDetail(db: D1Database, id: number): Promise<
   if (!row) return null;
   const tx = mapTransactionRow(row);
   tx.deliveries = ((delivRes.results || []) as Record<string, unknown>[]).map(mapDeliveryRow);
+  await attachTagsToTransactions(db, [tx]);
+  const originDebt = await db
+    .prepare(
+      'SELECT id, direction, counterparty_name, title, status, principal_amount, paid_amount FROM debts WHERE linked_transaction_id = ? ORDER BY id DESC LIMIT 1',
+    )
+    .bind(id)
+    .first<Record<string, unknown>>();
+  if (originDebt) {
+    tx.linked_debt = {
+      id: Number(originDebt.id),
+      direction: originDebt.direction === 'borrow' ? 'borrow' : 'lend',
+      counterparty_name: String(originDebt.counterparty_name || ''),
+      title: String(originDebt.title || ''),
+      status: String(originDebt.status || 'open') as DebtStatus,
+      remaining_amount: Math.max(0, Number(originDebt.principal_amount || 0) - Number(originDebt.paid_amount || 0)),
+      link_role: 'origin',
+    };
+  } else {
+    const payDebt = await db
+      .prepare(
+        `SELECT d.id, d.direction, d.counterparty_name, d.title, d.status, d.principal_amount, d.paid_amount
+         FROM debt_payments p
+         JOIN debts d ON d.id = p.debt_id
+         WHERE p.linked_transaction_id = ?
+         ORDER BY p.id DESC LIMIT 1`,
+      )
+      .bind(id)
+      .first<Record<string, unknown>>();
+    if (payDebt) {
+      tx.linked_debt = {
+        id: Number(payDebt.id),
+        direction: payDebt.direction === 'borrow' ? 'borrow' : 'lend',
+        counterparty_name: String(payDebt.counterparty_name || ''),
+        title: String(payDebt.title || ''),
+        status: String(payDebt.status || 'open') as DebtStatus,
+        remaining_amount: Math.max(0, Number(payDebt.principal_amount || 0) - Number(payDebt.paid_amount || 0)),
+        link_role: 'payment',
+      };
+    } else {
+      tx.linked_debt = null;
+    }
+  }
   return tx;
+}
+
+const ALLOWED_TAG_COLORS = new Set([
+  '#2563eb', '#059669', '#d97706', '#dc2626', '#7c3aed', '#db2777', '#0891b2', '#475569',
+]);
+
+async function attachTagsToTransactions(db: D1Database, txs: TransactionRecord[]): Promise<void> {
+  if (txs.length === 0) return;
+  const ids = txs.map((t) => t.id);
+  const map = new Map<number, TransactionTagRecord[]>();
+  for (const t of txs) {
+    t.tags = [];
+    map.set(t.id, t.tags);
+  }
+  for (let i = 0; i < ids.length; i += 90) {
+    const chunk = ids.slice(i, i + 90);
+    const placeholders = chunk.map(() => '?').join(', ');
+    const { results } = await db
+      .prepare(
+        `SELECT tl.transaction_id, tg.id, tg.name, tg.color, tg.created_at
+         FROM transaction_tag_links tl
+         JOIN transaction_tags tg ON tg.id = tl.tag_id
+         WHERE tl.transaction_id IN (${placeholders})
+         ORDER BY tg.name ASC`,
+      )
+      .bind(...chunk)
+      .all<Record<string, unknown>>();
+    for (const r of results) {
+      const list = map.get(Number(r.transaction_id));
+      if (list) {
+        list.push({
+          id: Number(r.id),
+          name: String(r.name || ''),
+          color: String(r.color || '#2563eb'),
+          created_at: String(r.created_at || ''),
+        });
+      }
+    }
+  }
+}
+
+export async function listTransactionTags(db: D1Database): Promise<TransactionTagRecord[]> {
+  await ensureSchema(db);
+  const { results } = await db
+    .prepare(
+      `SELECT tg.id, tg.name, tg.color, tg.created_at, COUNT(tl.transaction_id) AS tx_count
+       FROM transaction_tags tg
+       LEFT JOIN transaction_tag_links tl ON tl.tag_id = tg.id
+       GROUP BY tg.id
+       ORDER BY tg.name ASC`,
+    )
+    .all<Record<string, unknown>>();
+  return results.map((r) => ({
+    id: Number(r.id),
+    name: String(r.name || ''),
+    color: String(r.color || '#2563eb'),
+    count: Number(r.tx_count || 0),
+    created_at: String(r.created_at || ''),
+  }));
+}
+
+export async function createTransactionTag(
+  db: D1Database,
+  input: { name: string; color?: string },
+): Promise<TransactionTagRecord> {
+  await ensureSchema(db);
+  const name = String(input.name || '').replace(/\s+/g, ' ').trim();
+  if (!name) throw new TransactionValidationError('Tên thẻ không được để trống');
+  if (name.length > 40) throw new TransactionValidationError('Tên thẻ tối đa 40 ký tự');
+  const rawColor = String(input.color || '#2563eb').trim().toLowerCase();
+  const color = /^#[0-9a-f]{6}$/.test(rawColor) ? rawColor : ALLOWED_TAG_COLORS.has(rawColor) ? rawColor : '#2563eb';
+  const existing = await db
+    .prepare('SELECT id, name, color, created_at FROM transaction_tags WHERE name = ? LIMIT 1')
+    .bind(name)
+    .first<Record<string, unknown>>();
+  if (existing) {
+    return {
+      id: Number(existing.id),
+      name: String(existing.name),
+      color: String(existing.color),
+      created_at: String(existing.created_at),
+    };
+  }
+  const nowIso = new Date().toISOString();
+  const res = await db
+    .prepare('INSERT INTO transaction_tags (name, color, created_at) VALUES (?, ?, ?)')
+    .bind(name, color, nowIso)
+    .run();
+  return {
+    id: Number(res.meta.last_row_id),
+    name,
+    color,
+    count: 0,
+    created_at: nowIso,
+  };
+}
+
+export async function deleteTransactionTag(db: D1Database, tagId: number): Promise<boolean> {
+  await ensureSchema(db);
+  await db.prepare('DELETE FROM transaction_tag_links WHERE tag_id = ?').bind(tagId).run();
+  const res = await db.prepare('DELETE FROM transaction_tags WHERE id = ?').bind(tagId).run();
+  return Number(res.meta.changes || 0) > 0;
+}
+
+export async function setTransactionTags(db: D1Database, txId: number, tagIds: number[]): Promise<TransactionTagRecord[]> {
+  await ensureSchema(db);
+  const cleanTagIds = Array.from(
+    new Set(tagIds.map((v) => Math.floor(Number(v))).filter((v) => Number.isInteger(v) && v > 0)),
+  ).slice(0, 30);
+  const statements: D1PreparedStatement[] = [
+    db.prepare('DELETE FROM transaction_tag_links WHERE transaction_id = ?').bind(txId),
+  ];
+  const nowIso = new Date().toISOString();
+  for (const tagId of cleanTagIds) {
+    statements.push(
+      db
+        .prepare('INSERT OR IGNORE INTO transaction_tag_links (transaction_id, tag_id, created_at) VALUES (?, ?, ?)')
+        .bind(txId, tagId, nowIso),
+    );
+  }
+  await db.batch(statements);
+  const detail = await getTransactionDetail(db, txId);
+  return detail?.tags || [];
+}
+
+export async function bulkTagTransactions(
+  db: D1Database,
+  txIds: number[],
+  tagId: number,
+  action: 'add' | 'remove' = 'add',
+): Promise<number> {
+  await ensureSchema(db);
+  const cleanTxIds = Array.from(
+    new Set(txIds.map((v) => Math.floor(Number(v))).filter((v) => Number.isInteger(v) && v > 0)),
+  ).slice(0, 200);
+  if (cleanTxIds.length === 0 || !Number.isInteger(tagId) || tagId <= 0) return 0;
+  const nowIso = new Date().toISOString();
+  const statements: D1PreparedStatement[] = [];
+  if (action === 'remove') {
+    for (let i = 0; i < cleanTxIds.length; i += 90) {
+      const chunk = cleanTxIds.slice(i, i + 90);
+      const placeholders = chunk.map(() => '?').join(', ');
+      statements.push(
+        db
+          .prepare(`DELETE FROM transaction_tag_links WHERE tag_id = ? AND transaction_id IN (${placeholders})`)
+          .bind(tagId, ...chunk),
+      );
+    }
+  } else {
+    for (const txId of cleanTxIds) {
+      statements.push(
+        db
+          .prepare('INSERT OR IGNORE INTO transaction_tag_links (transaction_id, tag_id, created_at) VALUES (?, ?, ?)')
+          .bind(txId, tagId, nowIso),
+      );
+    }
+  }
+  await db.batch(statements);
+  return cleanTxIds.length;
 }
 
 export class TransactionValidationError extends Error {
@@ -1741,6 +2132,86 @@ function normalizeTransactionDatePatch(raw: unknown, existingIso: string): strin
     throw new TransactionValidationError('Thời gian giao dịch không hợp lệ');
   }
   return normalized;
+}
+
+export interface CreateManualTransactionInput {
+  transaction_type: 'credit' | 'debit';
+  amount: number;
+  bank_code?: string;
+  bank_name?: string;
+  account_number?: string | null;
+  description?: string;
+  transaction_date?: string;
+  sender_name?: string | null;
+  exclude_from_report?: boolean;
+}
+
+export async function createManualTransaction(
+  db: D1Database,
+  input: CreateManualTransactionInput,
+): Promise<TransactionRecord> {
+  await ensureSchema(db);
+  const amount = Math.round(Number(input.amount));
+  if (!Number.isFinite(amount) || amount <= 0) {
+    throw new Error('Số tiền phải là số dương lớn hơn 0');
+  }
+  const direction: 'credit' | 'debit' = input.transaction_type === 'credit' ? 'credit' : 'debit';
+  const rawCode = String(input.bank_code || 'CASH').trim().toUpperCase() || 'CASH';
+  const bankInfo = rawCode === 'CASH' ? null : findBank(rawCode);
+  const bankCode = bankInfo?.code || rawCode;
+  let bankName = String(input.bank_name || '').trim() || (bankCode === 'CASH' ? 'Tiền mặt / Ghi tay' : bankInfo?.shortName || bankCode);
+  let accountNumber = input.account_number ? normalizeAccountNumber(input.account_number) : null;
+
+  if (bankCode !== 'CASH') {
+    const saved = await listBankAccounts(db);
+    const matched = matchSavedBankAccount(bankCode, accountNumber, saved);
+    if (matched) {
+      accountNumber = normalizeAccountNumber(matched.account_number);
+      if (!input.bank_name?.trim()) bankName = matched.bank_name;
+    }
+  }
+
+  const nowIso = new Date().toISOString();
+  const txDateIso = (() => {
+    if (input.transaction_date?.trim()) {
+      const parsedMs = Date.parse(input.transaction_date.trim());
+      if (Number.isFinite(parsedMs)) return new Date(parsedMs).toISOString();
+    }
+    return nowIso;
+  })();
+
+  const description = String(input.description || '').trim().slice(0, 300) || (direction === 'credit' ? 'Thu tiền thủ công' : 'Chi tiền thủ công');
+  const senderName = input.sender_name ? String(input.sender_name).trim().slice(0, 120) : null;
+  const excludeFlag = input.exclude_from_report ? 1 : 0;
+
+  const ins = await db
+    .prepare(
+      `INSERT INTO transactions (
+        order_id, reference_code, amount, bank_code, bank_name, account_number,
+        sender_name, transaction_type, transaction_date, description, balance_after,
+        source, webhook_status, exclude_from_report, raw_data, created_at
+      ) VALUES (NULL, NULL, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 'manual', 'no_endpoint', ?, ?, ?)`,
+    )
+    .bind(
+      amount,
+      bankCode,
+      bankName,
+      accountNumber,
+      senderName,
+      direction,
+      txDateIso,
+      description,
+      excludeFlag,
+      JSON.stringify({ source: 'manual', bank_code: bankCode, account_number: accountNumber }),
+      nowIso,
+    )
+    .run();
+
+  const txId = Number(ins.meta.last_row_id);
+  invalidateTransactionCaches(db);
+  const detail = await getTransactionDetail(db, txId);
+  if (!detail) throw new Error('Không thể đọc lại giao dịch vừa tạo');
+  return detail;
 }
 
 export async function updateTransaction(
@@ -1812,6 +2283,10 @@ export async function updateTransaction(
   }
 
   const nextDate = normalizeTransactionDatePatch(patch.transaction_date, existing.transaction_date);
+  const nextExcludeFromReport =
+    patch.exclude_from_report !== undefined
+      ? Boolean(patch.exclude_from_report)
+      : Boolean(existing.exclude_from_report);
 
   const coreChanged =
     nextAmount !== existing.amount ||
@@ -1830,7 +2305,8 @@ export async function updateTransaction(
     .prepare(
       `UPDATE transactions
        SET amount = ?, transaction_type = ?, bank_code = ?, bank_name = ?, account_number = ?,
-           order_id = ?, reference_code = ?, sender_name = ?, description = ?, balance_after = ?, transaction_date = ?
+           order_id = ?, reference_code = ?, sender_name = ?, description = ?, balance_after = ?, transaction_date = ?,
+           exclude_from_report = ?
        WHERE id = ?`,
     )
     .bind(
@@ -1845,6 +2321,7 @@ export async function updateTransaction(
       nextDescription,
       nextBalance,
       nextDate,
+      nextExcludeFromReport ? 1 : 0,
       id,
     )
     .run();
@@ -1863,6 +2340,7 @@ export async function updateTransaction(
     description: nextDescription,
     balance_after: nextBalance,
     transaction_date: nextDate,
+    exclude_from_report: nextExcludeFromReport,
   };
 
   const prevLinkRow = await db
@@ -1930,6 +2408,10 @@ export async function updateTransaction(
     if (newlyMatched) updatedLinks.push(newlyMatched);
   }
 
+  if (Array.isArray(patch.tag_ids)) {
+    await setTransactionTags(db, id, patch.tag_ids as number[]);
+  }
+  invalidateTransactionCaches(db);
   const updatedDetail = await getTransactionDetail(db, id);
   return {
     transaction: updatedDetail ?? nextTx,
@@ -1971,6 +2453,7 @@ export async function exportTransactionsCsv(db: D1Database, filters: Transaction
     'Nội dung',
     'Nguồn',
     'Trạng thái Webhook',
+    'Ẩn báo cáo',
   ];
 
   const lines = [headers.join(',')];
@@ -1990,6 +2473,7 @@ export async function exportTransactionsCsv(db: D1Database, filters: Transaction
         tx.description || '',
         tx.source,
         tx.webhook_status,
+        tx.exclude_from_report ? 'Có' : 'Không',
       ]
         .map(escapeCsv)
         .join(','),
@@ -2003,6 +2487,18 @@ function getVietnamDateString(date: Date): string {
   return vn.toISOString().slice(0, 10);
 }
 
+function parseAliasesColumn(raw: unknown): string[] {
+  if (typeof raw === 'string' && raw.trim().startsWith('[')) {
+    try {
+      const arr = JSON.parse(raw) as unknown;
+      if (Array.isArray(arr)) return parseAccountAliases(arr.map((x) => String(x ?? '')));
+    } catch {
+      // fall through
+    }
+  }
+  return parseAccountAliases(typeof raw === 'string' ? raw : '');
+}
+
 function mapBankAccountRow(r: Record<string, unknown>): BankAccountRecord {
   return {
     id: Number(r.id),
@@ -2012,6 +2508,7 @@ function mapBankAccountRow(r: Record<string, unknown>): BankAccountRecord {
     account_number: normalizeAccountNumber(r.account_number as string | null | undefined),
     account_holder: String(r.account_holder),
     default_prefix: String(r.default_prefix || 'DH'),
+    aliases: parseAliasesColumn(r.aliases_json),
     is_default: Boolean(Number(r.is_default)),
     created_at: String(r.created_at || ''),
   };
@@ -2022,21 +2519,34 @@ function resolveAccountSummaryEntry(
   rawBankCode: string,
   rawAccountNumber: string | null | undefined,
   fallbackBankName?: string | null,
+  savedAccounts?: BankAccountRecord[],
 ): { key: string; entry: AccountBalanceSummary } {
   const code = String(rawBankCode || 'OTHER').toUpperCase();
   const rawAcc = normalizeAccountNumber(rawAccountNumber);
-  const maskedSuffix = rawAcc.match(/^[xX*]+(\d{4,})$/)?.[1];
 
   let targetKey: string | undefined;
-  if (rawAcc) {
+  if (savedAccounts && savedAccounts.length > 0) {
+    const matched = matchSavedBankAccount(code, rawAcc, savedAccounts);
+    if (matched) {
+      const candidateKey = `${matched.bank_code.toUpperCase()}::${normalizeAccountNumber(matched.account_number)}`;
+      if (accSummaryMap.has(candidateKey)) {
+        targetKey = candidateKey;
+      }
+    }
+  }
+
+  if (!targetKey && rawAcc) {
     const exactKey = `${code}::${rawAcc}`;
     if (accSummaryMap.has(exactKey)) {
       targetKey = exactKey;
-    } else if (maskedSuffix) {
-      for (const [k, item] of accSummaryMap.entries()) {
-        if (item.bank_code.toUpperCase() === code && normalizeAccountNumber(item.account_number).endsWith(maskedSuffix)) {
-          targetKey = k;
-          break;
+    } else {
+      const maskedSuffix = rawAcc.match(/^[xX*]+(\d{2,})$/)?.[1];
+      if (maskedSuffix) {
+        for (const [k, item] of accSummaryMap.entries()) {
+          if (item.bank_code.toUpperCase() === code && normalizeAccountNumber(item.account_number).endsWith(maskedSuffix)) {
+            targetKey = k;
+            break;
+          }
         }
       }
     }
@@ -2064,7 +2574,13 @@ function resolveAccountSummaryEntry(
 
 export async function getDashboardSummary(db: D1Database): Promise<DashboardSummary> {
   await ensureSchema(db);
-  const now = new Date();
+  const dbKey = db as unknown as object;
+  const nowMs = Date.now();
+  const cachedDash = dashboardCache.get(dbKey);
+  if (cachedDash && cachedDash.expiresAt > nowMs) {
+    return cachedDash.value;
+  }
+  const now = new Date(nowMs);
   const todayVn = getVietnamDateString(now);
   const sevenDaysAgo = new Date(now.getTime() - 6 * 24 * 3600 * 1000);
   const sevenDaysYmd = getVietnamDateString(sevenDaysAgo);
@@ -2094,6 +2610,7 @@ export async function getDashboardSummary(db: D1Database): Promise<DashboardSumm
           COUNT(*) AS tx_cnt
          FROM transactions
          WHERE transaction_date >= ?
+           AND COALESCE(exclude_from_report, 0) = 0
          GROUP BY vn_day, transaction_type, bank_code, acc_num`,
       )
       .bind(sevenDaysStartIso),
@@ -2166,6 +2683,7 @@ export async function getDashboardSummary(db: D1Database): Promise<DashboardSumm
       code,
       r.account_number,
       recentBankNameByCode.get(code),
+      savedAccounts,
     );
     if (!entry.last_tx_at || (r.last_tx_at && r.last_tx_at > entry.last_tx_at)) {
       entry.last_tx_at = r.last_tx_at;
@@ -2181,7 +2699,7 @@ export async function getDashboardSummary(db: D1Database): Promise<DashboardSumm
     transaction_date: string;
   }>) {
     if (r.balance_after === null || r.balance_after === undefined) continue;
-    const { key, entry } = resolveAccountSummaryEntry(accSummaryMap, r.bank_code, r.account_number, r.bank_name);
+    const { key, entry } = resolveAccountSummaryEntry(accSummaryMap, r.bank_code, r.account_number, r.bank_name, savedAccounts);
     const prevBalDate = latestBalanceDates.get(key);
     if (!prevBalDate || r.transaction_date > prevBalDate) {
       latestBalanceDates.set(key, r.transaction_date);
@@ -2220,6 +2738,7 @@ export async function getDashboardSummary(db: D1Database): Promise<DashboardSumm
         code,
         r.acc_num,
         recentBankNameByCode.get(code),
+        savedAccounts,
       );
       if (r.transaction_type === 'debit') entry.today_debit += amt;
       else entry.today_credit += amt;
@@ -2232,7 +2751,7 @@ export async function getDashboardSummary(db: D1Database): Promise<DashboardSumm
   const whDenom = whOk + whFail;
   const successRate = whDenom > 0 ? Math.round((whOk / whDenom) * 100) : 100;
 
-  return {
+  const summary: DashboardSummary = {
     today_credit: todayCredit,
     today_debit: todayDebit,
     today_count: todayCount,
@@ -2246,6 +2765,8 @@ export async function getDashboardSummary(db: D1Database): Promise<DashboardSumm
     recent_transactions: recentTxs,
     account_summaries: Array.from(accSummaryMap.values()),
   };
+  dashboardCache.set(dbKey, { value: summary, expiresAt: nowMs + CACHE_TTL_MS });
+  return summary;
 }
 
 export async function listWebhooks(db: D1Database, onlyActive = false): Promise<WebhookRule[]> {
@@ -2445,57 +2966,293 @@ export async function listDeliveries(
 function mapInboundRow(row: Record<string, unknown>, includePayload: boolean): InboundEventRecord {
   const payload = row.payload_json == null || row.payload_json === '' ? null : String(row.payload_json);
   const hasBodyFlag = row.has_body == null ? null : Number(row.has_body) === 1;
+  const rawTxId = row.transaction_id == null ? null : Number(row.transaction_id);
+  const txExists = row.tx_exists == null ? true : Number(row.tx_exists) === 1;
+  const orphanedTx = rawTxId !== null && !txExists;
+  const rawStatus = String(row.status || '');
+  const resolvedStatus =
+    orphanedTx && (rawStatus === 'processed' || rawStatus === 'duplicate') ? 'skipped' : rawStatus;
   return {
     id: Number(row.id),
     channel: String(row.channel || ''),
     external_event_id: String(row.external_event_id || ''),
-    status: String(row.status || ''),
+    status: resolvedStatus,
     sender: row.sender == null ? null : String(row.sender),
     recipient: row.recipient == null ? null : String(row.recipient),
     subject: row.subject == null ? null : String(row.subject),
     preview: row.preview == null ? null : String(row.preview),
     payload_json: includePayload ? payload : null,
     has_body: hasBodyFlag ?? Boolean(payload && payload.length > 2),
-    error_message: row.error_message == null ? null : String(row.error_message),
-    transaction_id: row.transaction_id == null ? null : Number(row.transaction_id),
+    error_message:
+      row.error_message != null
+        ? String(row.error_message)
+        : orphanedTx
+          ? 'Giao dịch liên kết đã bị xóa'
+          : null,
+    transaction_id: orphanedTx ? null : rawTxId,
     received_at: String(row.received_at || ''),
-    processed_at: row.processed_at == null ? null : String(row.processed_at),
+    processed_at: orphanedTx ? null : row.processed_at == null ? null : String(row.processed_at),
   };
 }
 
 export async function listInboundEvents(
   db: D1Database,
-  filters: { channel?: string; status?: string; limit?: number; includePayload?: boolean } = {},
+  filters: {
+    channel?: string;
+    status?: string;
+    box?: 'inbox' | 'spam';
+    q?: string;
+    limit?: number;
+    offset?: number;
+    includePayload?: boolean;
+  } = {},
 ): Promise<InboundEventRecord[]> {
   await ensureSchema(db);
   const includePayload = filters.includePayload !== false;
   const clauses: string[] = [];
   const params: unknown[] = [];
   if (filters.channel) {
-    clauses.push('channel = ?');
+    clauses.push('e.channel = ?');
     params.push(filters.channel);
   }
+  if (filters.box === 'inbox') {
+    clauses.push(
+      "(e.status NOT IN ('skipped', 'rejected_spoof') AND NOT (e.transaction_id IS NOT NULL AND t.id IS NULL AND e.status IN ('processed', 'duplicate')))",
+    );
+  } else if (filters.box === 'spam') {
+    clauses.push(
+      "(e.status IN ('skipped', 'rejected_spoof') OR (e.transaction_id IS NOT NULL AND t.id IS NULL AND e.status IN ('processed', 'duplicate')))",
+    );
+  }
   if (filters.status) {
-    clauses.push('status = ?');
-    params.push(filters.status);
+    if (filters.status === 'skipped') {
+      clauses.push("(e.status = 'skipped' OR (e.transaction_id IS NOT NULL AND t.id IS NULL AND e.status IN ('processed', 'duplicate')))");
+    } else if (filters.status === 'processed' || filters.status === 'duplicate') {
+      clauses.push('e.status = ? AND (e.transaction_id IS NULL OR t.id IS NOT NULL)');
+      params.push(filters.status);
+    } else {
+      clauses.push('e.status = ?');
+      params.push(filters.status);
+    }
+  }
+  if (filters.q && filters.q.trim()) {
+    const escaped = filters.q.trim().replace(/\\/g, '\\\\').replace(/%/g, '\\%').replace(/_/g, '\\_');
+    const like = `%${escaped}%`;
+    clauses.push(
+      "(COALESCE(e.sender, '') LIKE ? ESCAPE '\\' OR COALESCE(e.recipient, '') LIKE ? ESCAPE '\\' OR COALESCE(e.subject, '') LIKE ? ESCAPE '\\' OR COALESCE(e.preview, '') LIKE ? ESCAPE '\\' OR COALESCE(e.error_message, '') LIKE ? ESCAPE '\\')",
+    );
+    params.push(like, like, like, like, like);
   }
   const whereSql = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
   const limit = Math.min(200, Math.max(1, Number(filters.limit || 50)));
+  const offset = Math.max(0, Math.floor(Number(filters.offset || 0)));
   const columns = includePayload
-    ? '*'
-    : `id, channel, external_event_id, status, sender, recipient, subject, preview, error_message, transaction_id, received_at, processed_at,
-       CASE WHEN payload_json IS NOT NULL AND length(payload_json) > 2 THEN 1 ELSE 0 END AS has_body`;
+    ? 'e.*, CASE WHEN t.id IS NOT NULL THEN 1 ELSE 0 END AS tx_exists'
+    : `e.id, e.channel, e.external_event_id, e.status, e.sender, e.recipient, e.subject, e.preview, e.error_message, e.transaction_id, e.received_at, e.processed_at,
+       CASE WHEN e.payload_json IS NOT NULL AND length(e.payload_json) > 2 THEN 1 ELSE 0 END AS has_body,
+       CASE WHEN t.id IS NOT NULL THEN 1 ELSE 0 END AS tx_exists`;
   const { results } = await db
-    .prepare(`SELECT ${columns} FROM inbound_events ${whereSql} ORDER BY id DESC LIMIT ?`)
-    .bind(...params, limit)
+    .prepare(
+      `SELECT ${columns} FROM inbound_events e LEFT JOIN transactions t ON t.id = e.transaction_id ${whereSql} ORDER BY e.id DESC LIMIT ? OFFSET ?`,
+    )
+    .bind(...params, limit, offset)
     .all<Record<string, unknown>>();
   return results.map((row) => mapInboundRow(row, includePayload));
 }
 
 export async function getInboundEvent(db: D1Database, id: number): Promise<InboundEventRecord | null> {
   await ensureSchema(db);
-  const row = await db.prepare('SELECT * FROM inbound_events WHERE id = ?').bind(id).first<Record<string, unknown>>();
-  return row ? mapInboundRow(row, true) : null;
+  const row = await db
+    .prepare(
+      'SELECT e.*, CASE WHEN t.id IS NOT NULL THEN 1 ELSE 0 END AS tx_exists FROM inbound_events e LEFT JOIN transactions t ON t.id = e.transaction_id WHERE e.id = ?',
+    )
+    .bind(id)
+    .first<Record<string, unknown>>();
+  if (!row) return null;
+  if (row.transaction_id != null && Number(row.tx_exists) === 0) {
+    await db
+      .prepare(
+        "UPDATE inbound_events SET status = CASE WHEN status IN ('processed', 'duplicate') THEN 'skipped' ELSE status END, transaction_id = NULL, error_message = COALESCE(error_message, 'Giao dịch liên kết đã bị xóa'), processed_at = NULL WHERE id = ?",
+      )
+      .bind(id)
+      .run();
+  }
+  return mapInboundRow(row, true);
+}
+
+async function deleteTransactionsByIds(db: D1Database, txIds: number[]): Promise<number> {
+  const cleanTxIds = Array.from(
+    new Set(txIds.map((v) => Math.floor(Number(v))).filter((v) => Number.isInteger(v) && v > 0)),
+  );
+  if (cleanTxIds.length === 0) return 0;
+  const statements: D1PreparedStatement[] = [];
+  for (let i = 0; i < cleanTxIds.length; i += 90) {
+    const chunk = cleanTxIds.slice(i, i + 90);
+    const placeholders = chunk.map(() => '?').join(', ');
+    statements.push(
+      db
+        .prepare(
+          `UPDATE inbound_events SET status = 'skipped', transaction_id = NULL, error_message = 'Giao dịch liên kết đã bị xóa', processed_at = NULL WHERE transaction_id IN (${placeholders})`,
+        )
+        .bind(...chunk),
+      db.prepare(`DELETE FROM transaction_tag_links WHERE transaction_id IN (${placeholders})`).bind(...chunk),
+      db.prepare(`DELETE FROM webhook_deliveries WHERE transaction_id IN (${placeholders})`).bind(...chunk),
+      db.prepare(`DELETE FROM transactions WHERE id IN (${placeholders})`).bind(...chunk),
+    );
+  }
+  await db.batch(statements);
+  invalidateTransactionCaches(db);
+  return cleanTxIds.length;
+}
+
+export async function deleteInboundEvent(
+  db: D1Database,
+  id: number,
+  options: { deleteTransaction?: boolean } = {},
+): Promise<{ deleted: boolean; deletedTransactions: number }> {
+  await ensureSchema(db);
+  let deletedTransactions = 0;
+  if (options.deleteTransaction) {
+    const row = await db
+      .prepare('SELECT transaction_id FROM inbound_events WHERE id = ?')
+      .bind(id)
+      .first<{ transaction_id: number | null }>();
+    if (row?.transaction_id) {
+      deletedTransactions = await deleteTransactionsByIds(db, [Number(row.transaction_id)]);
+    }
+  }
+  const res = await db.prepare('DELETE FROM inbound_events WHERE id = ?').bind(id).run();
+  return { deleted: Number(res.meta.changes || 0) > 0, deletedTransactions };
+}
+
+export async function bulkDeleteInboundEvents(
+  db: D1Database,
+  options: { ids?: number[]; channel?: string; status?: string; all?: boolean; deleteTransaction?: boolean },
+): Promise<{ deleted: number; deletedTransactions: number }> {
+  await ensureSchema(db);
+  if (Array.isArray(options.ids) && options.ids.length > 0) {
+    const cleanIds = Array.from(
+      new Set(options.ids.map((v) => Math.floor(Number(v))).filter((v) => Number.isInteger(v) && v > 0)),
+    ).slice(0, 200);
+    if (cleanIds.length === 0) return { deleted: 0, deletedTransactions: 0 };
+    const placeholders = cleanIds.map(() => '?').join(', ');
+    let deletedTransactions = 0;
+    if (options.deleteTransaction) {
+      const { results } = await db
+        .prepare(`SELECT DISTINCT transaction_id FROM inbound_events WHERE id IN (${placeholders}) AND transaction_id IS NOT NULL`)
+        .bind(...cleanIds)
+        .all<{ transaction_id: number }>();
+      deletedTransactions = await deleteTransactionsByIds(
+        db,
+        results.map((r) => Number(r.transaction_id)),
+      );
+    }
+    const res = await db
+      .prepare(`DELETE FROM inbound_events WHERE id IN (${placeholders})`)
+      .bind(...cleanIds)
+      .run();
+    return { deleted: Number(res.meta.changes || 0), deletedTransactions };
+  }
+
+  const clauses: string[] = [];
+  const params: unknown[] = [];
+  if (options.channel) {
+    clauses.push('channel = ?');
+    params.push(options.channel);
+  }
+  if (options.status) {
+    clauses.push('status = ?');
+    params.push(options.status);
+  }
+  if (clauses.length === 0 && !options.all) {
+    return { deleted: 0, deletedTransactions: 0 };
+  }
+  const whereSql = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+  let deletedTransactions = 0;
+  if (options.deleteTransaction) {
+    const txWhere = clauses.length > 0 ? `${whereSql} AND transaction_id IS NOT NULL` : 'WHERE transaction_id IS NOT NULL';
+    const { results } = await db
+      .prepare(`SELECT DISTINCT transaction_id FROM inbound_events ${txWhere}`)
+      .bind(...params)
+      .all<{ transaction_id: number }>();
+    deletedTransactions = await deleteTransactionsByIds(
+      db,
+      results.map((r) => Number(r.transaction_id)),
+    );
+  }
+  const res = await db
+    .prepare(`DELETE FROM inbound_events ${whereSql}`)
+    .bind(...params)
+    .run();
+  return { deleted: Number(res.meta.changes || 0), deletedTransactions };
+}
+
+export async function listKnownAccounts(db: D1Database): Promise<KnownAccountOption[]> {
+  await ensureSchema(db);
+  const dbKey = db as unknown as object;
+  const now = Date.now();
+  const cached = knownAccountsCache.get(dbKey);
+  if (cached && cached.expiresAt > now) {
+    return cached.value.map((a) => ({ ...a }));
+  }
+  const saved = await listBankAccounts(db);
+  const seen = new Set<string>();
+  const out: KnownAccountOption[] = [];
+
+  for (const acc of saved) {
+    const code = acc.bank_code.trim().toUpperCase();
+    const num = normalizeAccountNumber(acc.account_number);
+    if (!code || !num) continue;
+    const key = `${code}::${num.toLowerCase()}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push({
+      id: `saved:${acc.id}`,
+      bank_code: code,
+      bank_name: acc.bank_name,
+      account_number: num,
+      account_holder: acc.account_holder || null,
+      aliases: acc.aliases || [],
+      is_saved: true,
+      is_default: acc.is_default,
+    });
+  }
+
+  const { results } = await db
+    .prepare(
+      `SELECT bank_code, MAX(bank_name) AS bank_name, account_number
+       FROM transactions
+       WHERE account_number IS NOT NULL
+         AND TRIM(account_number) != ''
+         AND bank_code IS NOT NULL
+         AND bank_code NOT IN ('', 'CASH', 'OTHER', 'cash', 'other')
+       GROUP BY bank_code, account_number
+       ORDER BY bank_code ASC, account_number ASC`,
+    )
+    .all<Record<string, unknown>>();
+
+  for (const row of results) {
+    const code = String(row.bank_code || '').trim().toUpperCase();
+    const num = normalizeAccountNumber(row.account_number as string | null | undefined);
+    if (!code || !num) continue;
+    if (matchSavedBankAccount(code, num, saved)) continue;
+    const key = `${code}::${num.toLowerCase()}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const bankName = String(row.bank_name || '').trim() || findBank(code)?.shortName || code;
+    out.push({
+      id: `tx:${code}:${num}`,
+      bank_code: code,
+      bank_name: bankName,
+      account_number: num,
+      account_holder: null,
+      is_saved: false,
+      is_default: false,
+    });
+  }
+
+  knownAccountsCache.set(dbKey, { value: out.map((a) => ({ ...a })), expiresAt: now + KNOWN_ACCOUNTS_CACHE_TTL_MS });
+  return out;
 }
 
 export async function listBankAccounts(db: D1Database): Promise<BankAccountRecord[]> {
@@ -3417,6 +4174,524 @@ export async function deleteMcpOauthClient(db: D1Database, clientId: string): Pr
     db.prepare('DELETE FROM mcp_oauth_codes WHERE client_id = ?').bind(cleanId),
   ]);
   return Number(delClient.meta.changes || 0) > 0;
+}
+
+
+export async function applyReportExcludeRulesToExistingTransactions(
+  db: D1Database,
+  rules: ReportExcludeRule[],
+): Promise<{ matched: number; updated: number }> {
+  await ensureSchema(db);
+  const enabledRules = normalizeReportExcludeRules(rules).filter((r) => r.enabled);
+  if (enabledRules.length === 0) return { matched: 0, updated: 0 };
+
+  const { results } = await db
+    .prepare(
+      `SELECT id, bank_code, bank_name, account_number, sender_name, order_id, description, transaction_type, exclude_from_report
+       FROM transactions
+       WHERE COALESCE(exclude_from_report, 0) = 0
+       ORDER BY id DESC
+       LIMIT 2000`,
+    )
+    .all<Record<string, unknown>>();
+
+  const toExcludeIds: number[] = [];
+  for (const row of results) {
+    if (
+      shouldAutoExcludeFromReport(
+        {
+          bank_code: row.bank_code ? String(row.bank_code) : null,
+          bank_name: row.bank_name ? String(row.bank_name) : null,
+          account_number: row.account_number ? String(row.account_number) : null,
+          sender_name: row.sender_name ? String(row.sender_name) : null,
+          order_id: row.order_id ? String(row.order_id) : null,
+          description: row.description ? String(row.description) : null,
+          transaction_type: row.transaction_type ? String(row.transaction_type) : null,
+        },
+        enabledRules,
+      )
+    ) {
+      toExcludeIds.push(Number(row.id));
+    }
+  }
+
+  let updated = 0;
+  for (let i = 0; i < toExcludeIds.length; i += 80) {
+    const chunk = toExcludeIds.slice(i, i + 80);
+    const placeholders = chunk.map(() => '?').join(', ');
+    const res = await db
+      .prepare(`UPDATE transactions SET exclude_from_report = 1 WHERE id IN (${placeholders})`)
+      .bind(...chunk)
+      .run();
+    updated += Number(res.meta.changes || 0);
+  }
+  return { matched: toExcludeIds.length, updated };
+}
+
+
+// ── Quản lý Vay / Nợ (Debts & Loans) ─────────────────────────────────────────
+
+function todayVnIsoDate(): string {
+  const now = new Date(Date.now() + 7 * 3600 * 1000);
+  return now.toISOString().slice(0, 10);
+}
+
+function addDaysIso(isoDate: string, days: number): string {
+  const d = new Date(`${isoDate}T00:00:00Z`);
+  if (Number.isNaN(d.getTime())) return isoDate;
+  d.setUTCDate(d.getUTCDate() + days);
+  return d.toISOString().slice(0, 10);
+}
+
+function mapDebtPaymentRow(row: Record<string, unknown>): DebtPaymentRecord {
+  return {
+    id: Number(row.id),
+    debt_id: Number(row.debt_id),
+    amount: Number(row.amount || 0),
+    paid_at: String(row.paid_at || ''),
+    note: String(row.note || ''),
+    linked_transaction_id: row.linked_transaction_id != null ? Number(row.linked_transaction_id) : null,
+    created_at: String(row.created_at || ''),
+  };
+}
+
+function mapDebtRow(row: Record<string, unknown>, todayIso = todayVnIsoDate()): DebtRecord {
+  const principal = Math.max(0, Number(row.principal_amount || 0));
+  const paid = Math.max(0, Number(row.paid_amount || 0));
+  const remaining = Math.max(0, principal - paid);
+  const status = (String(row.status || 'open') as DebtStatus);
+  const dueDate = row.due_date ? String(row.due_date) : null;
+  const active = status === 'open' || status === 'partial';
+  const soonLimit = addDaysIso(todayIso, 7);
+  const isOverdue = Boolean(active && dueDate && dueDate < todayIso);
+  const isDueSoon = Boolean(active && dueDate && dueDate >= todayIso && dueDate <= soonLimit);
+
+  return {
+    id: Number(row.id),
+    direction: (row.direction === 'borrow' ? 'borrow' : 'lend') as DebtDirection,
+    counterparty_name: String(row.counterparty_name || ''),
+    counterparty_phone: String(row.counterparty_phone || ''),
+    title: String(row.title || ''),
+    principal_amount: principal,
+    paid_amount: paid,
+    remaining_amount: remaining,
+    interest_rate: Math.max(0, Number(row.interest_rate || 0)),
+    status,
+    started_at: String(row.started_at || todayIso),
+    due_date: dueDate,
+    settled_at: row.settled_at ? String(row.settled_at) : null,
+    linked_transaction_id: row.linked_transaction_id != null ? Number(row.linked_transaction_id) : null,
+    note: String(row.note || ''),
+    created_at: String(row.created_at || ''),
+    updated_at: String(row.updated_at || ''),
+    is_overdue: isOverdue,
+    is_due_soon: isDueSoon,
+    payments_count: row.payments_count != null ? Number(row.payments_count) : undefined,
+  };
+}
+
+async function insertDebtLinkedTransaction(
+  db: D1Database,
+  opts: {
+    amount: number;
+    transaction_type: 'credit' | 'debit';
+    description: string;
+    sender_name: string;
+    tx_date_iso?: string;
+  },
+): Promise<number> {
+  const nowIso = new Date().toISOString();
+  const txDate = opts.tx_date_iso ? `${opts.tx_date_iso.slice(0, 10)}T12:00:00.000Z` : nowIso;
+  const ref = `DEBT-${Date.now().toString(36).toUpperCase()}-${Math.random().toString(36).slice(2, 6).toUpperCase()}`;
+  const res = await db
+    .prepare(
+      `INSERT INTO transactions (
+        order_id, reference_code, amount, bank_code, bank_name, account_number,
+        sender_name, transaction_type, transaction_date, description, balance_after,
+        source, webhook_status, exclude_from_report, raw_data, created_at
+      ) VALUES (NULL, ?, ?, 'CASH', 'Sổ Vay/Nợ', NULL, ?, ?, ?, ?, NULL, 'debt', 'no_endpoint', 0, ?, ?)`,
+    )
+    .bind(
+      ref,
+      Math.round(opts.amount),
+      opts.sender_name || null,
+      opts.transaction_type,
+      txDate,
+      opts.description,
+      opts.description,
+      nowIso,
+    )
+    .run();
+  return Number(res.meta.last_row_id);
+}
+
+export async function listDebts(
+  db: D1Database,
+  filters?: {
+    direction?: string;
+    status?: string;
+    q?: string;
+  },
+): Promise<{ items: DebtRecord[]; summary: DebtSummary }> {
+  await ensureSchema(db);
+  const todayIso = todayVnIsoDate();
+  const rowsRes = await db
+    .prepare(
+      `SELECT d.*,
+        (SELECT COUNT(*) FROM debt_payments p WHERE p.debt_id = d.id) AS payments_count
+       FROM debts d
+       ORDER BY
+         CASE WHEN d.status IN ('open', 'partial') THEN 0 ELSE 1 END ASC,
+         CASE WHEN d.due_date IS NOT NULL AND d.due_date < ? AND d.status IN ('open', 'partial') THEN 0 ELSE 1 END ASC,
+         COALESCE(d.due_date, '9999-12-31') ASC,
+         d.id DESC`,
+    )
+    .bind(todayIso)
+    .all();
+
+  const allItems = (rowsRes.results || []).map((r) => mapDebtRow(r as Record<string, unknown>, todayIso));
+
+  const summary: DebtSummary = {
+    total_lend_principal: 0,
+    total_lend_remaining: 0,
+    total_borrow_principal: 0,
+    total_borrow_remaining: 0,
+    net_balance: 0,
+    open_lend_count: 0,
+    open_borrow_count: 0,
+    overdue_count: 0,
+    due_soon_count: 0,
+    settled_count: 0,
+  };
+
+  for (const item of allItems) {
+    if (item.status === 'settled') summary.settled_count += 1;
+    if (item.status === 'cancelled') continue;
+    if (item.direction === 'lend') {
+      summary.total_lend_principal += item.principal_amount;
+      summary.total_lend_remaining += item.remaining_amount;
+      if (item.status === 'open' || item.status === 'partial') summary.open_lend_count += 1;
+    } else {
+      summary.total_borrow_principal += item.principal_amount;
+      summary.total_borrow_remaining += item.remaining_amount;
+      if (item.status === 'open' || item.status === 'partial') summary.open_borrow_count += 1;
+    }
+    if (item.is_overdue) summary.overdue_count += 1;
+    if (item.is_due_soon) summary.due_soon_count += 1;
+  }
+  summary.net_balance = summary.total_lend_remaining - summary.total_borrow_remaining;
+
+  const dir = filters?.direction?.trim();
+  const st = filters?.status?.trim();
+  const q = filters?.q?.trim().toLowerCase();
+
+  const filtered = allItems.filter((item) => {
+    if (dir === 'lend' || dir === 'borrow') {
+      if (item.direction !== dir) return false;
+    }
+    if (st === 'active') {
+      if (item.status !== 'open' && item.status !== 'partial') return false;
+    } else if (st === 'overdue') {
+      if (!item.is_overdue) return false;
+    } else if (st === 'due_soon') {
+      if (!item.is_due_soon) return false;
+    } else if (st === 'open' || st === 'partial' || st === 'settled' || st === 'cancelled') {
+      if (item.status !== st) return false;
+    }
+    if (q) {
+      const hay = `${item.counterparty_name} ${item.counterparty_phone} ${item.title} ${item.note}`.toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
+    return true;
+  });
+
+  return { items: filtered, summary };
+}
+
+export async function getDebtById(db: D1Database, id: number): Promise<DebtRecord | null> {
+  await ensureSchema(db);
+  const row = await db.prepare('SELECT * FROM debts WHERE id = ?').bind(id).first();
+  if (!row) return null;
+  const paymentsRes = await db
+    .prepare('SELECT * FROM debt_payments WHERE debt_id = ? ORDER BY paid_at DESC, id DESC')
+    .bind(id)
+    .all();
+  const debt = mapDebtRow(row as Record<string, unknown>);
+  debt.payments = (paymentsRes.results || []).map((r) => mapDebtPaymentRow(r as Record<string, unknown>));
+  debt.payments_count = debt.payments.length;
+  return debt;
+}
+
+export async function createDebt(db: D1Database, input: CreateDebtInput): Promise<DebtRecord> {
+  await ensureSchema(db);
+  const direction: DebtDirection = input.direction === 'borrow' ? 'borrow' : 'lend';
+  const counterpartyName = String(input.counterparty_name || '').trim();
+  const title = String(input.title || '').trim();
+  const principal = Math.round(Number(input.principal_amount || 0));
+  if (!counterpartyName) throw new Error('Vui lòng nhập tên người vay / cho vay');
+  if (!title) throw new Error('Vui lòng nhập tiêu đề / nội dung khoản vay');
+  if (!Number.isFinite(principal) || principal <= 0) throw new Error('Số tiền gốc phải lớn hơn 0');
+
+  const counterpartyPhone = String(input.counterparty_phone || '').trim();
+  const interestRate = Math.max(0, Number(input.interest_rate || 0));
+  const startedAt = (input.started_at || todayVnIsoDate()).slice(0, 10);
+  const dueDate = input.due_date ? String(input.due_date).slice(0, 10) : null;
+  const note = String(input.note || '').trim();
+  const nowIso = new Date().toISOString();
+
+  let linkedTxId: number | null = input.linked_transaction_id ? Number(input.linked_transaction_id) : null;
+  if (input.create_transaction && !linkedTxId) {
+    const txType: 'credit' | 'debit' = direction === 'borrow' ? 'credit' : 'debit';
+    const prefix = direction === 'lend' ? 'Cho vay' : 'Đi vay';
+    linkedTxId = await insertDebtLinkedTransaction(db, {
+      amount: principal,
+      transaction_type: txType,
+      description: `[${prefix}] ${counterpartyName} - ${title}`,
+      sender_name: counterpartyName,
+      tx_date_iso: startedAt,
+    });
+  }
+
+  const ins = await db
+    .prepare(
+      `INSERT INTO debts (
+        direction, counterparty_name, counterparty_phone, title,
+        principal_amount, paid_amount, interest_rate, status,
+        started_at, due_date, settled_at, linked_transaction_id, note, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, 0, ?, 'open', ?, ?, NULL, ?, ?, ?, ?)`,
+    )
+    .bind(
+      direction,
+      counterpartyName,
+      counterpartyPhone,
+      title,
+      principal,
+      interestRate,
+      startedAt,
+      dueDate,
+      linkedTxId,
+      note,
+      nowIso,
+      nowIso,
+    )
+    .run();
+
+  const created = await getDebtById(db, Number(ins.meta.last_row_id));
+  if (!created) throw new Error('Không thể tạo khoản vay/nợ');
+  return created;
+}
+
+export async function updateDebt(db: D1Database, id: number, patch: UpdateDebtInput): Promise<DebtRecord | null> {
+  await ensureSchema(db);
+  const existing = await getDebtById(db, id);
+  if (!existing) return null;
+
+  const direction: DebtDirection = patch.direction ? (patch.direction === 'borrow' ? 'borrow' : 'lend') : existing.direction;
+  const counterpartyName = patch.counterparty_name !== undefined ? String(patch.counterparty_name).trim() : existing.counterparty_name;
+  const counterpartyPhone = patch.counterparty_phone !== undefined ? String(patch.counterparty_phone).trim() : existing.counterparty_phone;
+  const title = patch.title !== undefined ? String(patch.title).trim() : existing.title;
+  const principal = patch.principal_amount !== undefined ? Math.round(Number(patch.principal_amount)) : existing.principal_amount;
+  const interestRate = patch.interest_rate !== undefined ? Math.max(0, Number(patch.interest_rate || 0)) : existing.interest_rate;
+  const startedAt = patch.started_at !== undefined ? String(patch.started_at).slice(0, 10) : existing.started_at;
+  const dueDate = patch.due_date !== undefined ? (patch.due_date ? String(patch.due_date).slice(0, 10) : null) : existing.due_date;
+  const note = patch.note !== undefined ? String(patch.note).trim() : existing.note;
+
+  if (!counterpartyName) throw new Error('Tên đối tác không được để trống');
+  if (!title) throw new Error('Tiêu đề khoản vay không được để trống');
+  if (!Number.isFinite(principal) || principal <= 0) throw new Error('Số tiền gốc phải lớn hơn 0');
+
+  let nextStatus: DebtStatus = existing.status;
+  let settledAt: string | null = existing.settled_at;
+  if (patch.status === 'cancelled') {
+    nextStatus = 'cancelled';
+  } else if (patch.status === 'settled') {
+    nextStatus = 'settled';
+    settledAt = settledAt || todayVnIsoDate();
+  } else if (patch.status === 'open' || existing.status !== 'cancelled') {
+    if (existing.paid_amount >= principal) {
+      nextStatus = 'settled';
+      settledAt = settledAt || todayVnIsoDate();
+    } else if (existing.paid_amount > 0) {
+      nextStatus = 'partial';
+      settledAt = null;
+    } else {
+      nextStatus = 'open';
+      settledAt = null;
+    }
+  }
+
+  await db
+    .prepare(
+      `UPDATE debts
+       SET direction = ?, counterparty_name = ?, counterparty_phone = ?, title = ?,
+           principal_amount = ?, interest_rate = ?, status = ?, started_at = ?,
+           due_date = ?, settled_at = ?, note = ?, updated_at = ?
+       WHERE id = ?`,
+    )
+    .bind(
+      direction,
+      counterpartyName,
+      counterpartyPhone,
+      title,
+      principal,
+      interestRate,
+      nextStatus,
+      startedAt,
+      dueDate,
+      settledAt,
+      note,
+      new Date().toISOString(),
+      id,
+    )
+    .run();
+
+  return getDebtById(db, id);
+}
+
+export async function deleteDebt(db: D1Database, id: number): Promise<boolean> {
+  await ensureSchema(db);
+  await db.prepare('DELETE FROM debt_payments WHERE debt_id = ?').bind(id).run();
+  const res = await db.prepare('DELETE FROM debts WHERE id = ?').bind(id).run();
+  return Number(res.meta.changes || 0) > 0;
+}
+
+async function recalculateDebtTotals(db: D1Database, debtId: number): Promise<DebtRecord | null> {
+  const debtRow = await db.prepare('SELECT * FROM debts WHERE id = ?').bind(debtId).first();
+  if (!debtRow) return null;
+  const sumRow = await db
+    .prepare('SELECT COALESCE(SUM(amount), 0) AS total_paid FROM debt_payments WHERE debt_id = ?')
+    .bind(debtId)
+    .first();
+  const totalPaid = Math.max(0, Number((sumRow as Record<string, unknown> | null)?.total_paid || 0));
+  const principal = Math.max(0, Number((debtRow as Record<string, unknown>).principal_amount || 0));
+  const currentStatus = String((debtRow as Record<string, unknown>).status || 'open');
+
+  let nextStatus: DebtStatus = currentStatus === 'cancelled' ? 'cancelled' : 'open';
+  let settledAt: string | null = null;
+  if (currentStatus !== 'cancelled') {
+    if (totalPaid >= principal) {
+      nextStatus = 'settled';
+      settledAt = String((debtRow as Record<string, unknown>).settled_at || todayVnIsoDate());
+    } else if (totalPaid > 0) {
+      nextStatus = 'partial';
+    } else {
+      nextStatus = 'open';
+    }
+  }
+
+  await db
+    .prepare('UPDATE debts SET paid_amount = ?, status = ?, settled_at = ?, updated_at = ? WHERE id = ?')
+    .bind(totalPaid, nextStatus, settledAt, new Date().toISOString(), debtId)
+    .run();
+
+  return getDebtById(db, debtId);
+}
+
+export async function addDebtPayment(
+  db: D1Database,
+  debtId: number,
+  input: CreateDebtPaymentInput,
+): Promise<DebtRecord | null> {
+  await ensureSchema(db);
+  const debt = await getDebtById(db, debtId);
+  if (!debt) return null;
+
+  const amount = Math.round(Number(input.amount || 0));
+  if (!Number.isFinite(amount) || amount <= 0) throw new Error('Số tiền trả/thu phải lớn hơn 0');
+
+  const paidAt = (input.paid_at || todayVnIsoDate()).slice(0, 10);
+  const note = String(input.note || '').trim();
+  const nowIso = new Date().toISOString();
+
+  let linkedTxId: number | null = input.linked_transaction_id ? Number(input.linked_transaction_id) : null;
+  if (input.create_transaction && !linkedTxId) {
+    // Cho vay (lend) -> thu nợ về = credit; Đi vay (borrow) -> trả nợ = debit
+    const txType: 'credit' | 'debit' = debt.direction === 'lend' ? 'credit' : 'debit';
+    const prefix = debt.direction === 'lend' ? 'Thu nợ' : 'Trả nợ';
+    linkedTxId = await insertDebtLinkedTransaction(db, {
+      amount,
+      transaction_type: txType,
+      description: `[${prefix}] ${debt.counterparty_name} - ${debt.title}${note ? ` (${note})` : ''}`,
+      sender_name: debt.counterparty_name,
+      tx_date_iso: paidAt,
+    });
+  }
+
+  await db
+    .prepare(
+      `INSERT INTO debt_payments (debt_id, amount, paid_at, note, linked_transaction_id, created_at)
+       VALUES (?, ?, ?, ?, ?, ?)`,
+    )
+    .bind(debtId, amount, paidAt, note, linkedTxId, nowIso)
+    .run();
+
+  return recalculateDebtTotals(db, debtId);
+}
+
+export async function deleteDebtPayment(
+  db: D1Database,
+  debtId: number,
+  paymentId: number,
+): Promise<DebtRecord | null> {
+  await ensureSchema(db);
+  const res = await db
+    .prepare('DELETE FROM debt_payments WHERE id = ? AND debt_id = ?')
+    .bind(paymentId, debtId)
+    .run();
+  if (Number(res.meta.changes || 0) === 0) return getDebtById(db, debtId);
+  return recalculateDebtTotals(db, debtId);
+}
+
+export async function exportDebtsCsv(
+  db: D1Database,
+  filters?: { direction?: string; status?: string; q?: string },
+): Promise<string> {
+  const { items } = await listDebts(db, filters);
+  const esc = (v: unknown): string => {
+    const s = String(v ?? '').replace(/\r?\n/g, ' ');
+    return /[",]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+  };
+  const statusLabel: Record<DebtStatus, string> = {
+    open: 'Chưa trả',
+    partial: 'Trả một phần',
+    settled: 'Đã tất toán',
+    cancelled: 'Đã huỷ',
+  };
+  const header = [
+    'ID',
+    'Loại',
+    'Đối tác',
+    'SĐT / Liên hệ',
+    'Khoản vay',
+    'Tiền gốc',
+    'Đã trả/thu',
+    'Còn lại',
+    'Lãi suất (%/năm)',
+    'Trạng thái',
+    'Ngày bắt đầu',
+    'Hạn trả',
+    'Ngày tất toán',
+    'Ghi chú',
+  ].join(',');
+  const lines = items.map((d) =>
+    [
+      d.id,
+      d.direction === 'lend' ? 'Cho vay (Phải thu)' : 'Đi vay (Phải trả)',
+      esc(d.counterparty_name),
+      esc(d.counterparty_phone),
+      esc(d.title),
+      d.principal_amount,
+      d.paid_amount,
+      d.remaining_amount,
+      d.interest_rate,
+      esc(d.is_overdue ? `${statusLabel[d.status]} (Quá hạn)` : statusLabel[d.status]),
+      d.started_at,
+      d.due_date || '',
+      d.settled_at || '',
+      esc(d.note),
+    ].join(','),
+  );
+  return `\uFEFF${[header, ...lines].join('\n')}`;
 }
 
 export { mapDeliveryRow, mapTransactionRow, mapWebhookRow };

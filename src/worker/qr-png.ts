@@ -59,7 +59,7 @@ function makeChunk(type: string, data: Uint8Array): Uint8Array {
 }
 
 /** Encodes a compact 24-bit Truecolor PNG with PNG Up filter (type 2) + Zlib compression. */
-export function encodeRgbPng(rgb: Uint8Array, width: number, height: number): Uint8Array {
+export function encodeRgbPng(rgb: Uint8Array, width: number, height: number, deflateLevel = 4): Uint8Array {
   const rowBytes = width * 3;
   const raw = new Uint8Array(height * (1 + rowBytes));
   for (let y = 0; y < height; y++) {
@@ -86,7 +86,7 @@ export function encodeRgbPng(rgb: Uint8Array, width: number, height: number): Ui
   ihdr[11] = 0;
   ihdr[12] = 0;
 
-  const compressed = deflateSync(raw, { level: 4 });
+  const compressed = deflateSync(raw, { level: deflateLevel });
   const sig = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10]);
   const ihdrChunk = makeChunk('IHDR', ihdr);
   const idatChunk = makeChunk('IDAT', compressed);
@@ -375,7 +375,7 @@ export function renderVietQrPng(opts: RenderVietQrPngOptions): Uint8Array {
   const showDefaultBadge = badgeClean.toLowerCase() !== 'none';
   const resolvedBadge = badgeClean && badgeClean.toLowerCase() !== 'auto' && badgeClean.toLowerCase() !== 'none'
     ? badgeClean
-    : template === 'halftone'
+    : template === 'halftone' || template === 'qronly'
       ? ''
       : 'VIETQR';
 
@@ -465,16 +465,18 @@ export function renderVietQrPng(opts: RenderVietQrPngOptions): Uint8Array {
       }
     }
 
-    return cacheQrPng(cacheKey, encodeRgbPng(canvas.data, canvas.width, canvas.height));
+    return cacheQrPng(cacheKey, encodeRgbPng(canvas.data, canvas.width, canvas.height, 1));
   }
 
   // Standard sharp geometric templates: qronly | compact | sepay | standee
+  // Enforce >= 4-module ISO/IEC 18004 quiet zone around QR so strict banking apps (CAKE, VCB, etc.) scan reliably.
   const modPx = template === 'qronly' ? 10 : 9;
+  const quietPx = modPx * 4;
   const qrSize = n * modPx;
-  const padX = template === 'qronly' ? 28 : 42;
+  const padX = template === 'qronly' ? quietPx : 42;
   const topBannerH = template === 'qronly' ? 0 : template === 'compact' ? 54 : template === 'standee' ? 92 : 76;
-  const qrTop = template === 'qronly' ? 28 : topBannerH + 28;
-  const footerH = template === 'qronly' ? 28 : template === 'compact' ? 76 : template === 'standee' ? 148 : 124;
+  const qrTop = template === 'qronly' ? quietPx : topBannerH + quietPx;
+  const footerH = template === 'qronly' ? quietPx : template === 'compact' ? 92 : template === 'standee' ? 164 : 140;
 
   const canvasW = qrSize + padX * 2;
   const canvasH = qrTop + qrSize + footerH;
@@ -516,9 +518,10 @@ export function renderVietQrPng(opts: RenderVietQrPngOptions): Uint8Array {
     );
   }
 
-  // Draw crisp dark QR modules (deep navy #0b1426 for high scanner contrast)
+  // Draw crisp dark QR modules (deep navy #0b1426 for high scanner contrast, unified with Web QR)
   const moduleDark: RgbColor = template === 'qronly' ? [11, 20, 38] : [15, 23, 42];
-  canvas.fillRect(padX - 10, qrTop - 10, qrSize + 20, qrSize + 20, [255, 255, 255]);
+  const rectPadX = Math.min(quietPx, padX - (template === 'standee' ? 12 : 0));
+  canvas.fillRect(padX - rectPadX, qrTop - quietPx, qrSize + rectPadX * 2, qrSize + quietPx * 2, [255, 255, 255]);
   for (let my = 0; my < n; my++) {
     for (let mx = 0; mx < n; mx++) {
       if (data[my * n + mx]) {
@@ -532,7 +535,7 @@ export function renderVietQrPng(opts: RenderVietQrPngOptions): Uint8Array {
   }
 
   if (template !== 'qronly') {
-    let fy = qrTop + qrSize + 20;
+    let fy = qrTop + qrSize + quietPx;
     if (opts.accountHolder && template !== 'compact') {
       canvas.drawTextCentered(canvasW / 2, fy, opts.accountHolder, 2, [15, 23, 42]);
       fy += 26;
@@ -550,5 +553,5 @@ export function renderVietQrPng(opts: RenderVietQrPngOptions): Uint8Array {
     }
   }
 
-  return cacheQrPng(cacheKey, encodeRgbPng(canvas.data, canvas.width, canvas.height));
+  return cacheQrPng(cacheKey, encodeRgbPng(canvas.data, canvas.width, canvas.height, 1));
 }

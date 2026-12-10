@@ -30,6 +30,7 @@ import {
   Volume2,
   Camera,
   X,
+  Zap,
 } from 'lucide-react';
 import type {
   AiProviderMode,
@@ -44,6 +45,8 @@ import type {
   ReceiptFontStyle,
   ReceiptLogoShape,
   ReceiptStyleConfig,
+  ReportExcludeRule,
+  TelegramHiddenRoutingMode,
 } from '../../shared/types';
 import { DEFAULT_AUTHORIZED_EMAIL_SENDERS, VIETQR_BANKS } from '../../shared/banks';
 import { normalizeAccountNumber } from '../../shared/vietqr';
@@ -97,10 +100,9 @@ import {
 export type SettingsSection = 'accounts' | 'receipt' | 'alerts' | 'parser' | 'security';
 
 const AI_MODEL_OPTIONS = [
-  { value: '@cf/meta/llama-3.1-8b-instruct-fp8', label: 'Tiêu chuẩn (Nhanh, nhẹ)' },
-  { value: '@cf/meta/llama-3.2-3b-instruct', label: 'Gọn nhẹ (Tốc độ cao)' },
-  { value: '@cf/google/gemma-3-12b-it', label: 'Hiểu tiếng Việt chi tiết' },
-  { value: '@cf/qwen/qwen3-30b-a3b-fp8', label: 'Độ chính xác cao nhất' },
+  { value: '@cf/meta/llama-3.2-3b-instruct', label: 'Tiêu chuẩn — Llama 3.2 3B (Nhanh, nhẹ)' },
+  { value: '@cf/meta/llama-4-scout-17b-16e-instruct', label: 'Cân bằng — Llama 4 Scout 17B (Đa ngôn ngữ)' },
+  { value: '@cf/meta/llama-3.3-70b-instruct-fp8-fast', label: 'Độ chính xác cao — Llama 3.3 70B Fast' },
 ] as const;
 
 interface OpenAiProviderPreset {
@@ -348,12 +350,29 @@ export function SettingsView({
   const [prefixes, setPrefixes] = useState<string[]>(['DH', 'ORD', 'PAY']);
   const [newPrefixInput, setNewPrefixInput] = useState('');
   const [strictWhitelist, setStrictWhitelist] = useState(true);
+  const [reportExcludeRules, setReportExcludeRules] = useState<ReportExcludeRule[]>([]);
+  const [newExcludeName, setNewExcludeName] = useState('');
+  const [newExcludeKeyword, setNewExcludeKeyword] = useState('');
+  const [newExcludeBank, setNewExcludeBank] = useState('');
+  const [newExcludeAccount, setNewExcludeAccount] = useState('');
+  const [newExcludeType, setNewExcludeType] = useState<'all' | 'credit' | 'debit'>('all');
+  const [applyingExcludeRules, setApplyingExcludeRules] = useState(false);
   const [allowedSendersText, setAllowedSendersText] = useState('');
   const [teleEnabled, setTeleEnabled] = useState(false);
   const [teleToken, setTeleToken] = useState('');
   const [teleChatId, setTeleChatId] = useState('');
+  const [teleHiddenChatId, setTeleHiddenChatId] = useState('');
+  const [teleHiddenMode, setTeleHiddenMode] = useState<TelegramHiddenRoutingMode>('same');
+  const [teleAllowedUsers, setTeleAllowedUsers] = useState('');
+  const [teleQrTtl, setTeleQrTtl] = useState('10');
+  const [settingUpBot, setSettingUpBot] = useState(false);
+  const [teleWebhookInfo, setTeleWebhookInfo] = useState<{
+    url: string;
+    pending_update_count: number;
+    last_error_message?: string;
+  } | null>(null);
   const [aiFallbackEnabled, setAiFallbackEnabled] = useState(true);
-  const [aiModel, setAiModel] = useState('@cf/meta/llama-3.1-8b-instruct-fp8');
+  const [aiModel, setAiModel] = useState('@cf/meta/llama-3.2-3b-instruct');
   const [aiProvider, setAiProvider] = useState<AiProviderMode>('workers_ai');
   const [aiCustomBaseUrl, setAiCustomBaseUrl] = useState('');
   const [aiCustomApiKey, setAiCustomApiKey] = useState('');
@@ -381,9 +400,13 @@ export function SettingsView({
   const [newAccNum, setNewAccNum] = useState('');
   const [newHolder, setNewHolder] = useState('');
   const [newAccPrefix, setNewAccPrefix] = useState('DH');
+  const [newAccAliases, setNewAccAliases] = useState('');
   const [newMakeDefault, setNewMakeDefault] = useState(true);
   const [savingAcc, setSavingAcc] = useState(false);
   const [confirmDelId, setConfirmDelId] = useState<number | null>(null);
+  const [editingAliasAccId, setEditingAliasAccId] = useState<number | null>(null);
+  const [editingAliasInput, setEditingAliasInput] = useState('');
+  const [savingAliasId, setSavingAliasId] = useState<number | null>(null);
 
   // Voice Announcer (device-local preferences synced across tabs via VOICE_PREFS_EVENT)
   const [voicePrefs, setVoicePrefs] = useState<VoicePrefs>(() => loadVoicePrefs());
@@ -459,12 +482,17 @@ export function SettingsView({
     setCatalogPresetItems(Array.isArray(s.catalog_preset_items) ? s.catalog_preset_items : []);
     setPrefixes(s.order_prefixes);
     setStrictWhitelist(s.strict_email_whitelist);
+    setReportExcludeRules(Array.isArray(s.report_exclude_rules) ? s.report_exclude_rules : []);
     setAllowedSendersText(s.allowed_email_senders.join('\n'));
     setTeleEnabled(s.telegram_enabled);
     setTeleToken(s.telegram_bot_token);
     setTeleChatId(s.telegram_chat_id);
+    setTeleHiddenChatId(s.telegram_hidden_chat_id || '');
+    setTeleHiddenMode(s.telegram_hidden_mode || 'same');
+    setTeleAllowedUsers((s.telegram_allowed_users || []).join(', '));
+    setTeleQrTtl(String(s.telegram_qr_ttl_minutes || 10));
     setAiFallbackEnabled(s.ai_fallback_enabled);
-    setAiModel(s.ai_model || '@cf/meta/llama-3.1-8b-instruct-fp8');
+    setAiModel(s.ai_model && !['@cf/meta/llama-3.1-8b-instruct-fp8', '@cf/qwen/qwen3-30b-a3b-fp8', '@cf/google/gemma-3-12b-it'].includes(s.ai_model) ? s.ai_model : '@cf/meta/llama-3.2-3b-instruct');
     setAiProvider(s.ai_provider === 'openai_compatible' ? 'openai_compatible' : 'workers_ai');
     setAiCustomBaseUrl(s.ai_custom_base_url || '');
     setAiCustomApiKey(s.ai_custom_api_key || '');
@@ -489,6 +517,9 @@ export function SettingsView({
         api.listBankAccounts(),
       ]);
       applyLoaded(settingsRes.data);
+      if (settingsRes.data.telegram_bot_token) {
+        void api.getTelegramWebhookInfo().then((w) => setTeleWebhookInfo(w.data)).catch(() => {});
+      }
       setAccounts(accountsRes.data);
       if (accountsRes.data.length > 0) {
         setNewMakeDefault(false);
@@ -583,10 +614,19 @@ export function SettingsView({
       JSON.stringify(catalogPresetItems) !== JSON.stringify(settings.catalog_preset_items || []) ||
       prefixes.join(',') !== settings.order_prefixes.join(',') ||
       strictWhitelist !== settings.strict_email_whitelist ||
+      JSON.stringify(reportExcludeRules) !== JSON.stringify(settings.report_exclude_rules || []) ||
       parsedSenders.join('\n') !== settings.allowed_email_senders.join('\n') ||
       teleEnabled !== settings.telegram_enabled ||
       teleToken.trim() !== settings.telegram_bot_token ||
       teleChatId.trim() !== settings.telegram_chat_id ||
+      teleHiddenChatId.trim() !== (settings.telegram_hidden_chat_id || '') ||
+      teleHiddenMode !== (settings.telegram_hidden_mode || 'same') ||
+      teleAllowedUsers
+        .split(/[\s,;]+/)
+        .map((v) => v.trim())
+        .filter((v) => /^-?\d{4,20}$/.test(v))
+        .join(',') !== (settings.telegram_allowed_users || []).join(',') ||
+      Math.min(1440, Math.max(1, Number(teleQrTtl) || 10)) !== (settings.telegram_qr_ttl_minutes || 10) ||
       aiFallbackEnabled !== settings.ai_fallback_enabled ||
       aiModel.trim() !== settings.ai_model ||
       aiProvider !== (settings.ai_provider || 'workers_ai') ||
@@ -620,10 +660,15 @@ export function SettingsView({
     catalogPresetItems,
     prefixes,
     strictWhitelist,
+    reportExcludeRules,
     parsedSenders,
     teleEnabled,
     teleToken,
     teleChatId,
+    teleHiddenChatId,
+    teleHiddenMode,
+    teleAllowedUsers,
+    teleQrTtl,
     aiFallbackEnabled,
     aiModel,
     aiProvider,
@@ -874,6 +919,66 @@ export function SettingsView({
     }
   };
 
+  const handleAddExcludeRule = () => {
+    const keyword = newExcludeKeyword.trim();
+    const bankCode = newExcludeBank.trim().toUpperCase();
+    const accountNum = newExcludeAccount.trim();
+    const txType = newExcludeType;
+    if (!keyword && !bankCode && !accountNum && txType === 'all') {
+      notify('Vui lòng nhập ít nhất 1 điều kiện khớp (từ khoá, ngân hàng hoặc số tài khoản)', 'error');
+      return;
+    }
+    const name =
+      newExcludeName.trim() ||
+      [keyword && `Từ khoá: ${keyword}`, bankCode, accountNum].filter(Boolean).join(' · ') ||
+      'Quy tắc ẩn báo cáo';
+    const nextRule: ReportExcludeRule = {
+      id: `rule_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+      name: name.slice(0, 80),
+      enabled: true,
+      keyword: keyword || undefined,
+      bank_code: bankCode || undefined,
+      account_number: accountNum || undefined,
+      transaction_type: txType,
+    };
+    setReportExcludeRules((prev) => [...prev, nextRule].slice(0, 50));
+    setNewExcludeName('');
+    setNewExcludeKeyword('');
+    setNewExcludeBank('');
+    setNewExcludeAccount('');
+    setNewExcludeType('all');
+    notify('Đã thêm quy tắc — nhớ bấm "Lưu toàn bộ Cài đặt" hoặc "Áp dụng cho GD hiện có"');
+  };
+
+  const handleToggleExcludeRule = (ruleId: string) => {
+    setReportExcludeRules((prev) =>
+      prev.map((r) => (r.id === ruleId ? { ...r, enabled: !r.enabled } : r)),
+    );
+  };
+
+  const handleDeleteExcludeRule = (ruleId: string) => {
+    setReportExcludeRules((prev) => prev.filter((r) => r.id !== ruleId));
+  };
+
+  const handleApplyExcludeRulesNow = async () => {
+    setApplyingExcludeRules(true);
+    try {
+      const saved = await api.updateSettings({ report_exclude_rules: reportExcludeRules });
+      applyLoaded(saved.data);
+      const res = await api.applyReportExcludeRules(reportExcludeRules);
+      notify(
+        res.data.updated > 0
+          ? `Đã lưu quy tắc và ẩn ${res.data.updated} giao dịch hiện có khỏi báo cáo`
+          : 'Đã lưu quy tắc — không có thêm giao dịch nào mới khớp điều kiện',
+      );
+      onSettingsSaved?.();
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Áp dụng quy tắc thất bại', 'error');
+    } finally {
+      setApplyingExcludeRules(false);
+    }
+  };
+
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
     setSaving(true);
@@ -901,10 +1006,18 @@ export function SettingsView({
         catalog_preset_items: catalogPresetItems,
         order_prefixes: prefixes,
         strict_email_whitelist: strictWhitelist,
+        report_exclude_rules: reportExcludeRules,
         allowed_email_senders: parsedSenders,
         telegram_enabled: teleEnabled,
         telegram_bot_token: teleToken.trim(),
         telegram_chat_id: teleChatId.trim(),
+        telegram_hidden_chat_id: teleHiddenChatId.trim(),
+        telegram_hidden_mode: teleHiddenMode,
+        telegram_allowed_users: teleAllowedUsers
+          .split(/[\s,;]+/)
+          .map((v) => v.trim())
+          .filter((v) => /^-?\d{4,20}$/.test(v)),
+        telegram_qr_ttl_minutes: Math.min(1440, Math.max(1, Number(teleQrTtl) || 10)),
         ai_fallback_enabled: aiFallbackEnabled,
         ai_model: aiModel.trim(),
         ai_provider: aiProvider,
@@ -941,11 +1054,13 @@ export function SettingsView({
         account_number: cleanAccNum,
         account_holder: newHolder.trim().toUpperCase(),
         default_prefix: cleanPrefix,
+        aliases: newAccAliases,
         is_default: accounts.length === 0 || newMakeDefault,
       });
       setAccounts(res.data);
       setNewAccNum('');
       setNewHolder('');
+      setNewAccAliases('');
       setNewMakeDefault(false);
       onSettingsSaved?.();
       notify('Đã lưu tài khoản ngân hàng — toàn bộ màn hình QR & Thu tiền sẽ tự dùng ngay');
@@ -964,6 +1079,21 @@ export function SettingsView({
       notify('Đã đặt làm tài khoản nhận tiền mặc định');
     } catch (err) {
       notify(err instanceof Error ? err.message : 'Không thể đổi tài khoản mặc định', 'error');
+    }
+  };
+
+  const handleSaveAliases = async (id: number) => {
+    setSavingAliasId(id);
+    try {
+      const res = await api.updateBankAccount(id, { aliases: editingAliasInput });
+      setAccounts(res.data);
+      setEditingAliasAccId(null);
+      onSettingsSaved?.();
+      notify('Đã cập nhật alias cho tài khoản ngân hàng');
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Cập nhật alias thất bại', 'error');
+    } finally {
+      setSavingAliasId(null);
     }
   };
 
@@ -1168,22 +1298,86 @@ export function SettingsView({
     }
   };
 
+  const handleSaveTelegram = async () => {
+    setSaving(true);
+    try {
+      const parsedAllowed = teleAllowedUsers
+        .split(/[\s,;]+/)
+        .map((v) => v.trim())
+        .filter((v) => /^-?\d{4,20}$/.test(v));
+      const saved = await api.updateSettings({
+        telegram_enabled: teleEnabled,
+        telegram_bot_token: teleToken.trim(),
+        telegram_chat_id: teleChatId.trim(),
+        telegram_hidden_chat_id: teleHiddenChatId.trim(),
+        telegram_hidden_mode: teleHiddenMode,
+        telegram_allowed_users: parsedAllowed,
+        telegram_qr_ttl_minutes: Math.min(1440, Math.max(1, Number(teleQrTtl) || 10)),
+      });
+      applyLoaded(saved.data);
+      notify('Đã lưu cấu hình Telegram!');
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Lưu cấu hình Telegram thất bại', 'error');
+    } finally {
+      setSaving(false);
+    }
+  };
+
   const handleTestTelegram = async () => {
     setTestingTele(true);
     try {
+      const parsedAllowed = teleAllowedUsers
+        .split(/[\s,;]+/)
+        .map((v) => v.trim())
+        .filter((v) => /^-?\d{4,20}$/.test(v));
       const saved = await api.updateSettings({
         telegram_enabled: true,
         telegram_bot_token: teleToken.trim(),
         telegram_chat_id: teleChatId.trim(),
+        telegram_hidden_chat_id: teleHiddenChatId.trim(),
+        telegram_hidden_mode: teleHiddenMode,
+        telegram_allowed_users: parsedAllowed,
+        telegram_qr_ttl_minutes: Math.min(1440, Math.max(1, Number(teleQrTtl) || 10)),
       });
       applyLoaded(saved.data);
       const res = await api.testTelegram();
-      if (res.data.ok) notify('Đã gửi tin nhắn mẫu tới Telegram của bạn!');
+      if (res.data.ok) notify('Đã gửi tin nhắn mẫu tới tất cả Chat ID Telegram!');
       else notify(res.data.description || 'Gửi Telegram thất bại — hãy kiểm tra lại mã bot và Chat ID', 'error');
     } catch (err) {
       notify(err instanceof Error ? err.message : 'Lỗi kết nối Telegram', 'error');
     } finally {
       setTestingTele(false);
+    }
+  };
+
+  const handleSetupTelegramBot = async () => {
+    setSettingUpBot(true);
+    try {
+      const parsedAllowed = teleAllowedUsers
+        .split(/[\s,;]+/)
+        .map((v) => v.trim())
+        .filter((v) => /^-?\d{4,20}$/.test(v));
+      const saved = await api.updateSettings({
+        telegram_enabled: teleEnabled,
+        telegram_bot_token: teleToken.trim(),
+        telegram_chat_id: teleChatId.trim(),
+        telegram_hidden_chat_id: teleHiddenChatId.trim(),
+        telegram_hidden_mode: teleHiddenMode,
+        telegram_allowed_users: parsedAllowed,
+        telegram_qr_ttl_minutes: Math.min(1440, Math.max(1, Number(teleQrTtl) || 10)),
+      });
+      applyLoaded(saved.data);
+      const res = await api.setupTelegramBot();
+      if (res.data.info) setTeleWebhookInfo(res.data.info);
+      if (res.data.ok) {
+        notify('Đã kích hoạt Bot Telegram, Webhook & Menu lệnh (/menu, /homnay, /the)!');
+      } else {
+        notify(res.data.description || 'Không thể kích hoạt Bot Telegram', 'error');
+      }
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Lỗi cài đặt Webhook Bot Telegram', 'error');
+    } finally {
+      setSettingUpBot(false);
     }
   };
 
@@ -1357,7 +1551,7 @@ export function SettingsView({
             style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}
           >
             <Sparkles size={14} aria-hidden="true" />
-            <span>Mã đơn, Email &amp; AI</span>
+            <span>Mã đơn, Email, Ẩn BC &amp; AI</span>
           </button>
           <button
             type="button"
@@ -1422,6 +1616,55 @@ export function SettingsView({
                         <div style={{ fontSize: '12.5px', color: 'var(--ink-muted)', marginTop: 3 }}>
                           Chủ TK: <strong>{a.account_holder}</strong>
                         </div>
+                        {editingAliasAccId === a.id ? (
+                          <div style={{ display: 'flex', gap: 6, marginTop: 8, flexWrap: 'wrap', alignItems: 'center' }}>
+                            <input
+                              className="input"
+                              style={{ minWidth: 220, flex: 1, fontSize: '12.5px', padding: '5px 9px' }}
+                              placeholder="VD: Vi chinh, Quy chung, Chi tieu"
+                              value={editingAliasInput}
+                              onChange={(e) => setEditingAliasInput(e.target.value)}
+                            />
+                            <button
+                              type="button"
+                              className="btn btn-sm btn-primary"
+                              disabled={savingAliasId === a.id}
+                              onClick={() => void handleSaveAliases(a.id)}
+                            >
+                              {savingAliasId === a.id ? 'Đang lưu...' : 'Lưu alias'}
+                            </button>
+                            <button
+                              type="button"
+                              className="btn btn-sm"
+                              onClick={() => setEditingAliasAccId(null)}
+                            >
+                              Huỷ
+                            </button>
+                          </div>
+                        ) : (
+                          <div style={{ display: 'flex', alignItems: 'center', gap: 6, marginTop: 5, flexWrap: 'wrap' }}>
+                            {a.aliases && a.aliases.length > 0 ? (
+                              a.aliases.map((al) => (
+                                <span key={al} className="badge badge-neutral" style={{ fontSize: '11.5px' }}>
+                                  Alias: {al}
+                                </span>
+                              ))
+                            ) : (
+                              <span style={{ fontSize: '11.5px', color: 'var(--ink-muted)' }}>Chưa gắn alias</span>
+                            )}
+                            <button
+                              type="button"
+                              className="btn btn-sm btn-ghost"
+                              style={{ padding: '2px 7px', fontSize: '11.5px' }}
+                              onClick={() => {
+                                setEditingAliasAccId(a.id);
+                                setEditingAliasInput((a.aliases || []).join(', '));
+                              }}
+                            >
+                              Sửa alias
+                            </button>
+                          </div>
+                        )}
                       </div>
 
                       <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
@@ -1525,6 +1768,16 @@ export function SettingsView({
                   />
                 </label>
               </div>
+
+              <label className="field">
+                <span className="field-label">Alias / Tên gọi tắt (cách nhau bằng dấu phẩy — tự map khi thông báo hoặc ghi nhanh dùng chữ)</span>
+                <input
+                  className="input"
+                  placeholder="VD: Vi chinh, Quy chung, Chi tieu"
+                  value={newAccAliases}
+                  onChange={(e) => setNewAccAliases(e.target.value)}
+                />
+              </label>
 
               <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap' }}>
                 <label style={{ display: 'inline-flex', alignItems: 'center', gap: 8, fontSize: '13px', cursor: 'pointer' }}>
@@ -2833,18 +3086,131 @@ export function SettingsView({
                     </div>
                   </div>
 
-                  <label className="field">
-                    <span className="field-label">Chat ID người nhận (hoặc ID nhóm có dấu trừ -)</span>
+                  <div className="field">
+                    <label htmlFor="tele-chatid-input" className="field-label">
+                      Danh sách Chat ID nhận báo đơn (Cá nhân &amp; Nhóm)
+                    </label>
                     <input
+                      id="tele-chatid-input"
                       className="input mono"
-                      placeholder="VD: 987654321 hoặc -100123456789"
+                      placeholder="-1001234567890, 123456789 (ngăn cách bằng dấu phẩy)"
                       value={teleChatId}
                       onChange={(e) => setTeleChatId(e.target.value)}
                     />
-                  </label>
+                    <span className="field-hint">
+                      Nhập nhiều ID cá nhân hoặc ID nhóm (bắt đầu bằng -100...) cách nhau bởi dấu phẩy hoặc khoảng trắng để báo đơn đồng thời.
+                    </span>
+                  </div>
                 </div>
 
-                <div>
+                <div className="flat-well" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+                  <div>
+                    <strong style={{ fontSize: '13.5px' }}>Định tuyến riêng cho giao dịch ẩn khỏi báo cáo</strong>
+                    <div style={{ fontSize: '12.5px', color: 'var(--ink-secondary)', marginTop: 2 }}>
+                      Khi giao dịch được đánh dấu <strong>Ẩn khỏi báo cáo</strong> (thủ công hoặc tự động khớp quy tắc), bạn có thể đẩy tin sang kênh/cá nhân khác thay vì làm trôi nhóm chính.
+                    </div>
+                  </div>
+                  <div className="form-grid">
+                    <div className="field">
+                      <label htmlFor="tele-hidden-chatid-input" className="field-label">
+                        Channel / Chat ID nhận giao dịch ẩn báo cáo
+                      </label>
+                      <input
+                        id="tele-hidden-chatid-input"
+                        className="input mono"
+                        placeholder="VD: -1001234567890, @kenh_rieng, 123456789"
+                        value={teleHiddenChatId}
+                        onChange={(e) => setTeleHiddenChatId(e.target.value)}
+                      />
+                      <span className="field-hint">
+                        Để trống nếu không cần tách kênh riêng. Hỗ trợ nhiều ID hoặc @channel cách nhau bằng dấu phẩy.
+                      </span>
+                    </div>
+
+                    <div className="field">
+                      <span className="field-label">Chế độ gửi khi giao dịch bị ẩn báo cáo</span>
+                      <div className="segmented" role="group" aria-label="Chế độ gửi giao dịch ẩn báo cáo">
+                        <button
+                          type="button"
+                          aria-pressed={teleHiddenMode === 'same'}
+                          className={teleHiddenMode === 'same' ? 'is-active' : ''}
+                          onClick={() => setTeleHiddenMode('same')}
+                        >
+                          Kênh chính
+                        </button>
+                        <button
+                          type="button"
+                          aria-pressed={teleHiddenMode === 'parallel'}
+                          className={teleHiddenMode === 'parallel' ? 'is-active' : ''}
+                          onClick={() => setTeleHiddenMode('parallel')}
+                        >
+                          Gửi song song
+                        </button>
+                        <button
+                          type="button"
+                          aria-pressed={teleHiddenMode === 'only_hidden'}
+                          className={teleHiddenMode === 'only_hidden' ? 'is-active' : ''}
+                          onClick={() => setTeleHiddenMode('only_hidden')}
+                        >
+                          Chỉ gửi kênh ẩn giao dịch
+                        </button>
+                      </div>
+                      <span className="field-hint">
+                        {teleHiddenMode === 'only_hidden'
+                          ? 'Chỉ gửi vào Channel / Chat ID ẩn báo cáo đã nhập, không gửi vào Chat ID chính.'
+                          : teleHiddenMode === 'parallel'
+                            ? 'Gửi đồng thời vào cả Chat ID chính và Channel / Chat ID ẩn báo cáo.'
+                            : 'Gửi như bình thường vào Chat ID chính.'}
+                      </span>
+                    </div>
+                  </div>
+                </div>
+
+                <div className="field">
+                  <label htmlFor="tele-qr-ttl-input" className="field-label">
+                    Thời gian chờ tự xóa mã VietQR trên Telegram (phút)
+                  </label>
+                  <input
+                    id="tele-qr-ttl-input"
+                    type="number"
+                    min={1}
+                    max={1440}
+                    className="input mono"
+                    value={teleQrTtl}
+                    onChange={(e) => setTeleQrTtl(e.target.value)}
+                    style={{ maxWidth: 160 }}
+                  />
+                  <span className="field-hint">
+                    Mặc định 10 phút. Bot tự xóa ảnh QR và báo kết quả khi có thanh toán khớp hoặc hết thời gian chờ.
+                  </span>
+                </div>
+
+                <div className="field">
+                  <label htmlFor="tele-allowed-input" className="field-label">
+                    User ID được phép điều khiển Bot (Ghi GD, lọc, xem báo cáo)
+                  </label>
+                  <input
+                    id="tele-allowed-input"
+                    className="input mono"
+                    placeholder="123456789, 987654321 (bỏ trống sẽ dùng các ID ở ô trên)"
+                    value={teleAllowedUsers}
+                    onChange={(e) => setTeleAllowedUsers(e.target.value)}
+                  />
+                  <span className="field-hint">
+                    Thành viên nhắn <code>/id</code> cho Bot để lấy User ID, sau đó dán vào đây để cấp quyền dùng phím tắt &amp; lệnh.
+                  </span>
+                </div>
+
+                <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                  <button
+                    type="button"
+                    className="btn btn-primary btn-sm"
+                    disabled={saving}
+                    onClick={() => void handleSaveTelegram()}
+                  >
+                    <Save size={13} aria-hidden="true" />
+                    <span>{saving ? 'Đang lưu...' : 'Lưu cấu hình Telegram'}</span>
+                  </button>
                   <button
                     type="button"
                     className="btn btn-sm"
@@ -2854,7 +3220,34 @@ export function SettingsView({
                     <Send size={13} aria-hidden="true" />
                     <span>{testingTele ? 'Đang gửi thử...' : 'Lưu & Gửi tin nhắn thử vào Telegram'}</span>
                   </button>
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    disabled={settingUpBot || !teleToken.trim()}
+                    onClick={() => void handleSetupTelegramBot()}
+                  >
+                    <Zap size={13} aria-hidden="true" />
+                    <span>{settingUpBot ? 'Đang kích hoạt...' : 'Kích hoạt Bot & Menu lệnh'}</span>
+                  </button>
                 </div>
+
+                {teleWebhookInfo ? (
+                  <div className="flat-well" style={{ fontSize: '12.5px', lineHeight: 1.5 }}>
+                    <div>
+                      <strong>Webhook Bot:</strong>{' '}
+                      <code className="mono">{teleWebhookInfo.url || '(Chưa gắn)'}</code> · Chờ xử lý:{' '}
+                      <strong>{teleWebhookInfo.pending_update_count}</strong>
+                    </div>
+                    {teleWebhookInfo.last_error_message ? (
+                      <div style={{ color: 'var(--danger, #dc2626)', marginTop: 4 }}>
+                        <strong>Lỗi từ Telegram:</strong> {teleWebhookInfo.last_error_message}
+                        {/403/.test(teleWebhookInfo.last_error_message)
+                          ? ' — Do Cloudflare WAF/Bot Fight Mode đang chặn đường dẫn /api/telegram/webhook. Hãy tạo WAF Skip rule cho URI Path chứa /api/telegram/webhook.'
+                          : ''}
+                      </div>
+                    ) : null}
+                  </div>
+                ) : null}
               </div>
             </section>
 
@@ -3125,6 +3518,9 @@ export function SettingsView({
                       <span>Thêm</span>
                     </button>
                   </div>
+                  <span className="field-hint">
+                    Hệ thống tự động gộp danh sách tiền tố này với các tiền tố riêng được cấu hình trong mục Universal Parser.
+                  </span>
                 </div>
 
                 <hr className="section-divider" />
@@ -3521,6 +3917,197 @@ export function SettingsView({
                       )}
                     </div>
                   )}
+                </div>
+              </div>
+            </section>
+
+            <section className="panel" style={{ marginTop: 18 }}>
+              <div className="panel-header">
+                <div>
+                  <h2 style={{ display: 'flex', alignItems: 'center', gap: 7 }}>
+                    <EyeOff size={17} aria-hidden="true" />
+                    <span>Tự động ẩn khỏi báo cáo thu chi</span>
+                  </h2>
+                  <p className="panel-sub">
+                    Giao dịch khớp quy tắc bên dưới vẫn được lưu vào sổ, tìm kiếm và xuất Excel bình thường, nhưng sẽ tự động đánh dấu <strong>Ẩn khỏi báo cáo</strong> (không cộng vào báo cáo Telegram &amp; tổng quan Dashboard).
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  disabled={applyingExcludeRules || reportExcludeRules.filter((r) => r.enabled).length === 0}
+                  onClick={() => void handleApplyExcludeRulesNow()}
+                  title="Lưu quy tắc hiện tại và quét ẩn các giao dịch đã lưu trước đó"
+                >
+                  <RefreshCw size={13} className={applyingExcludeRules ? 'spin-icon' : ''} aria-hidden="true" />
+                  <span>{applyingExcludeRules ? 'Đang quét...' : 'Áp dụng cho GD hiện có'}</span>
+                </button>
+              </div>
+
+              <div className="panel-body" style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+                {reportExcludeRules.length > 0 ? (
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                    {reportExcludeRules.map((rule) => (
+                      <div
+                        key={rule.id}
+                        className="flat-well"
+                        style={{
+                          display: 'flex',
+                          flexDirection: 'column',
+                          gap: 8,
+                          opacity: rule.enabled ? 1 : 0.6,
+                          minWidth: 0,
+                        }}
+                      >
+                        <div
+                          style={{
+                            display: 'flex',
+                            alignItems: 'center',
+                            justifyContent: 'space-between',
+                            gap: 10,
+                            minWidth: 0,
+                          }}
+                        >
+                          <label
+                            style={{
+                              display: 'flex',
+                              alignItems: 'center',
+                              gap: 9,
+                              flex: 1,
+                              minWidth: 0,
+                              cursor: 'pointer',
+                            }}
+                          >
+                            <input
+                              type="checkbox"
+                              checked={rule.enabled}
+                              onChange={() => handleToggleExcludeRule(rule.id)}
+                              aria-label={`Bật/tắt quy tắc ${rule.name}`}
+                              style={{ flexShrink: 0 }}
+                            />
+                            <strong
+                              style={{
+                                fontSize: '13.5px',
+                                wordBreak: 'break-word',
+                                minWidth: 0,
+                              }}
+                            >
+                              {rule.name}
+                            </strong>
+                          </label>
+                          <button
+                            type="button"
+                            className="btn btn-sm btn-ghost"
+                            onClick={() => handleDeleteExcludeRule(rule.id)}
+                            aria-label={`Xoá quy tắc ${rule.name}`}
+                            style={{ color: 'var(--danger, #b91c1c)', flexShrink: 0 }}
+                          >
+                            <Trash2 size={13} aria-hidden="true" />
+                            <span>Xoá</span>
+                          </button>
+                        </div>
+                        <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, fontSize: '12px', paddingLeft: 24, minWidth: 0 }}>
+                          {rule.keyword && (
+                            <span
+                              className="badge badge-neutral"
+                              style={{ whiteSpace: 'normal', wordBreak: 'break-word', textAlign: 'left', maxWidth: '100%' }}
+                            >
+                              Từ khoá: <code className="mono" style={{ wordBreak: 'break-word' }}>{rule.keyword}</code>
+                            </span>
+                          )}
+                          {rule.bank_code && (
+                            <span className="badge badge-neutral">NH: {rule.bank_code}</span>
+                          )}
+                          {rule.account_number && (
+                            <span
+                              className="badge badge-neutral"
+                              style={{ whiteSpace: 'normal', wordBreak: 'break-word', textAlign: 'left', maxWidth: '100%' }}
+                            >
+                              STK: {rule.account_number}
+                            </span>
+                          )}
+                          {rule.transaction_type && rule.transaction_type !== 'all' && (
+                            <span className="badge badge-neutral">
+                              {rule.transaction_type === 'credit' ? 'Chỉ tiền vào (+)' : 'Chỉ tiền ra (-)'}
+                            </span>
+                          )}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                ) : (
+                  <div className="flat-well" style={{ fontSize: '13px', color: 'var(--ink-secondary)' }}>
+                    Chưa có quy tắc tự động ẩn nào. Bạn có thể thêm quy tắc bên dưới (VD: khớp từ khoá <code className="mono">chuyen noi bo, tiet kiem</code> hoặc theo số tài khoản riêng).
+                  </div>
+                )}
+
+                <div className="flat-well" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+                  <strong style={{ fontSize: '13px' }}>Thêm quy tắc tự động ẩn mới</strong>
+                  <div className="form-grid">
+                    <label className="field">
+                      <span className="field-label">Tên gợi nhớ</span>
+                      <input
+                        className="input"
+                        placeholder="VD: Chuyển nội bộ / Quỹ tiết kiệm"
+                        value={newExcludeName}
+                        onChange={(e) => setNewExcludeName(e.target.value)}
+                      />
+                    </label>
+                    <label className="field">
+                      <span className="field-label">Từ khoá khớp (ngăn cách bằng dấu phẩy)</span>
+                      <input
+                        className="input"
+                        placeholder="VD: chuyen noi bo, tiet kiem, rut tien"
+                        value={newExcludeKeyword}
+                        onChange={(e) => setNewExcludeKeyword(e.target.value)}
+                      />
+                    </label>
+                    <label className="field">
+                      <span className="field-label">Ngân hàng (tuỳ chọn)</span>
+                      <select
+                        className="select"
+                        value={newExcludeBank}
+                        onChange={(e) => setNewExcludeBank(e.target.value)}
+                      >
+                        <option value="">Tất cả ngân hàng</option>
+                        {VIETQR_BANKS.map((b) => (
+                          <option key={b.code} value={b.code}>
+                            {b.shortName} ({b.code})
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                    <label className="field">
+                      <span className="field-label">Số tài khoản / Tên TK (tuỳ chọn)</span>
+                      <input
+                        className="input mono"
+                        placeholder="VD: Tên tài khoản hoặc số STK"
+                        value={newExcludeAccount}
+                        onChange={(e) => setNewExcludeAccount(e.target.value)}
+                      />
+                    </label>
+                    <label className="field">
+                      <span className="field-label">Loại giao dịch</span>
+                      <select
+                        className="select"
+                        value={newExcludeType}
+                        onChange={(e) => setNewExcludeType(e.target.value as 'all' | 'credit' | 'debit')}
+                      >
+                        <option value="all">Cả tiền vào &amp; tiền ra</option>
+                        <option value="credit">Chỉ tiền vào (+)</option>
+                        <option value="debit">Chỉ tiền ra (-)</option>
+                      </select>
+                    </label>
+                  </div>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+                    <button type="button" className="btn btn-sm" onClick={handleAddExcludeRule}>
+                      <Plus size={13} aria-hidden="true" />
+                      <span>Thêm quy tắc</span>
+                    </button>
+                    <span style={{ fontSize: '12px', color: 'var(--ink-muted)' }}>
+                      Không phân biệt dấu tiếng Việt &amp; hoa/thường. Nếu điền nhiều ô (VD: Từ khoá + Ngân hàng), giao dịch phải khớp cả hai.
+                    </span>
+                  </div>
                 </div>
               </div>
             </section>

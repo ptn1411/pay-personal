@@ -15,6 +15,11 @@ import {
 } from 'lucide-react';
 import type { AppSettings, BankAccountRecord, DashboardSummary, TransactionRecord } from '../../shared/types';
 import { findBank } from '../../shared/banks';
+import {
+  buildPieBreakdown,
+  type ReportChartPeriod,
+  type ReportPieMode,
+} from '../../shared/report-charts';
 import { formatVND } from '../../shared/vietqr';
 import { api } from '../api';
 import { CopyChip, useToast } from '../components/Toast';
@@ -155,6 +160,10 @@ function buildFallback7DaySeries(txs: TransactionRecord[]) {
   return Array.from(map.values());
 }
 
+function vnIsoDateOffset(daysOffset: number): string {
+  return new Date(Date.now() + daysOffset * 86400 * 1000 + 7 * 3600 * 1000).toISOString().slice(0, 10);
+}
+
 export function DashboardView({
   onNavigate,
   onInspectTransaction,
@@ -253,6 +262,45 @@ export function DashboardView({
   }, [series, selectedDay]);
 
   const todayNet = (data?.today_credit || 0) - (data?.today_debit || 0);
+  const [piePeriod, setPiePeriod] = useState<ReportChartPeriod>('month');
+  const [pieMode, setPieMode] = useState<ReportPieMode>('pie_debit_tag');
+  const [pieTxs, setPieTxs] = useState<TransactionRecord[]>([]);
+  const [pieLoading, setPieLoading] = useState(false);
+  const [activeSliceIdx, setActiveSliceIdx] = useState<number | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    const today = vnIsoDateOffset(0);
+    const dateFrom =
+      piePeriod === 'today'
+        ? today
+        : piePeriod === '7d'
+          ? vnIsoDateOffset(-6)
+          : `${today.slice(0, 8)}01`;
+    setPieLoading(true);
+    setActiveSliceIdx(null);
+    void api
+      .listTransactions({ page: 1, limit: 200, date_from: dateFrom, date_to: today })
+      .then((res) => {
+        if (!cancelled) setPieTxs(res.data || []);
+      })
+      .catch(() => {
+        if (!cancelled) setPieTxs([]);
+      })
+      .finally(() => {
+        if (!cancelled) setPieLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [piePeriod, refreshTrigger]);
+
+  const pieBreakdown = useMemo(() => buildPieBreakdown(pieTxs, pieMode, 6), [pieTxs, pieMode]);
+  const activeSlice =
+    activeSliceIdx !== null && pieBreakdown.slices[activeSliceIdx]
+      ? pieBreakdown.slices[activeSliceIdx]
+      : null;
+
   const activeHooks = data?.active_webhooks_count ?? 0;
 
   const step1Done = (data?.total_count ?? 0) > 0;
@@ -729,6 +777,216 @@ export function DashboardView({
                 })}
               </div>
             </>
+          )}
+        </div>
+      </section>
+
+      {/* Pie / Donut Breakdown Chart */}
+      <section className="panel" style={{ marginBottom: 20 }}>
+        <div className="panel-header" style={{ flexWrap: 'wrap', gap: 10 }}>
+          <div>
+            <h2>Biểu đồ cơ cấu thu chi (Pie / Donut)</h2>
+            <p className="panel-sub">
+              Phân bổ theo thẻ phân loại, ngân hàng hoặc tỉ lệ thu/chi (tự động bỏ qua các giao dịch đã ẩn khỏi báo cáo).
+            </p>
+          </div>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+            <div className="segmented" role="tablist" aria-label="Khoảng thời gian biểu đồ tròn">
+              {(
+                [
+                  ['today', 'Hôm nay'],
+                  ['7d', '7 ngày'],
+                  ['month', 'Tháng này'],
+                ] as const
+              ).map(([p, label]) => (
+                <button
+                  key={p}
+                  type="button"
+                  role="tab"
+                  aria-selected={piePeriod === p}
+                  className={piePeriod === p ? 'is-active' : ''}
+                  onClick={() => setPiePeriod(p)}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+          </div>
+        </div>
+
+        <div className="panel-body" style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap' }}>
+            <div className="segmented" role="tablist" aria-label="Góc nhìn biểu đồ tròn">
+              {(
+                [
+                  ['pie_debit_tag', 'Chi theo thẻ'],
+                  ['pie_credit_tag', 'Thu theo thẻ'],
+                  ['pie_bank', 'Theo ngân hàng'],
+                  ['pie_inout', 'Thu vs Chi'],
+                ] as const
+              ).map(([m, label]) => (
+                <button
+                  key={m}
+                  type="button"
+                  role="tab"
+                  aria-selected={pieMode === m}
+                  className={pieMode === m ? 'is-active' : ''}
+                  onClick={() => {
+                    setPieMode(m);
+                    setActiveSliceIdx(null);
+                  }}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+            {pieBreakdown.excludedCount > 0 && (
+              <span className="badge badge-warning" title="Các giao dịch này đã bật Ẩn khỏi báo cáo">
+                Đã ẩn {pieBreakdown.excludedCount} GD khỏi biểu đồ
+              </span>
+            )}
+          </div>
+
+          {pieLoading && pieTxs.length === 0 ? (
+            <div className="skeleton" style={{ height: 210, width: '100%' }} />
+          ) : pieBreakdown.slices.length === 0 ? (
+            <div className="flat-well" style={{ textAlign: 'center', padding: '26px 16px', color: 'var(--ink-muted)', fontSize: '13.5px' }}>
+              Chưa có giao dịch tính báo cáo phù hợp trong khoảng thời gian này.
+            </div>
+          ) : (
+            <div
+              style={{
+                display: 'grid',
+                gridTemplateColumns: 'repeat(auto-fit, minmax(240px, 1fr))',
+                gap: 20,
+                alignItems: 'center',
+              }}
+            >
+              <div style={{ display: 'flex', justifyContent: 'center' }}>
+                <svg
+                  viewBox="0 0 220 220"
+                  width="220"
+                  height="220"
+                  role="img"
+                  aria-label="Biểu đồ tròn cơ cấu thu chi"
+                >
+                  {(() => {
+                    const radius = 74;
+                    const circumference = 2 * Math.PI * radius;
+                    let cumulative = 0;
+                    return pieBreakdown.slices.map((slice, idx) => {
+                      const frac = slice.value / (pieBreakdown.total || 1);
+                      const dash = frac * circumference;
+                      const offset = -cumulative * circumference;
+                      cumulative += frac;
+                      const isActive = activeSliceIdx === idx;
+                      return (
+                        <circle
+                          key={slice.label}
+                          cx="110"
+                          cy="110"
+                          r={radius}
+                          fill="transparent"
+                          stroke={slice.color}
+                          strokeWidth={isActive ? 36 : 30}
+                          strokeDasharray={`${Math.max(0, dash - 1.5)} ${circumference}`}
+                          strokeDashoffset={offset}
+                          transform="rotate(-90 110 110)"
+                          style={{ cursor: 'pointer', transition: 'stroke-width 0.15s ease' }}
+                          onMouseEnter={() => setActiveSliceIdx(idx)}
+                          onMouseLeave={() => setActiveSliceIdx(null)}
+                          onClick={() => setActiveSliceIdx(isActive ? null : idx)}
+                        >
+                          <title>{`${slice.label}: ${formatVND(slice.value)} (${slice.percent}%)`}</title>
+                        </circle>
+                      );
+                    });
+                  })()}
+                  <text
+                    x="110"
+                    y="102"
+                    textAnchor="middle"
+                    fill="var(--ink-muted)"
+                    fontSize="11"
+                    fontWeight="600"
+                  >
+                    {activeSlice ? activeSlice.label.slice(0, 18) : `TỔNG (${pieBreakdown.count} GD)`}
+                  </text>
+                  <text
+                    x="110"
+                    y="124"
+                    textAnchor="middle"
+                    fill="var(--ink-primary)"
+                    fontSize="15"
+                    fontWeight="700"
+                    fontFamily="JetBrains Mono, monospace"
+                  >
+                    {compactVndLabel(activeSlice ? activeSlice.value : pieBreakdown.total)}
+                  </text>
+                  {activeSlice && (
+                    <text
+                      x="110"
+                      y="142"
+                      textAnchor="middle"
+                      fill="var(--brand-ink)"
+                      fontSize="12"
+                      fontWeight="600"
+                      fontFamily="JetBrains Mono, monospace"
+                    >
+                      {activeSlice.percent}%
+                    </text>
+                  )}
+                </svg>
+              </div>
+
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                {pieBreakdown.slices.map((slice, idx) => {
+                  const isActive = activeSliceIdx === idx;
+                  return (
+                    <button
+                      key={slice.label}
+                      type="button"
+                      className="flat-well"
+                      onMouseEnter={() => setActiveSliceIdx(idx)}
+                      onMouseLeave={() => setActiveSliceIdx(null)}
+                      onClick={() => setActiveSliceIdx(isActive ? null : idx)}
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        gap: 10,
+                        padding: '8px 12px',
+                        textAlign: 'left',
+                        cursor: 'pointer',
+                        borderColor: isActive ? slice.color : undefined,
+                      }}
+                    >
+                      <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
+                        <span
+                          style={{
+                            width: 10,
+                            height: 10,
+                            borderRadius: 3,
+                            background: slice.color,
+                            flexShrink: 0,
+                          }}
+                        />
+                        <span style={{ fontWeight: 600, fontSize: '13px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                          {slice.label}
+                        </span>
+                        <span style={{ fontSize: '12px', color: 'var(--ink-muted)' }}>({slice.count})</span>
+                      </span>
+                      <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8, flexShrink: 0 }} className="mono">
+                        <strong style={{ fontSize: '12.5px' }}>{formatVND(slice.value)}</strong>
+                        <span className="badge badge-neutral" style={{ minWidth: 48, justifyContent: 'center' }}>
+                          {slice.percent}%
+                        </span>
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
           )}
         </div>
       </section>

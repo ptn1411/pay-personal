@@ -28,6 +28,14 @@ export interface ForwardConfirmationResult {
   confirmationLink: string | null;
 }
 
+export interface TransactionTagRecord {
+  id: number;
+  name: string;
+  color: string;
+  count?: number;
+  created_at: string;
+}
+
 export interface TransactionRecord {
   id: number;
   order_id: string | null;
@@ -43,9 +51,20 @@ export interface TransactionRecord {
   balance_after: number | null;
   source: string;
   webhook_status: string;
+  exclude_from_report?: boolean;
   raw_data: string | null;
   created_at: string;
   deliveries?: WebhookDeliveryRecord[];
+  tags?: TransactionTagRecord[];
+  linked_debt?: {
+    id: number;
+    direction: DebtDirection;
+    counterparty_name: string;
+    title: string;
+    status: DebtStatus;
+    remaining_amount: number;
+    link_role: 'origin' | 'payment';
+  } | null;
 }
 
 export interface UpdateTransactionInput {
@@ -60,7 +79,9 @@ export interface UpdateTransactionInput {
   description?: string | null;
   balance_after?: number | null;
   transaction_date?: string;
+  exclude_from_report?: boolean;
   resend_webhooks?: boolean;
+  tag_ids?: number[];
 }
 
 export interface InboundEventRecord {
@@ -131,6 +152,7 @@ export interface BankAccountRecord {
   account_number: string;
   account_holder: string;
   default_prefix: string;
+  aliases?: string[];
   is_default: boolean;
   created_at: string;
 }
@@ -316,6 +338,7 @@ export type AdminAuthMethod = 'password' | 'google' | 'cf_access';
 export type AdminPasswordSource = 'env' | 'custom' | 'generated';
 export type McpToolGroupId = 'ledger' | 'pos_qr' | 'studio' | 'ops';
 export type AiProviderMode = 'workers_ai' | 'openai_compatible';
+export type TelegramHiddenRoutingMode = 'same' | 'parallel' | 'only_hidden';
 
 export interface AdminSessionRecord {
   id: number;
@@ -349,6 +372,13 @@ export interface AppSettings {
   telegram_bot_token: string;
   telegram_chat_id: string;
   telegram_enabled: boolean;
+  telegram_allowed_users: string[];
+  telegram_webhook_secret?: string;
+  telegram_webhook_has_secret?: boolean;
+  telegram_qr_ttl_minutes: number;
+  telegram_hidden_chat_id?: string;
+  telegram_hidden_mode?: TelegramHiddenRoutingMode;
+  report_exclude_rules?: ReportExcludeRule[];
   ai_fallback_enabled: boolean;
   ai_model: string;
   ai_provider: AiProviderMode;
@@ -688,6 +718,113 @@ export interface BugReportInitialContext {
   parsedSummary?: string;
   errorStack?: string;
   activeTab?: string;
+}
+
+export interface ReportExcludeRule {
+  id: string;
+  name: string;
+  enabled: boolean;
+  keyword?: string;
+  bank_code?: string;
+  account_number?: string;
+  transaction_type?: 'all' | 'credit' | 'debit';
+}
+
+export type DebtDirection = 'lend' | 'borrow';
+
+export type DebtStatus = 'open' | 'partial' | 'settled' | 'cancelled';
+
+export interface DebtPaymentRecord {
+  id: number;
+  debt_id: number;
+  amount: number;
+  paid_at: string;
+  note: string;
+  linked_transaction_id: number | null;
+  created_at: string;
+}
+
+export interface DebtRecord {
+  id: number;
+  direction: DebtDirection;
+  counterparty_name: string;
+  counterparty_phone: string;
+  title: string;
+  principal_amount: number;
+  paid_amount: number;
+  remaining_amount: number;
+  interest_rate: number;
+  status: DebtStatus;
+  started_at: string;
+  due_date: string | null;
+  settled_at: string | null;
+  linked_transaction_id: number | null;
+  note: string;
+  created_at: string;
+  updated_at: string;
+  is_overdue: boolean;
+  is_due_soon: boolean;
+  payments_count?: number;
+  payments?: DebtPaymentRecord[];
+}
+
+export interface DebtSummary {
+  total_lend_principal: number;
+  total_lend_remaining: number;
+  total_borrow_principal: number;
+  total_borrow_remaining: number;
+  net_balance: number;
+  open_lend_count: number;
+  open_borrow_count: number;
+  overdue_count: number;
+  due_soon_count: number;
+  settled_count: number;
+}
+
+export interface CreateDebtInput {
+  direction: DebtDirection;
+  counterparty_name: string;
+  counterparty_phone?: string;
+  title: string;
+  principal_amount: number;
+  interest_rate?: number;
+  started_at?: string;
+  due_date?: string | null;
+  note?: string;
+  linked_transaction_id?: number | null;
+  create_transaction?: boolean;
+}
+
+export interface UpdateDebtInput {
+  direction?: DebtDirection;
+  counterparty_name?: string;
+  counterparty_phone?: string;
+  title?: string;
+  principal_amount?: number;
+  interest_rate?: number;
+  started_at?: string;
+  due_date?: string | null;
+  note?: string;
+  status?: DebtStatus;
+}
+
+export interface CreateDebtPaymentInput {
+  amount: number;
+  paid_at?: string;
+  note?: string;
+  linked_transaction_id?: number | null;
+  create_transaction?: boolean;
+}
+
+export interface KnownAccountOption {
+  id: string;
+  bank_code: string;
+  bank_name: string;
+  account_number: string;
+  account_holder: string | null;
+  aliases?: string[];
+  is_saved: boolean;
+  is_default: boolean;
 }
 
 export type AiTestMode = 'auto' | 'force' | 'off';

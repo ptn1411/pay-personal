@@ -11,8 +11,11 @@ import {
   Check,
   ChevronDown,
   KeyRound,
+  Send,
+  Eye,
+  EyeOff,
 } from 'lucide-react';
-import type { WebhookDeliveryRecord, WebhookRule } from '../../shared/types';
+import type { TelegramHiddenRoutingMode, WebhookDeliveryRecord, WebhookRule } from '../../shared/types';
 import { VIETQR_BANKS } from '../../shared/banks';
 import { formatVND } from '../../shared/vietqr';
 import { api } from '../api';
@@ -111,6 +114,24 @@ export function WebhooksView({ refreshTrigger = 0 }: { refreshTrigger?: number }
   const [confirmDeleteId, setConfirmDeleteId] = useState<number | null>(null);
   const [retryingDeliveryId, setRetryingDeliveryId] = useState<number | null>(null);
 
+  // Telegram settings state (synced with Settings)
+  const [teleEnabled, setTeleEnabled] = useState(false);
+  const [teleToken, setTeleToken] = useState('');
+  const [teleChatId, setTeleChatId] = useState('');
+  const [teleHiddenChatId, setTeleHiddenChatId] = useState('');
+  const [teleHiddenMode, setTeleHiddenMode] = useState<TelegramHiddenRoutingMode>('same');
+  const [showTeleToken, setShowTeleToken] = useState(false);
+  const [teleAllowedUsers, setTeleAllowedUsers] = useState('');
+  const [teleQrTtl, setTeleQrTtl] = useState('10');
+  const [savingTele, setSavingTele] = useState(false);
+  const [testingTele, setTestingTele] = useState(false);
+  const [settingUpBot, setSettingUpBot] = useState(false);
+  const [teleWebhookInfo, setTeleWebhookInfo] = useState<{
+    url: string;
+    pending_update_count: number;
+    last_error_message?: string;
+  } | null>(null);
+
   // Form Drawer State
   const formDialogRef = useRef<HTMLDialogElement>(null);
   const [editing, setEditing] = useState<WebhookRule | null>(null);
@@ -170,10 +191,126 @@ export function WebhooksView({ refreshTrigger = 0 }: { refreshTrigger?: number }
     }
   }, [deliveryStatusFilter, notify]);
 
+  const loadTelegramSettings = useCallback(async () => {
+    try {
+      const res = await api.getSettings();
+      setTeleEnabled(res.data.telegram_enabled);
+      setTeleToken(res.data.telegram_bot_token);
+      setTeleChatId(res.data.telegram_chat_id);
+      setTeleHiddenChatId(res.data.telegram_hidden_chat_id || '');
+      setTeleHiddenMode(res.data.telegram_hidden_mode || 'same');
+      setTeleAllowedUsers((res.data.telegram_allowed_users || []).join(', '));
+      setTeleQrTtl(String(res.data.telegram_qr_ttl_minutes || 10));
+      if (res.data.telegram_bot_token) {
+        void api.getTelegramWebhookInfo().then((w) => setTeleWebhookInfo(w.data)).catch(() => {});
+      }
+    } catch {
+      // non-fatal
+    }
+  }, []);
+
   useEffect(() => {
-    if (subTab === 'endpoints') void loadRules();
-    else if (subTab === 'deliveries') void loadDeliveries();
-  }, [subTab, loadRules, loadDeliveries, refreshTrigger]);
+    if (subTab === 'endpoints') {
+      void loadRules();
+      void loadTelegramSettings();
+    } else if (subTab === 'deliveries') {
+      void loadDeliveries();
+    }
+  }, [subTab, loadRules, loadTelegramSettings, loadDeliveries, refreshTrigger]);
+
+  const handleSaveTelegram = async () => {
+    setSavingTele(true);
+    try {
+      const parsedAllowed = teleAllowedUsers
+        .split(/[\s,;]+/)
+        .map((s) => s.trim())
+        .filter((s) => /^-?\d{4,20}$/.test(s));
+      const res = await api.updateSettings({
+        telegram_enabled: teleEnabled,
+        telegram_bot_token: teleToken.trim(),
+        telegram_chat_id: teleChatId.trim(),
+        telegram_hidden_chat_id: teleHiddenChatId.trim(),
+        telegram_hidden_mode: teleHiddenMode,
+        telegram_allowed_users: parsedAllowed,
+        telegram_qr_ttl_minutes: Math.min(1440, Math.max(1, Number(teleQrTtl) || 10)),
+      });
+      setTeleEnabled(res.data.telegram_enabled);
+      setTeleToken(res.data.telegram_bot_token);
+      setTeleChatId(res.data.telegram_chat_id);
+      setTeleHiddenChatId(res.data.telegram_hidden_chat_id || '');
+      setTeleHiddenMode(res.data.telegram_hidden_mode || 'same');
+      setTeleAllowedUsers((res.data.telegram_allowed_users || []).join(', '));
+      setTeleQrTtl(String(res.data.telegram_qr_ttl_minutes || 10));
+      notify('Đã lưu cấu hình Telegram!');
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Lưu cấu hình Telegram thất bại', 'error');
+    } finally {
+      setSavingTele(false);
+    }
+  };
+
+  const handleTestTelegram = async () => {
+    setTestingTele(true);
+    try {
+      const parsedAllowed = teleAllowedUsers
+        .split(/[\s,;]+/)
+        .map((s) => s.trim())
+        .filter((s) => /^-?\d{4,20}$/.test(s));
+      const saved = await api.updateSettings({
+        telegram_enabled: true,
+        telegram_bot_token: teleToken.trim(),
+        telegram_chat_id: teleChatId.trim(),
+        telegram_hidden_chat_id: teleHiddenChatId.trim(),
+        telegram_hidden_mode: teleHiddenMode,
+        telegram_allowed_users: parsedAllowed,
+        telegram_qr_ttl_minutes: Math.min(1440, Math.max(1, Number(teleQrTtl) || 10)),
+      });
+      setTeleEnabled(saved.data.telegram_enabled);
+      setTeleToken(saved.data.telegram_bot_token);
+      setTeleChatId(saved.data.telegram_chat_id);
+      setTeleHiddenChatId(saved.data.telegram_hidden_chat_id || '');
+      setTeleHiddenMode(saved.data.telegram_hidden_mode || 'same');
+      setTeleAllowedUsers((saved.data.telegram_allowed_users || []).join(', '));
+      setTeleQrTtl(String(saved.data.telegram_qr_ttl_minutes || 10));
+      const res = await api.testTelegram();
+      if (res.data.ok) notify('Đã gửi tin nhắn mẫu tới tất cả Chat ID Telegram!');
+      else notify(res.data.description || 'Gửi Telegram thất bại — hãy kiểm tra lại mã bot và Chat ID', 'error');
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Lỗi kết nối Telegram', 'error');
+    } finally {
+      setTestingTele(false);
+    }
+  };
+
+  const handleSetupTelegramBot = async () => {
+    setSettingUpBot(true);
+    try {
+      const parsedAllowed = teleAllowedUsers
+        .split(/[\s,;]+/)
+        .map((s) => s.trim())
+        .filter((s) => /^-?\d{4,20}$/.test(s));
+      await api.updateSettings({
+        telegram_enabled: teleEnabled,
+        telegram_bot_token: teleToken.trim(),
+        telegram_chat_id: teleChatId.trim(),
+        telegram_hidden_chat_id: teleHiddenChatId.trim(),
+        telegram_hidden_mode: teleHiddenMode,
+        telegram_allowed_users: parsedAllowed,
+        telegram_qr_ttl_minutes: Math.min(1440, Math.max(1, Number(teleQrTtl) || 10)),
+      });
+      const res = await api.setupTelegramBot();
+      if (res.data.info) setTeleWebhookInfo(res.data.info);
+      if (res.data.ok) {
+        notify('Đã kích hoạt Bot Telegram, Webhook & Menu lệnh (/menu, /homnay, /the)!');
+      } else {
+        notify(res.data.description || 'Không thể kích hoạt Bot Telegram', 'error');
+      }
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Lỗi cài đặt Webhook Bot Telegram', 'error');
+    } finally {
+      setSettingUpBot(false);
+    }
+  };
 
   const parsedPrefixesPreview = useMemo(
     () =>
@@ -390,7 +527,7 @@ export function WebhooksView({ refreshTrigger = 0 }: { refreshTrigger?: number }
         <div>
           <h1>Báo đơn tự động sang Web &amp; Nhóm chat</h1>
           <p>
-            Tự động báo giao dịch mới sang Website bán hàng (WordPress / WooCommerce), Google Sheets hoặc kênh chat Discord / Lark.
+            Tự động báo giao dịch mới sang Website bán hàng (WordPress / WooCommerce), Google Sheets hoặc kênh chat Telegram / Discord / Lark.
           </p>
         </div>
         <div className="header-actions">
@@ -437,7 +574,225 @@ export function WebhooksView({ refreshTrigger = 0 }: { refreshTrigger?: number }
       {subTab === 'openapi' ? (
         <OpenApiPanel refreshTrigger={refreshTrigger} />
       ) : subTab === 'endpoints' ? (
-        <section className="panel">
+        <>
+          <section className="panel" style={{ marginBottom: 16 }}>
+            <div className="panel-header">
+              <div>
+                <h2>Báo đơn qua Telegram (Cá nhân &amp; Nhóm chat)</h2>
+                <p className="panel-sub">
+                  Gửi thông báo biến động kèm thời gian giao dịch &amp; thời gian lưu sổ trực tiếp tới Telegram.
+                </p>
+              </div>
+              <span className={teleEnabled ? 'badge badge-success' : 'badge badge-neutral'}>
+                {teleEnabled ? 'Đang bật' : 'Đang tắt'}
+              </span>
+            </div>
+            <div className="panel-body" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+              <label className="switch-row" style={{ cursor: 'pointer' }}>
+                <div className="switch-copy">
+                  <strong>Bật gửi tin nhắn báo biến động qua Telegram</strong>
+                  <span>Tự động bắn tin ngay khi có giao dịch mới vào sổ.</span>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={teleEnabled}
+                  onChange={(e) => setTeleEnabled(e.target.checked)}
+                />
+              </label>
+
+              <div className="form-grid">
+                <div className="field">
+                  <label htmlFor="wh-tele-token" className="field-label">
+                    Bot Token (@BotFather)
+                  </label>
+                  <div className="input-with-action">
+                    <input
+                      id="wh-tele-token"
+                      type={showTeleToken ? 'text' : 'password'}
+                      className="input mono"
+                      value={teleToken}
+                      onChange={(e) => setTeleToken(e.target.value)}
+                      placeholder="123456789:AA..."
+                      autoComplete="off"
+                    />
+                    <button
+                      type="button"
+                      className="btn btn-sm btn-ghost"
+                      onClick={() => setShowTeleToken((v) => !v)}
+                      aria-label={showTeleToken ? 'Ẩn Bot Token' : 'Hiện Bot Token'}
+                    >
+                      {showTeleToken ? <EyeOff size={14} /> : <Eye size={14} />}
+                    </button>
+                  </div>
+                </div>
+                <div className="field">
+                  <label htmlFor="wh-tele-chatid" className="field-label">
+                    Danh sách Chat ID nhận báo đơn (Cá nhân &amp; Nhóm)
+                  </label>
+                  <input
+                    id="wh-tele-chatid"
+                    type="text"
+                    className="input mono"
+                    value={teleChatId}
+                    onChange={(e) => setTeleChatId(e.target.value)}
+                    placeholder="-1001234567890, 123456789 (ngăn cách bằng dấu phẩy)"
+                  />
+                  <span className="field-hint">
+                    Nhập nhiều ID cá nhân hoặc ID nhóm (bắt đầu bằng -100...) cách nhau bởi dấu phẩy hoặc khoảng trắng để báo đơn đồng thời.
+                  </span>
+                </div>
+              </div>
+
+              <div className="flat-well" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+                <div>
+                  <strong style={{ fontSize: '13.5px' }}>Định tuyến riêng cho giao dịch ẩn khỏi báo cáo</strong>
+                  <div style={{ fontSize: '12.5px', color: 'var(--ink-secondary)', marginTop: 2 }}>
+                    Khi giao dịch được đánh dấu <strong>Ẩn khỏi báo cáo</strong> (thủ công hoặc tự động khớp quy tắc), bạn có thể đẩy tin sang kênh/cá nhân khác thay vì làm trôi nhóm chính.
+                  </div>
+                </div>
+                <div className="form-grid">
+                  <div className="field">
+                    <label htmlFor="wh-tele-hidden-chatid" className="field-label">
+                      Channel / Chat ID nhận giao dịch ẩn báo cáo
+                    </label>
+                    <input
+                      id="wh-tele-hidden-chatid"
+                      type="text"
+                      className="input mono"
+                      value={teleHiddenChatId}
+                      onChange={(e) => setTeleHiddenChatId(e.target.value)}
+                      placeholder="VD: -1001234567890, @kenh_rieng, 123456789"
+                    />
+                    <span className="field-hint">
+                      Để trống nếu không cần tách kênh riêng. Hỗ trợ nhiều ID hoặc @channel cách nhau bằng dấu phẩy.
+                    </span>
+                  </div>
+                  <div className="field">
+                    <span className="field-label">Chế độ gửi khi giao dịch bị ẩn báo cáo</span>
+                    <div className="segmented" role="group" aria-label="Chế độ gửi giao dịch ẩn báo cáo">
+                      <button
+                        type="button"
+                        aria-pressed={teleHiddenMode === 'same'}
+                        className={teleHiddenMode === 'same' ? 'is-active' : ''}
+                        onClick={() => setTeleHiddenMode('same')}
+                      >
+                        Kênh chính
+                      </button>
+                      <button
+                        type="button"
+                        aria-pressed={teleHiddenMode === 'parallel'}
+                        className={teleHiddenMode === 'parallel' ? 'is-active' : ''}
+                        onClick={() => setTeleHiddenMode('parallel')}
+                      >
+                        Gửi song song
+                      </button>
+                      <button
+                        type="button"
+                        aria-pressed={teleHiddenMode === 'only_hidden'}
+                        className={teleHiddenMode === 'only_hidden' ? 'is-active' : ''}
+                        onClick={() => setTeleHiddenMode('only_hidden')}
+                      >
+                        Chỉ gửi kênh ẩn giao dịch
+                      </button>
+                    </div>
+                    <span className="field-hint">
+                      {teleHiddenMode === 'only_hidden'
+                        ? 'Chỉ gửi vào Channel / Chat ID ẩn báo cáo đã nhập, không gửi vào Chat ID chính.'
+                        : teleHiddenMode === 'parallel'
+                          ? 'Gửi đồng thời vào cả Chat ID chính và Channel / Chat ID ẩn báo cáo.'
+                          : 'Gửi như bình thường vào Chat ID chính.'}
+                    </span>
+                  </div>
+                </div>
+              </div>
+
+              <div className="field">
+                <label htmlFor="wh-tele-qr-ttl" className="field-label">
+                  Thời gian chờ tự xóa mã VietQR trên Telegram (phút)
+                </label>
+                <input
+                  id="wh-tele-qr-ttl"
+                  type="number"
+                  min={1}
+                  max={1440}
+                  className="input mono"
+                  value={teleQrTtl}
+                  onChange={(e) => setTeleQrTtl(e.target.value)}
+                  style={{ maxWidth: 160 }}
+                />
+                <span className="field-hint">
+                  Mặc định 10 phút. Bot tự xóa ảnh QR và báo kết quả khi có thanh toán khớp hoặc hết thời gian chờ.
+                </span>
+              </div>
+
+              <div className="field">
+                <label htmlFor="wh-tele-allowed" className="field-label">
+                  User ID được phép điều khiển Bot (Ghi GD, lọc, xem báo cáo)
+                </label>
+                <input
+                  id="wh-tele-allowed"
+                  type="text"
+                  className="input mono"
+                  value={teleAllowedUsers}
+                  onChange={(e) => setTeleAllowedUsers(e.target.value)}
+                  placeholder="123456789, 987654321 (bỏ trống sẽ dùng các ID ở ô trên)"
+                />
+                <span className="field-hint">
+                  Thành viên nhắn <code>/id</code> cho Bot để lấy User ID, sau đó dán vào đây để cấp quyền dùng phím tắt &amp; lệnh.
+                </span>
+              </div>
+
+              <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                <button
+                  type="button"
+                  className="btn btn-primary btn-sm"
+                  onClick={() => void handleSaveTelegram()}
+                  disabled={savingTele}
+                >
+                  <Check size={14} aria-hidden="true" />
+                  <span>{savingTele ? 'Đang lưu...' : 'Lưu cấu hình Telegram'}</span>
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  onClick={() => void handleTestTelegram()}
+                  disabled={testingTele || !teleToken.trim() || !teleChatId.trim()}
+                >
+                  <Send size={13} aria-hidden="true" />
+                  <span>{testingTele ? 'Đang gửi thử...' : 'Lưu & Gửi thử Telegram'}</span>
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  onClick={() => void handleSetupTelegramBot()}
+                  disabled={settingUpBot || !teleToken.trim()}
+                >
+                  <Zap size={13} aria-hidden="true" />
+                  <span>{settingUpBot ? 'Đang kích hoạt...' : 'Kích hoạt Bot & Menu lệnh'}</span>
+                </button>
+              </div>
+
+              {teleWebhookInfo ? (
+                <div className="flat-well" style={{ fontSize: '12.5px', lineHeight: 1.5 }}>
+                  <div>
+                    <strong>Webhook Bot:</strong>{' '}
+                    <code className="mono">{teleWebhookInfo.url || '(Chưa gắn)'}</code> · Chờ xử lý:{' '}
+                    <strong>{teleWebhookInfo.pending_update_count}</strong>
+                  </div>
+                  {teleWebhookInfo.last_error_message ? (
+                    <div style={{ color: 'var(--danger, #dc2626)', marginTop: 4 }}>
+                      <strong>Lỗi từ Telegram:</strong> {teleWebhookInfo.last_error_message}
+                      {/403/.test(teleWebhookInfo.last_error_message)
+                        ? ' — Do Cloudflare WAF/Bot Fight Mode đang chặn đường dẫn /api/telegram/webhook. Hãy tạo WAF Skip rule cho URI Path chứa /api/telegram/webhook.'
+                        : ''}
+                    </div>
+                  ) : null}
+                </div>
+              ) : null}
+            </div>
+          </section>
+
+          <section className="panel">
           {loading && !rules.length ? (
             <div style={{ padding: 18, display: 'flex', flexDirection: 'column', gap: 10 }}>
               <div className="skeleton" style={{ height: 44 }} />
@@ -681,6 +1036,7 @@ export function WebhooksView({ refreshTrigger = 0 }: { refreshTrigger?: number }
             </>
           )}
         </section>
+        </>
       ) : (
         <section className="panel">
           <div className="panel-header">

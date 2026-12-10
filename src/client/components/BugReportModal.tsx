@@ -147,7 +147,7 @@ export function BugReportModal({
 
   const handleOpenGitHubIssue = async () => {
     const sub = buildGitHubIssueSubmission({
-      upstreamRepo: diagnostics?.upstream_repo || upstreamRepo,
+      upstreamRepo: upstreamRepo || diagnostics?.upstream_repo,
       category,
       title,
       markdownBody: effectiveMarkdown,

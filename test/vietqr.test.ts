@@ -4,9 +4,12 @@ import {
   generateVietQRPayload,
   buildVietQRImageUrl,
   getSmartVndSuggestions,
-  normalizeAccountNumber,
+  matchSavedBankAccount,
+  parseAccountAliases, normalizeAccountNumber,
 } from '../src/shared/vietqr';
 import { findBank, VIETQR_BANKS } from '../src/shared/banks';
+import { renderVietQrPng } from '../src/worker/qr-png';
+import QRCode from 'qrcode';
 
 describe('VietQR & Banks Catalog', () => {
   it('resolves major Vietnamese banks by code, shortName, or BIN', () => {
@@ -102,5 +105,73 @@ describe('VietQR & Banks Catalog', () => {
     expect(nickQr).toContain('QRIBFTTA');
     expect(nickQr).toContain('xinmotnghin');
     expect(nickQr.slice(-4)).toBe(crc16(nickQr.slice(0, -4)));
+  });
+
+  it('renders unified qronly PNG with 4-module quiet zone and no center badge', () => {
+    const payload = generateVietQRPayload({
+      bin: '546034',
+      accountNumber: '0901234567',
+      amount: 150000,
+      addInfo: 'PAY559271 Thanh toan don DH101',
+    });
+    const png = renderVietQrPng({
+      payload,
+      template: 'qronly',
+      bankCode: 'CAKE',
+      accountNumber: '0901234567',
+      amount: 150000,
+      addInfo: 'PAY559271 Thanh toan don DH101',
+    });
+    // Valid PNG signature + IHDR width/height
+    expect(Array.from(png.slice(0, 8))).toEqual([137, 80, 78, 71, 13, 10, 26, 10]);
+    const dv = new DataView(png.buffer, png.byteOffset, png.byteLength);
+    const width = dv.getUint32(16);
+    const height = dv.getUint32(20);
+    const qr = QRCode.create(payload, { errorCorrectionLevel: 'H' });
+    const expectedSize = qr.modules.size * 10 + 40 * 2;
+    expect(width).toBe(expectedSize);
+    expect(height).toBe(expectedSize);
+  });
+
+  it('matches masked, short-suffix, and missing account numbers against saved bank_accounts', () => {
+    const saved = [
+      { bank_code: 'ACB', bank_name: 'ACB', account_number: '1012345699', is_default: false },
+      { bank_code: 'TPB', bank_name: 'TPBank', account_number: '00004567890', is_default: true },
+      { bank_code: 'VIB', bank_name: 'VIB', account_number: '601704060012345', is_default: false },
+      { bank_code: 'VCB', bank_name: 'Vietcombank', account_number: '0011001111111', is_default: true },
+      { bank_code: 'VCB', bank_name: 'Vietcombank', account_number: '0011002222222', is_default: false },
+    ];
+
+    expect(matchSavedBankAccount('TPB', 'xxxx4567890', saved)?.account_number).toBe('00004567890');
+    expect(matchSavedBankAccount('ACB', '10****99', saved)?.account_number).toBe('1012345699');
+    expect(matchSavedBankAccount('VIB', '***345', saved)?.account_number).toBe('601704060012345');
+    expect(matchSavedBankAccount('VIB', null, saved)?.account_number).toBe('601704060012345');
+    expect(matchSavedBankAccount('VCB', null, saved)?.account_number).toBe('0011001111111');
+    expect(matchSavedBankAccount('VCB', '2222', saved)?.account_number).toBe('0011002222222');
+  });
+});
+
+describe('parseAccountAliases & alias matching', () => {
+  it('parses comma/semicolon-separated aliases and deduplicates case-insensitively', () => {
+    expect(parseAccountAliases('Vi chinh, vi chính; Quy chung,  Chi tieu ')).toEqual([
+      'Vi chinh',
+      'Quy chung',
+      'Chi tieu',
+    ]);
+  });
+
+  it('matches text-based account alias back to saved numeric account', () => {
+    const saved = [
+      {
+        bank_code: 'CAKE',
+        bank_name: 'Cake by VPBank',
+        account_number: '123456789',
+        aliases: ['ViChinh', 'Quy chung'],
+        is_default: false,
+      },
+    ];
+    expect(matchSavedBankAccount('CAKE', 'vi chinh', saved)?.account_number).toBe('123456789');
+    expect(matchSavedBankAccount('CAKE', 'QuỹChung', saved)?.account_number).toBe('123456789');
+    expect(matchSavedBankAccount('OTHER', 'ViChinh', saved)?.account_number).toBe('123456789');
   });
 });
