@@ -644,3 +644,84 @@ export interface UniversalParserEngineResult {
   sender_name: string | null;
   rule_traces: UniversalRuleTrace[];
 }
+export type AiTestMode = 'auto' | 'force' | 'off';
+
+export interface ParserAiStatus {
+  ai_bound: boolean;
+  ai_runtime_available: boolean;
+  ai_fallback_enabled: boolean;
+  ai_provider: AiProviderMode;
+  ai_model: string;
+  ai_custom_text_model: string;
+  ai_workers_fallback: boolean;
+}
+
+export interface DuplicateCheckPreview {
+  would_be_duplicate: boolean;
+  reason: 'idempotency_key' | 'reference_code' | 'order_window_10m' | null;
+  matched_transaction_id: number | null;
+  derived_event_key: string;
+}
+
+export interface PipelineAiStageReport {
+  ai_bound: boolean;
+  ai_runtime_available: boolean;
+  ai_fallback_enabled: boolean;
+  ai_mode: AiTestMode;
+  should_invoke_fallback: boolean;
+  invoked: boolean;
+  used_ai: boolean;
+  provider: 'openai_compatible' | 'workers_ai' | 'workers_ai_fallback' | 'none';
+  model: string;
+  latency_ms?: number;
+  endpoint_used?: string;
+  ai_reason?: string;
+  ai_error?: string;
+  raw_output?: string;
+  prompt: {
+    system: string;
+    user: string;
+  };
+}
+
+export interface NotificationPipelineStages {
+  preprocessing: {
+    source: string;
+    sender: string;
+    subject: string;
+    raw_length: number;
+    normalized_text: string;
+    stripped_ios_noise: boolean;
+    batch_segments: number;
+  };
+  regex_engine: {
+    matched: boolean;
+    matched_rule_name: string | null;
+    used_builtin_fallback: boolean;
+    rule_traces_count: number;
+    regex_amount: number;
+    regex_bank_code: string;
+    regex_direction: 'credit' | 'debit';
+    regex_reference_code: string | null;
+    regex_order_id: string | null;
+  };
+  workers_ai: PipelineAiStageReport;
+  validation_and_dedupe: {
+    valid: boolean;
+    errors: string[];
+    duplicate_check: DuplicateCheckPreview;
+  };
+}
+
+export interface AiGeneratedRuleOutcome {
+  ok: boolean;
+  rules: UniversalParserRule[];
+  dry_run: UniversalParserEngineResult | null;
+  saved: boolean;
+  provider_used: 'openai_compatible' | 'workers_ai' | 'workers_ai_fallback' | 'none';
+  model_used: string;
+  latency_ms: number;
+  prompt_used: string;
+  raw_reply: string;
+  error?: string;
+}

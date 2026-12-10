@@ -1,12 +1,43 @@
 use crate::banks::find_bank;
+use crate::openai_compat::redact_key_from_text;
 use crate::parser::{extract_order_id, is_explicit_non_transaction_notice};
-use crate::types::{ParsedTransactionResult, TransactionDirection};
+use crate::types::{AppSettings, ParsedTransactionResult, ParserAiStatus, TransactionDirection};
 use regex_lite::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::sync::OnceLock;
 
 pub const DEFAULT_AI_MODEL: &str = "@cf/meta/llama-3.1-8b-instruct-fp8";
+
+pub const RECOMMENDED_WORKERS_AI_MODELS: &[&str] = &[
+    "@cf/meta/llama-3.1-8b-instruct-fp8",
+    "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
+    "@cf/qwen/qwen2.5-coder-32b-instruct",
+    "@cf/google/gemma-3-12b-it",
+];
+
+pub fn build_parser_ai_status(
+    ai_bound: bool,
+    ai_runtime_available: bool,
+    settings: &AppSettings,
+) -> ParserAiStatus {
+    ParserAiStatus {
+        ai_bound,
+        ai_runtime_available,
+        ai_fallback_enabled: settings.ai_fallback_enabled,
+        ai_provider: settings.ai_provider,
+        ai_model: settings.ai_model.clone(),
+        ai_custom_text_model: settings.ai_custom_text_model.clone(),
+        ai_workers_fallback: settings.ai_workers_fallback,
+    }
+}
+
+pub fn format_raw_ai_output(raw_str: &str, api_key: Option<&str>, max_len: usize) -> String {
+    redact_key_from_text(raw_str, api_key)
+        .chars()
+        .take(max_len)
+        .collect()
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -88,13 +119,14 @@ pub fn should_invoke_ai_fallback(
 
 pub fn build_classifier_prompts(sender: &str, subject: &str, text: &str) -> (String, String) {
     let system_prompt = [
-        "You are a strict Vietnamese banking & e-wallet notification classifier.",
+        "You are a strict Vietnamese banking & e-wallet notification classifier (including iOS/iPhone Lock Screen & Shortcuts push notifications, SMS, and Email).",
         "Decide whether a notification represents an ACTUAL COMPLETED balance change (money received or money spent/transferred).",
         "Return ONLY a JSON object with keys:",
         r#"{"is_transaction":boolean,"transaction_type":"credit"|"debit","amount":number,"bank_code":string|null,"bank_name":string|null,"account_number":string|null,"order_id":string|null,"reference_code":string|null,"sender_name":string|null,"description":string|null,"reason":string}"#,
         "Rules:",
         "- Mark is_transaction=false for bill-due reminders (hóa đơn đến kỳ, chưa thanh toán, chạm để thanh toán), payment requests (yêu cầu chuyển tiền), promos/cashback/card ads (tặng quà, hoàn X% tối đa ...đ/tháng, hoàn tiền lên đến, ưu đãi, xài/mở thẻ Visa Debit nhận ưu đãi, khám phá ngay), OTP, or failed/cancelled transactions.",
         r#"- Only mark is_transaction=true when money actually entered ("credit") or left ("debit") an account/wallet."#,
+        r#"- Extract VietQR/Napas reference codes (e.g. FT..., SO GD, Ma tham chieu, Ref) into "reference_code" and merchant order codes (e.g. DH1024, ORD..., PAY...) into "order_id"."#,
         r#"- "amount" must be a positive integer in VND (no dots/commas)."#,
     ]
     .join("\n");

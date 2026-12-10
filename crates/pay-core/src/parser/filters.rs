@@ -6,7 +6,19 @@ use unicode_normalization::UnicodeNormalization;
 
 pub fn to_nfc(s: Option<&str>) -> String {
     match s {
-        Some(v) if !v.is_empty() => v.nfc().collect(),
+        Some(v) if !v.is_empty() => v
+            .nfc()
+            .filter(|c| {
+                !matches!(
+                    *c,
+                    '\u{200B}'..='\u{200F}'
+                        | '\u{202A}'..='\u{202E}'
+                        | '\u{2060}'
+                        | '\u{2066}'..='\u{2069}'
+                        | '\u{FEFF}'
+                )
+            })
+            .collect(),
         _ => String::new(),
     }
 }

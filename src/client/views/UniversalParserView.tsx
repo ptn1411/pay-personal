@@ -1,6 +1,7 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
+  Bot,
   CheckCircle2,
   ChevronDown,
   Code2,
@@ -24,9 +25,12 @@ import {
   X,
 } from 'lucide-react';
 import type {
+  AiTestMode,
   BuilderFieldExtractor,
   InboundEventRecord,
+  NotificationPipelineStages,
   ParsedTransactionResult,
+  ParserAiStatus,
   UniversalDirectionMode,
   UniversalFieldName,
   UniversalParsedTransaction,
@@ -59,6 +63,7 @@ interface UniversalParserViewProps {
 
 const KNOWN_SOURCES: Array<{ id: string; label: string }> = [
   { id: '*', label: 'Tất cả nguồn' },
+  { id: 'ios_shortcut', label: 'iPhone / iOS' },
   { id: 'android_notification', label: 'Android' },
   { id: 'sms', label: 'SMS' },
   { id: 'telegram', label: 'Telegram' },
@@ -125,6 +130,24 @@ const REGEX_SNIPPETS: Array<{ label: string; snippet: string }> = [
 ];
 
 const BUILTIN_QUICK_SAMPLES: Array<{ label: string; source: string; sender: string; text: string }> = [
+  {
+    label: 'iPhone Phím tắt TPBank',
+    source: 'ios_shortcut',
+    sender: 'TPBank',
+    text: '(TPBank)\u200b: 10/12/26;14:00TK: xxxx4567890PS:\u202f+150.000VNDSD: 2.150.000VNDND: DH1024 NGUYEN VAN A chuyen tienSO GD: 667ITC1260000011',
+  },
+  {
+    label: 'iPhone Ví lạ (Test Workers AI)',
+    source: 'ios_shortcut',
+    sender: 'ShopPay',
+    text: 'Thông báo từ iPhone\u200b: Ví ShopPay vừa cộng 185.000đ từ khách LE THI B cho đơn DH8899 (Mã tham chiếu SP2026121099)',
+  },
+  {
+    label: 'iPhone Quảng cáo (Test AI lọc rác)',
+    source: 'ios_shortcut',
+    sender: 'VPBank',
+    text: 'Hoàn tiền lên đến 500.000đ/tháng khi mở thẻ Visa Debit và chi tiêu từ 2.000.000đ. Khám phá ngay!',
+  },
   {
     label: 'ACB CK Doanh nghiệp (Mẫu test)',
     source: 'android_notification',
@@ -421,12 +444,23 @@ export const UniversalParserView: React.FC<UniversalParserViewProps> = ({
   const [aiSender, setAiSender] = useState(BUILTIN_QUICK_SAMPLES[0].sender);
   const [aiReplyText, setAiReplyText] = useState('');
   const [applyingAi, setApplyingAi] = useState(false);
+  const [aiStatus, setAiStatus] = useState<ParserAiStatus | null>(null);
+  const [generatingAiRule, setGeneratingAiRule] = useState(false);
+  const [aiGenMeta, setAiGenMeta] = useState<{
+    model: string;
+    provider: string;
+    latencyMs: number;
+    promptUsed: string;
+    error?: string;
+  } | null>(null);
 
   // Live Tester Lab State
   const [testRawMessage, setTestRawMessage] = useState(BUILTIN_QUICK_SAMPLES[0].text);
   const [testSource, setTestSource] = useState<string>(BUILTIN_QUICK_SAMPLES[0].source);
   const [testSender, setTestSender] = useState<string>(BUILTIN_QUICK_SAMPLES[0].sender);
   const [testMode, setTestMode] = useState<'all' | 'draft'>('all');
+  const [testAiMode, setTestAiMode] = useState<AiTestMode>('force');
+  const didInitAiModeRef = useRef(false);
   const [sampleNameInput, setSampleNameInput] = useState('');
   const [testing, setTesting] = useState(false);
   const [testResult, setTestResult] = useState<{
@@ -434,7 +468,14 @@ export const UniversalParserView: React.FC<UniversalParserViewProps> = ({
     message?: string;
     duplicate?: boolean;
     engine: UniversalParserEngineResult;
+    normalized?: UniversalParsedTransaction;
     legacy_parsed: ParsedTransactionResult;
+    stages?: NotificationPipelineStages;
+    ai_prompts?: {
+      classifier_system: string;
+      classifier_user: string;
+      rule_generator: string;
+    };
   } | null>(null);
 
   // Saved Samples Batch Check & Logs
@@ -453,6 +494,13 @@ export const UniversalParserView: React.FC<UniversalParserViewProps> = ({
       setConfig(res.data);
       setOwnerId(res.owner_id || 'default');
       if (res.presets && res.presets.length > 0) setPresets(res.presets);
+      if (res.ai_status) {
+        setAiStatus(res.ai_status);
+        if (!didInitAiModeRef.current) {
+          didInitAiModeRef.current = true;
+          setTestAiMode(res.ai_status.ai_fallback_enabled ? 'force' : 'auto');
+        }
+      }
     } catch (err) {
       notify(err instanceof Error ? err.message : 'Không tải được cấu hình Parser', 'error');
     } finally {
@@ -598,6 +646,7 @@ export const UniversalParserView: React.FC<UniversalParserViewProps> = ({
         raw_message: aiSampleText,
         source: aiSource,
         sender: aiSender,
+        ai_mode: aiStatus?.ai_fallback_enabled ? 'force' : 'auto',
         draft_rule: draftToApiPayload(nextDraft),
         commit: false,
       });
@@ -612,6 +661,75 @@ export const UniversalParserView: React.FC<UniversalParserViewProps> = ({
       notify(err instanceof Error ? err.message : 'Lỗi chạy thử quy tắc từ AI', 'error');
     } finally {
       setTesting(false);
+    }
+  };
+
+  const handleGenerateRuleWithWorkersAi = async (overrideSample?: {
+    text: string;
+    source: string;
+    sender: string;
+  }) => {
+    const sampleText = (overrideSample?.text ?? aiSampleText).trim();
+    const sampleSource = overrideSample?.source ?? aiSource;
+    const sampleSender = overrideSample?.sender ?? aiSender;
+    if (!sampleText) {
+      notify('Vui lòng nhập hoặc chọn thông báo mẫu trước khi chạy AI', 'error');
+      return;
+    }
+    if (overrideSample) {
+      setAiSampleText(overrideSample.text);
+      setAiSource(overrideSample.source);
+      setAiSender(overrideSample.sender);
+      setSubTab('ai');
+    }
+    setGeneratingAiRule(true);
+    setAiGenMeta(null);
+    try {
+      const res = await api.generateParserRuleWithAi({
+        sample_text: sampleText,
+        source: sampleSource,
+        sender: sampleSender,
+        save: false,
+      });
+      setAiGenMeta({
+        model: res.data.model_used,
+        provider: res.data.provider_used,
+        latencyMs: res.data.latency_ms,
+        promptUsed: res.data.prompt_used,
+        error: res.data.error,
+      });
+      if (res.data.raw_reply || res.data.rules.length > 0) {
+        setAiReplyText(res.data.raw_reply || JSON.stringify({ rules: res.data.rules }, null, 2));
+      }
+      if (res.data.ok) {
+        notify(`Cloudflare Workers AI (${res.data.model_used}) đã tạo ${res.data.rules.length} quy tắc an toàn ReDoS!`);
+      } else {
+        notify(res.data.error || 'Workers AI chưa tạo được quy tắc hợp lệ', 'error');
+      }
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Lỗi gọi Workers AI tạo quy tắc', 'error');
+    } finally {
+      setGeneratingAiRule(false);
+    }
+  };
+
+  const handleToggleWorkersAiFallback = async () => {
+    if (!aiStatus) return;
+    const nextVal = !aiStatus.ai_fallback_enabled;
+    setSaving(true);
+    try {
+      await api.updateSettings({ ai_fallback_enabled: nextVal });
+      setAiStatus((prev) => (prev ? { ...prev, ai_fallback_enabled: nextVal } : prev));
+      setTestAiMode(nextVal ? 'force' : 'off');
+      notify(
+        nextVal
+          ? 'Đã bật Cloudflare Workers AI Fallback (Phòng Kiểm thử tự động đi qua Workers AI)'
+          : 'Đã tắt Cloudflare Workers AI Fallback (chỉ dùng Regex Engine)',
+      );
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Cập nhật trạng thái Workers AI thất bại', 'error');
+    } finally {
+      setSaving(false);
     }
   };
 
@@ -766,10 +884,12 @@ export const UniversalParserView: React.FC<UniversalParserViewProps> = ({
         raw_message: testRawMessage,
         source: testSource,
         sender: testSender,
+        ai_mode: testAiMode,
         draft_rule: draftPayload,
         commit,
       });
       setTestResult(res.data);
+      const validFinal = res.data.stages?.validation_and_dedupe.valid ?? res.data.engine.matched;
       if (commit) {
         if (res.data.status === 'processed') {
           notify('Đã ghi nhận giao dịch vào sổ thành công!');
@@ -781,10 +901,14 @@ export const UniversalParserView: React.FC<UniversalParserViewProps> = ({
         }
       } else {
         notify(
-          res.data.engine.matched
-            ? 'Đã kiểm thử: khớp cấu trúc giao dịch'
-            : 'Chưa khớp quy tắc nào — kiểm tra lại mẫu/Regex',
-          res.data.engine.matched ? 'ok' : 'info',
+          validFinal
+            ? res.data.stages?.workers_ai.used_ai
+              ? `Đã test thực tế qua Regex + Workers AI (${res.data.stages.workers_ai.model})`
+              : 'Đã kiểm thử: khớp cấu trúc giao dịch hợp lệ'
+            : res.data.stages?.workers_ai.used_ai
+              ? 'Workers AI xác định không phải biến động số dư (quảng cáo/rác)'
+              : 'Chưa khớp quy tắc nào — kiểm tra lại mẫu/Regex hoặc bật Workers AI',
+          validFinal ? 'ok' : 'info',
         );
       }
     } catch (err) {
@@ -831,15 +955,20 @@ export const UniversalParserView: React.FC<UniversalParserViewProps> = ({
           raw_message: s.rawMessage,
           source: s.source,
           sender: s.sender,
+          ai_mode: aiStatus?.ai_fallback_enabled ? 'auto' : 'off',
           commit: false,
         });
         next[s.id] = {
           matched: res.data.engine.matched,
-          amount: res.data.engine.normalized.amount,
-          valid: res.data.engine.validation.valid,
+          amount: res.data.normalized?.amount ?? res.data.engine.normalized.amount,
+          valid: res.data.stages?.validation_and_dedupe.valid ?? res.data.engine.validation.valid,
           rule:
             res.data.engine.matched_rule?.name ||
-            (res.data.engine.used_builtin_fallback ? 'Fallback mặc định' : undefined),
+            (res.data.stages?.workers_ai.used_ai
+              ? `Workers AI (${res.data.stages.workers_ai.model})`
+              : res.data.engine.used_builtin_fallback
+                ? 'Fallback mặc định'
+                : undefined),
         };
       }
       setBatchResults(next);
@@ -1025,7 +1154,7 @@ export const UniversalParserView: React.FC<UniversalParserViewProps> = ({
               onToggle={() => void handleToggleBuiltinFallback()}
             />
           </div>
-          <div className="pipeline-step-meta">
+          <div className="pipeline-step-meta" style={{ gap: 6, flexWrap: 'wrap' }}>
             <span>
               {config.builtin_fallback_enabled
                 ? 'Tự thử ACB, VCB, TCB, MB... khi quy tắc riêng không khớp'
@@ -1033,6 +1162,31 @@ export const UniversalParserView: React.FC<UniversalParserViewProps> = ({
             </span>
             <span className="badge badge-neutral">Owner: {ownerId}</span>
           </div>
+          {aiStatus && (
+            <div
+              className="up-inline-row"
+              style={{
+                justifyContent: 'space-between',
+                marginTop: 4,
+                paddingTop: 6,
+                borderTop: '1px dashed var(--border-subtle)',
+              }}
+            >
+              <span style={{ fontSize: 12.5, fontWeight: 600, display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                <Bot size={13} aria-hidden="true" />
+                <span>Cloudflare Workers AI</span>
+                <span className={`badge ${aiStatus.ai_runtime_available ? 'badge-success' : 'badge-warning'}`}>
+                  {aiStatus.ai_runtime_available ? 'AI Ready' : 'Chưa gắn binding'}
+                </span>
+              </span>
+              <RuleSwitch
+                checked={aiStatus.ai_fallback_enabled}
+                disabled={saving}
+                label="Bật hoặc tắt Cloudflare Workers AI Fallback"
+                onToggle={() => void handleToggleWorkersAiFallback()}
+              />
+            </div>
+          )}
         </div>
 
         <div className="pipeline-step">
@@ -1948,6 +2102,7 @@ export const UniversalParserView: React.FC<UniversalParserViewProps> = ({
                 <label className="field">
                   <span className="field-label">Nguồn thông báo</span>
                   <select className="select" value={aiSource} onChange={(e) => setAiSource(e.target.value)}>
+                    <option value="ios_shortcut">ios_shortcut (iPhone / iOS)</option>
                     <option value="android_notification">android_notification</option>
                     <option value="sms">sms</option>
                     <option value="telegram">telegram</option>
@@ -1979,11 +2134,23 @@ export const UniversalParserView: React.FC<UniversalParserViewProps> = ({
               </label>
 
               <div className="up-action-cluster" style={{ justifyContent: 'space-between' }}>
-                <CopyButton
-                  value={aiPromptText}
-                  label="câu lệnh phân tích cho AI"
-                  text="Sao chép câu lệnh gửi AI"
-                />
+                <div className="up-action-cluster">
+                  <button
+                    type="button"
+                    className="btn btn-primary btn-sm"
+                    disabled={generatingAiRule}
+                    onClick={() => void handleGenerateRuleWithWorkersAi()}
+                  >
+                    <Bot size={14} aria-hidden="true" />
+                    <span>{generatingAiRule ? 'Đang gọi Workers AI...' : 'Tự sinh Regex bằng Workers AI'}</span>
+                  </button>
+                  <CopyButton
+                    value={aiPromptText}
+                    label="câu lệnh phân tích cho AI"
+                    text="Sao chép câu lệnh gửi AI"
+                    size="sm"
+                  />
+                </div>
                 <div className="up-action-cluster">
                   <a
                     href="https://chatgpt.com/"
@@ -2018,13 +2185,29 @@ export const UniversalParserView: React.FC<UniversalParserViewProps> = ({
                 </div>
               </div>
 
+              {aiGenMeta && (
+                <div
+                  className={`notice ${aiGenMeta.error ? 'notice-warning' : 'notice-success'}`}
+                  style={{ marginBottom: 0, flexDirection: 'column', gap: 4 }}
+                >
+                  <div className="up-inline-row" style={{ gap: 6, fontSize: 12.5, fontWeight: 600 }}>
+                    <Bot size={14} aria-hidden="true" />
+                    <span>
+                      {aiGenMeta.error
+                        ? `Workers AI (${aiGenMeta.model}): ${aiGenMeta.error}`
+                        : `Workers AI đã sinh Regex qua ${aiGenMeta.provider} (${aiGenMeta.model} · ${aiGenMeta.latencyMs}ms)`}
+                    </span>
+                  </div>
+                </div>
+              )}
+
               <details className="up-details">
                 <summary>
-                  <span>Xem toàn văn câu lệnh sẽ gửi cho AI</span>
+                  <span>Xem toàn văn câu lệnh sẽ gửi cho AI (Câu lệnh AI cho AI)</span>
                   <ChevronDown size={15} aria-hidden="true" />
                 </summary>
                 <div className="up-details-body">
-                  <pre className="up-code-block">{aiPromptText}</pre>
+                  <pre className="up-code-block">{aiGenMeta?.promptUsed || aiPromptText}</pre>
                 </div>
               </details>
             </div>
@@ -2170,6 +2353,7 @@ export const UniversalParserView: React.FC<UniversalParserViewProps> = ({
                 <label className="field">
                   <span className="field-label">Nguồn (Source)</span>
                   <select className="select" value={testSource} onChange={(e) => setTestSource(e.target.value)}>
+                    <option value="ios_shortcut">ios_shortcut (iPhone / iOS)</option>
                     <option value="android_notification">android_notification</option>
                     <option value="sms">sms</option>
                     <option value="telegram">telegram</option>
@@ -2219,6 +2403,47 @@ export const UniversalParserView: React.FC<UniversalParserViewProps> = ({
                 >
                   Thử riêng bản nháp trong Editor
                 </button>
+              </div>
+
+              <div className="field">
+                <span className="field-label" style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                  <Bot size={13} aria-hidden="true" />
+                  <span>Luồng Cloudflare Workers AI khi kiểm thử</span>
+                  {aiStatus && (
+                    <span className={`badge ${aiStatus.ai_fallback_enabled ? 'badge-success' : 'badge-neutral'}`}>
+                      {aiStatus.ai_fallback_enabled ? 'Đang bật' : 'Đang tắt'}
+                    </span>
+                  )}
+                </span>
+                <div className="segmented" role="radiogroup" aria-label="Chế độ Cloudflare Workers AI">
+                  <button
+                    type="button"
+                    role="radio"
+                    aria-checked={testAiMode === 'force'}
+                    className={testAiMode === 'force' ? 'is-active' : ''}
+                    onClick={() => setTestAiMode('force')}
+                  >
+                    Đi qua Workers AI (Test thực tế)
+                  </button>
+                  <button
+                    type="button"
+                    role="radio"
+                    aria-checked={testAiMode === 'auto'}
+                    className={testAiMode === 'auto' ? 'is-active' : ''}
+                    onClick={() => setTestAiMode('auto')}
+                  >
+                    Tự động Fallback
+                  </button>
+                  <button
+                    type="button"
+                    role="radio"
+                    aria-checked={testAiMode === 'off'}
+                    className={testAiMode === 'off' ? 'is-active' : ''}
+                    onClick={() => setTestAiMode('off')}
+                  >
+                    Chỉ Regex
+                  </button>
+                </div>
               </div>
 
               <div className="up-action-cluster">
@@ -2277,12 +2502,14 @@ export const UniversalParserView: React.FC<UniversalParserViewProps> = ({
           <section className="panel">
             <div className="panel-header">
               <div>
-                <h2>Kết quả chuẩn hóa đầu ra (10 trường)</h2>
-                <p className="panel-sub">Xem trường đã tách, cảnh báo hợp lệ và vết chạy từng quy tắc trên Worker.</p>
+                <h2>Kết quả Pipeline 5 bước &amp; Câu lệnh AI</h2>
+                <p className="panel-sub">
+                  Xem luồng Tiền xử lý → Regex Engine → Cloudflare Workers AI → Validate/Dedupe và sao chép câu lệnh AI cho AI.
+                </p>
               </div>
               {testResult && (
                 <CopyButton
-                  value={JSON.stringify(testResult.engine.normalized, null, 2)}
+                  value={JSON.stringify(testResult.normalized ?? testResult.engine.normalized, null, 2)}
                   label="JSON chuẩn"
                   size="sm"
                 />
@@ -2297,32 +2524,170 @@ export const UniversalParserView: React.FC<UniversalParserViewProps> = ({
                   </div>
                   <h3>Sẵn sàng chạy kiểm thử</h3>
                   <p>
-                    Bấm <strong>Chạy kiểm thử</strong> bên trái để đối chiếu kết quả trên Engine thực tế (hỗ trợ cả quy tắc tùy chỉnh lẫn Fallback ngân hàng VN).
+                    Bấm <strong>Chạy kiểm thử</strong> bên trái để chạy thực tế qua Tiền xử lý, Regex Engine, Cloudflare Workers AI và kiểm tra trùng D1, đồng thời hiện kết quả và câu lệnh AI.
                   </p>
                 </div>
               ) : (
                 <>
                   <div className="chip-group">
-                    {testResult.engine.matched ? (
+                    {(testResult.stages?.validation_and_dedupe.valid ?? testResult.engine.matched) ? (
                       <span className="badge badge-success">
                         <CheckCircle2 size={13} aria-hidden="true" />
                         <span>
-                          {testResult.engine.matched_rule
-                            ? `Khớp: ${testResult.engine.matched_rule.name} (v${testResult.engine.matched_rule.version})`
-                            : 'Khớp bộ tách Ngân hàng VN mặc định'}
+                          {testResult.stages?.workers_ai.used_ai
+                            ? `Workers AI xác nhận (${testResult.stages.workers_ai.model})`
+                            : testResult.engine.matched_rule
+                              ? `Khớp: ${testResult.engine.matched_rule.name} (v${testResult.engine.matched_rule.version})`
+                              : 'Khớp bộ tách Ngân hàng VN mặc định'}
                         </span>
                       </span>
                     ) : (
                       <span className="badge badge-danger">
                         <AlertTriangle size={13} aria-hidden="true" />
-                        <span>Không khớp quy tắc nào</span>
+                        <span>
+                          {testResult.stages?.workers_ai.used_ai
+                            ? 'Workers AI từ chối (không phải giao dịch)'
+                            : 'Không khớp quy tắc nào'}
+                        </span>
                       </span>
                     )}
                     <span className="badge badge-neutral">Bank: {testResult.engine.bank_code}</span>
-                    {testResult.engine.order_id && (
-                      <span className="badge badge-brand">Order: {testResult.engine.order_id}</span>
+                    {(testResult.legacy_parsed.order_id || testResult.engine.order_id) && (
+                      <span className="badge badge-brand">
+                        Order: {testResult.legacy_parsed.order_id || testResult.engine.order_id}
+                      </span>
                     )}
                   </div>
+
+                  {testResult.stages && (
+                    <div className="up-stack-sm">
+                      <span className="field-label">Luồng xử lý thực tế (5 bước iPhone / Multi-source)</span>
+                      <div className="up-trace-list">
+                        <div className="up-trace-row">
+                          <div className="up-trace-top">
+                            <span>
+                              <strong>1. Tiền xử lý (Preprocessing)</strong> ·{' '}
+                              <code>{testResult.stages.preprocessing.source}</code>
+                            </span>
+                            <span className="chip-group">
+                              {testResult.stages.preprocessing.stripped_ios_noise && (
+                                <span className="badge badge-info">Đã lọc ký tự ẩn iOS</span>
+                              )}
+                              <span className="badge badge-neutral">
+                                {testResult.stages.preprocessing.raw_length} ký tự · {testResult.stages.preprocessing.batch_segments} đoạn
+                              </span>
+                            </span>
+                          </div>
+                          <div style={{ fontSize: 12, color: 'var(--ink-muted)' }}>
+                            Sender: <strong>{testResult.stages.preprocessing.sender}</strong>
+                            {testResult.stages.preprocessing.subject
+                              ? ` · Subject: ${testResult.stages.preprocessing.subject}`
+                              : ''}
+                          </div>
+                        </div>
+
+                        <div className="up-trace-row">
+                          <div className="up-trace-top">
+                            <span>
+                              <strong>2. Regex Engine</strong>
+                            </span>
+                            <span className="badge badge-neutral">
+                              {testResult.stages.regex_engine.matched
+                                ? testResult.stages.regex_engine.matched_rule_name || 'Built-in Ngân hàng VN'
+                                : 'Chưa khớp'}
+                            </span>
+                          </div>
+                          <div style={{ fontSize: 12, color: 'var(--ink-muted)' }}>
+                            Regex tách: {testResult.stages.regex_engine.regex_amount > 0 ? formatVND(testResult.stages.regex_engine.regex_amount) : '—'} ·{' '}
+                            {testResult.stages.regex_engine.regex_bank_code} ·{' '}
+                            {testResult.stages.regex_engine.regex_direction === 'debit' ? 'OUT' : 'IN'}
+                            {testResult.stages.regex_engine.regex_reference_code
+                              ? ` · Ref: ${testResult.stages.regex_engine.regex_reference_code}`
+                              : ''}
+                          </div>
+                        </div>
+
+                        <div className="up-trace-row">
+                          <div className="up-trace-top">
+                            <span>
+                              <strong>3. Cloudflare Workers AI</strong> · <code>{testResult.stages.workers_ai.model}</code>
+                            </span>
+                            <span
+                              className={`badge ${
+                                testResult.stages.workers_ai.used_ai
+                                  ? 'badge-success'
+                                  : testResult.stages.workers_ai.ai_error
+                                    ? 'badge-warning'
+                                    : 'badge-neutral'
+                              }`}
+                            >
+                              {testResult.stages.workers_ai.used_ai
+                                ? `Đã phân tích (${testResult.stages.workers_ai.provider}${testResult.stages.workers_ai.latency_ms ? ` · ${testResult.stages.workers_ai.latency_ms}ms` : ''})`
+                                : testResult.stages.workers_ai.invoked
+                                  ? 'Gọi AI nhưng không dùng kết quả'
+                                  : testResult.stages.workers_ai.ai_error
+                                    ? 'Chưa sẵn sàng'
+                                    : 'Bỏ qua (Regex đã khớp / Chế độ tắt)'}
+                            </span>
+                          </div>
+                          {testResult.stages.workers_ai.ai_reason && (
+                            <div style={{ fontSize: 12, color: 'var(--ink-secondary)' }}>
+                              Lý do AI: {testResult.stages.workers_ai.ai_reason}
+                            </div>
+                          )}
+                          {testResult.stages.workers_ai.ai_error && (
+                            <div className="up-icon-danger" style={{ fontSize: 12 }}>
+                              {testResult.stages.workers_ai.ai_error}
+                            </div>
+                          )}
+                          {testResult.stages.workers_ai.raw_output && (
+                            <details className="up-details" open>
+                              <summary>
+                                <span>JSON thô Cloudflare Workers AI trả về</span>
+                                <ChevronDown size={14} aria-hidden="true" />
+                              </summary>
+                              <div className="up-details-body">
+                                <pre className="up-code-block">{testResult.stages.workers_ai.raw_output}</pre>
+                              </div>
+                            </details>
+                          )}
+                        </div>
+
+                        <div className="up-trace-row">
+                          <div className="up-trace-top">
+                            <span>
+                              <strong>4. Validate &amp; Chống trùng (D1)</strong>
+                            </span>
+                            <span className="chip-group">
+                              <span
+                                className={`badge ${
+                                  testResult.stages.validation_and_dedupe.valid ? 'badge-success' : 'badge-danger'
+                                }`}
+                              >
+                                {testResult.stages.validation_and_dedupe.valid ? 'Hợp lệ' : 'Không hợp lệ'}
+                              </span>
+                              <span
+                                className={`badge ${
+                                  testResult.stages.validation_and_dedupe.duplicate_check.would_be_duplicate
+                                    ? 'badge-warning'
+                                    : 'badge-info'
+                                }`}
+                              >
+                                {testResult.stages.validation_and_dedupe.duplicate_check.would_be_duplicate
+                                  ? `Trùng (${testResult.stages.validation_and_dedupe.duplicate_check.reason}${testResult.stages.validation_and_dedupe.duplicate_check.matched_transaction_id ? ` #${testResult.stages.validation_and_dedupe.duplicate_check.matched_transaction_id}` : ''})`
+                                  : 'Chưa trùng trong sổ'}
+                              </span>
+                            </span>
+                          </div>
+                          {testResult.stages.validation_and_dedupe.errors.length > 0 && (
+                            <div className="up-icon-danger" style={{ fontSize: 12 }}>
+                              {testResult.stages.validation_and_dedupe.errors.join(' · ')}
+                            </div>
+                          )}
+                        </div>
+                      </div>
+                    </div>
+                  )}
 
                   {(!testResult.engine.validation.valid ||
                     testResult.engine.validation.missing_fields.length > 0 ||
@@ -2346,17 +2711,98 @@ export const UniversalParserView: React.FC<UniversalParserViewProps> = ({
                   )}
 
                   <ExtractedSummaryGrid
-                    normalized={testResult.engine.normalized}
-                    orderId={testResult.engine.order_id}
+                    normalized={testResult.normalized ?? testResult.engine.normalized}
+                    orderId={testResult.legacy_parsed.order_id ?? testResult.engine.order_id}
                   />
 
-                  <details className="up-details" open>
+                  {testResult.ai_prompts && (
+                    <div className="up-stack-sm">
+                      <div className="up-inline-row" style={{ justifyContent: 'space-between' }}>
+                        <span className="field-label" style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                          <Wand2 size={13} aria-hidden="true" />
+                          <span>Câu lệnh AI cho AI (Workers AI Classifier &amp; Sinh Regex / MCP)</span>
+                        </span>
+                        <button
+                          type="button"
+                          className="btn btn-sm"
+                          disabled={generatingAiRule}
+                          onClick={() =>
+                            void handleGenerateRuleWithWorkersAi({
+                              text: testRawMessage,
+                              source: testSource,
+                              sender: testSender,
+                            })
+                          }
+                        >
+                          <Bot size={13} aria-hidden="true" />
+                          <span>Chạy Workers AI sinh Regex từ mẫu này</span>
+                        </button>
+                      </div>
+
+                      <details className="up-details" open={Boolean(testResult.stages?.workers_ai.invoked)}>
+                        <summary>
+                          <span>1) Câu lệnh Phân loại gửi Cloudflare Workers AI (System + User Prompt)</span>
+                          <ChevronDown size={15} aria-hidden="true" />
+                        </summary>
+                        <div className="up-details-body">
+                          <div className="up-inline-row" style={{ justifyContent: 'flex-end' }}>
+                            <CopyButton
+                              value={`[SYSTEM]\n${testResult.ai_prompts.classifier_system}\n\n[USER]\n${testResult.ai_prompts.classifier_user}`}
+                              label="câu lệnh phân loại Workers AI"
+                              text="Chép Prompt"
+                              size="sm"
+                            />
+                          </div>
+                          <pre className="up-code-block">
+                            {`[SYSTEM]\n${testResult.ai_prompts.classifier_system}\n\n[USER]\n${testResult.ai_prompts.classifier_user}`}
+                          </pre>
+                        </div>
+                      </details>
+
+                      <details className="up-details">
+                        <summary>
+                          <span>2) Câu lệnh AI sinh Quy tắc Regex &amp; Lệnh gọi MCP</span>
+                          <ChevronDown size={15} aria-hidden="true" />
+                        </summary>
+                        <div className="up-details-body">
+                          <div className="up-inline-row" style={{ justifyContent: 'flex-end' }}>
+                            <CopyButton
+                              value={testResult.ai_prompts.rule_generator}
+                              label="câu lệnh sinh Regex cho AI"
+                              text="Chép Prompt Regex"
+                              size="sm"
+                            />
+                          </div>
+                          <pre className="up-code-block">{testResult.ai_prompts.rule_generator}</pre>
+                          <pre className="up-code-block">
+                            {JSON.stringify(
+                              {
+                                tool: 'parse_bank_message',
+                                arguments: {
+                                  source: testSource,
+                                  sender: testSender,
+                                  text: testRawMessage,
+                                  ai_mode: testAiMode,
+                                },
+                              },
+                              null,
+                              2,
+                            )}
+                          </pre>
+                        </div>
+                      </details>
+                    </div>
+                  )}
+
+                  <details className="up-details">
                     <summary>
                       <span>JSON chuẩn 10 trường đầu ra</span>
                       <ChevronDown size={15} aria-hidden="true" />
                     </summary>
                     <div className="up-details-body">
-                      <pre className="up-code-block">{JSON.stringify(testResult.engine.normalized, null, 2)}</pre>
+                      <pre className="up-code-block">
+                        {JSON.stringify(testResult.normalized ?? testResult.engine.normalized, null, 2)}
+                      </pre>
                     </div>
                   </details>
 

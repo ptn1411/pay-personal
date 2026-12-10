@@ -114,9 +114,9 @@ describe('Pay Personal Streamable HTTP MCP Server (/mcp)', () => {
     const getInfo = await worker.fetch(new Request('http://localhost/mcp'), env);
     expect(getInfo.status).toBe(200);
     const infoJson = (await getInfo.json()) as { tools_count: number; resources_count: number; prompts_count: number };
-    expect(infoJson.tools_count).toBe(28);
-    expect(infoJson.resources_count).toBe(11);
-    expect(infoJson.prompts_count).toBe(5);
+    expect(infoJson.tools_count).toBe(32);
+    expect(infoJson.resources_count).toBe(12);
+    expect(infoJson.prompts_count).toBe(6);
 
     const getSse = await worker.fetch(
       new Request('http://localhost/mcp', { headers: { Accept: 'text/event-stream' } }),
@@ -203,9 +203,9 @@ describe('Pay Personal Streamable HTTP MCP Server (/mcp)', () => {
     expect(batchRes.status).toBe(200);
     const batchJson = (await batchRes.json()) as Array<{ id: string; result: Record<string, unknown[]> }>;
     expect(batchJson).toHaveLength(3);
-    expect(batchJson[0].result.tools).toHaveLength(28);
-    expect(batchJson[1].result.resources).toHaveLength(11);
-    expect(batchJson[2].result.prompts).toHaveLength(5);
+    expect(batchJson[0].result.tools).toHaveLength(32);
+    expect(batchJson[1].result.resources).toHaveLength(12);
+    expect(batchJson[2].result.prompts).toHaveLength(6);
 
     const promptRes = await callMcp(env, mcpKey, {
       jsonrpc: '2.0',
@@ -423,6 +423,9 @@ describe('Pay Personal Streamable HTTP MCP Server (/mcp)', () => {
       { name: 'configure_alerts_and_security', arguments: { telegram_enabled: true } },
       { name: 'manage_halftone_presets', arguments: { action: 'list' } },
       { name: 'delete_payment_link', arguments: { order_code: 'NOPE' } },
+      { name: 'ingest_notification', arguments: { text: 'TPBank +10.000VND' } },
+      { name: 'manage_regex_rules', arguments: { action: 'toggle', rule_id: 'x' } },
+      { name: 'manage_workers_ai', arguments: { action: 'configure', ai_fallback_enabled: true } },
     ].entries()) {
       const blockedNew = await callMcp(env, mcpKey, {
         jsonrpc: '2.0',
@@ -441,6 +444,14 @@ describe('Pay Personal Streamable HTTP MCP Server (/mcp)', () => {
       params: { name: 'list_inbound_events', arguments: { limit: 5 } },
     });
     expect(((await readEvents.json()) as { result: { isError?: boolean } }).result.isError).toBeUndefined();
+
+    const readRegexAi = await callMcp(env, mcpKey, {
+      jsonrpc: '2.0',
+      id: 30,
+      method: 'tools/call',
+      params: { name: 'get_regex_and_ai_config', arguments: {} },
+    });
+    expect(((await readRegexAi.json()) as { result: { isError?: boolean } }).result.isError).toBeUndefined();
   });
 
   it('supports configure_receipt_style, configure_alerts_and_security, halftone presets + /img QR, itemized links, inbound events, and templates resource', async () => {
@@ -1046,5 +1057,365 @@ describe('Pay Personal Streamable HTTP MCP Server (/mcp)', () => {
     const tpbSummaries = dashData.account_summaries.filter((s) => s.bank_code === 'TPB');
     expect(tpbSummaries.some((s) => s.account_number === '69238686888' && s.today_credit >= 10000)).toBe(true);
     expect(tpbSummaries.some((s) => s.account_number === 'xxxx8686888')).toBe(false);
+  });
+
+  it('supports Regex Engine CRUD, Workers AI classification/rule generation, 5-stage iPhone parsing, deduplicated ingest, pay://parser/rules, and iPhone prompt', async () => {
+    const aiMock = vi.fn().mockImplementation(async (_model: string, input: { messages?: Array<{ content?: string }> }) => {
+      const userPrompt = String(input?.messages?.[1]?.content || '');
+      if (userPrompt.includes('Ràng buộc kỹ thuật BẮT BUỘC')) {
+        return {
+          response: [
+            '```json',
+            JSON.stringify({
+              rules: [
+                {
+                  name: 'iPhone ShopPay Rule',
+                  mode: 'regex',
+                  regex_pattern: String.raw`ShopPay\s+c[oộ]ng\s+(?<amount>[\d.,]+)\s*[đd].*?(?<orderId>DH\d+).*?Ref:\s*(?<transactionId>[A-Z0-9]+)`,
+                  sources: ['ios_shortcut'],
+                  direction_mode: 'in',
+                  currency: 'VND',
+                  priority: 250,
+                  required_fields: ['amount'],
+                },
+              ],
+            }),
+            '```',
+          ].join('\n'),
+        };
+      }
+      return {
+        response: JSON.stringify({
+          is_transaction: true,
+          transaction_type: 'credit',
+          amount: 245000,
+          bank_code: 'OTHER',
+          bank_name: 'ShopPay',
+          account_number: null,
+          order_id: 'DH7766',
+          reference_code: 'SP776699',
+          sender_name: 'TRAN VAN C',
+          description: 'ShopPay cong 245.000d don DH7766 Ref: SP776699',
+          reason: 'Vi ShopPay nhan tien thanh cong',
+        }),
+      };
+    });
+    env.AI = { run: aiMock } as unknown as Env['AI'];
+
+    // 1. manage_workers_ai: list_models & configure (redacting any secrets)
+    const modelsRes = await callMcp(env, mcpKey, {
+      jsonrpc: '2.0',
+      id: 60,
+      method: 'tools/call',
+      params: { name: 'manage_workers_ai', arguments: { action: 'list_models' } },
+    });
+    const modelsData = ((await modelsRes.json()) as {
+      result: { structuredContent: { workers_ai_models: string[]; ai_status: { ai_bound: boolean } } };
+    }).result.structuredContent;
+    expect(modelsData.ai_status.ai_bound).toBe(true);
+    expect(modelsData.workers_ai_models).toContain('@cf/meta/llama-3.1-8b-instruct-fp8');
+
+    const cfgAiRes = await callMcp(env, mcpKey, {
+      jsonrpc: '2.0',
+      id: 61,
+      method: 'tools/call',
+      params: {
+        name: 'manage_workers_ai',
+        arguments: {
+          action: 'configure',
+          ai_fallback_enabled: true,
+          ai_provider: 'workers_ai',
+          ai_model: '@cf/meta/llama-3.1-8b-instruct-fp8',
+        },
+      },
+    });
+    expect(((await cfgAiRes.json()) as { result: { structuredContent: { ai_fallback_enabled: boolean } } }).result.structuredContent.ai_fallback_enabled).toBe(true);
+
+    // 2. manage_regex_rules rejects ReDoS pattern, creates valid rule, and get_regex_and_ai_config inspects it
+    const badRegexRes = await callMcp(env, mcpKey, {
+      jsonrpc: '2.0',
+      id: 62,
+      method: 'tools/call',
+      params: {
+        name: 'manage_regex_rules',
+        arguments: {
+          action: 'create',
+          rule: { name: 'Evil ReDoS', mode: 'regex', regex_pattern: '^(a+)+$' },
+        },
+      },
+    });
+    expect(((await badRegexRes.json()) as { result: { isError: boolean } }).result.isError).toBe(true);
+
+    const createRuleRes = await callMcp(env, mcpKey, {
+      jsonrpc: '2.0',
+      id: 63,
+      method: 'tools/call',
+      params: {
+        name: 'manage_regex_rules',
+        arguments: {
+          action: 'create',
+          rule: {
+            name: 'iPhone TPBank Custom',
+            mode: 'regex',
+            regex_pattern: String.raw`TPBank.*?PS:(?<amount>[+-]?[\d.,]+)VND.*?ND:\s*(?<description>[^\n]+?)\s*SO GD:\s*(?<transactionId>[A-Z0-9]+)`,
+            sources: ['ios_shortcut'],
+            bank_code: 'TPB',
+            bank_name: 'TPBank',
+            priority: 300,
+          },
+        },
+      },
+    });
+    const createdRule = ((await createRuleRes.json()) as {
+      result: { structuredContent: { rule: { id: string; sources: string[] } } };
+    }).result.structuredContent.rule;
+    expect(createdRule.sources).toEqual(['ios_shortcut']);
+
+    const inspectRes = await callMcp(env, mcpKey, {
+      jsonrpc: '2.0',
+      id: 64,
+      method: 'tools/call',
+      params: {
+        name: 'get_regex_and_ai_config',
+        arguments: {
+          validate_pattern: String.raw`TK\s+(?<account>\d+)`,
+          sample_text: 'ShopPay cong 245.000d don DH7766 Ref: SP776699',
+          sample_source: 'iphone',
+        },
+      },
+    });
+    const inspectData = ((await inspectRes.json()) as {
+      result: { structuredContent: { parser_config: { rules: unknown[] }; regex_validation: { safe: boolean }; ai_prompts: { rule_generator: string } } };
+    }).result.structuredContent;
+    expect(inspectData.parser_config.rules).toHaveLength(1);
+    expect(inspectData.regex_validation.safe).toBe(true);
+    expect(inspectData.ai_prompts.rule_generator).toContain('ReDoS');
+
+    // 3. manage_workers_ai: generate_regex_rule + test_classify
+    const genRes = await callMcp(env, mcpKey, {
+      jsonrpc: '2.0',
+      id: 65,
+      method: 'tools/call',
+      params: {
+        name: 'manage_workers_ai',
+        arguments: {
+          action: 'generate_regex_rule',
+          sample_text: 'ShopPay cong 245.000d don DH7766 Ref: SP776699',
+          source: 'iphone',
+          sender: 'ShopPay',
+          save: true,
+        },
+      },
+    });
+    const genData = ((await genRes.json()) as {
+      result: { structuredContent: { ok: boolean; saved: boolean; rules: Array<{ name: string }>; dry_run: { matched: boolean; normalized: { amount: number } } } };
+    }).result.structuredContent;
+    expect(genData.ok).toBe(true);
+    expect(genData.saved).toBe(true);
+    expect(genData.rules[0].name).toBe('iPhone ShopPay Rule');
+    expect(genData.dry_run.matched).toBe(true);
+    expect(genData.dry_run.normalized.amount).toBe(245000);
+
+    // 4. Upgraded parse_bank_message (5-stage trace + prompts) & ingest_notification + cross-channel dedupe
+    const parseRes = await callMcp(env, mcpKey, {
+      jsonrpc: '2.0',
+      id: 66,
+      method: 'tools/call',
+      params: {
+        name: 'parse_bank_message',
+        arguments: {
+          source: 'iphone',
+          sender: 'ShopPay',
+          text: 'ShopPay\u200b cong 245.000d don DH7766 Ref: SP776699',
+          ai_mode: 'force',
+        },
+      },
+    });
+    const parseData = ((await parseRes.json()) as {
+      result: {
+        structuredContent: {
+          used_ai: boolean;
+          parsed: { amount: number; reference_code: string };
+          stages: { preprocessing: { source: string; stripped_ios_noise: boolean }; workers_ai: { invoked: boolean; prompt: { system: string } } };
+          ai_prompts: { classifier_system: string; rule_generator: string };
+        };
+      };
+    }).result.structuredContent;
+    expect(parseData.used_ai).toBe(true);
+    expect(parseData.parsed.amount).toBe(245000);
+    expect(parseData.parsed.reference_code).toBe('SP776699');
+    expect(parseData.stages.preprocessing.source).toBe('ios_shortcut');
+    expect(parseData.stages.preprocessing.stripped_ios_noise).toBe(true);
+    expect(parseData.stages.workers_ai.invoked).toBe(true);
+    expect(parseData.ai_prompts.classifier_system).toContain('Vietnamese banking');
+
+    const ingest1 = await callMcp(env, mcpKey, {
+      jsonrpc: '2.0',
+      id: 67,
+      method: 'tools/call',
+      params: {
+        name: 'ingest_notification',
+        arguments: {
+          source: 'iphone',
+          sender: 'ShopPay',
+          text: 'ShopPay cong 245.000d don DH7766 Ref: SP776699',
+          ai_mode: 'force',
+        },
+      },
+    });
+    expect(((await ingest1.json()) as { result: { structuredContent: { status: string } } }).result.structuredContent.status).toBe('processed');
+
+    // Repeat via email -> caught as duplicate by reference_code
+    const ingest2 = await callMcp(env, mcpKey, {
+      jsonrpc: '2.0',
+      id: 68,
+      method: 'tools/call',
+      params: {
+        name: 'ingest_notification',
+        arguments: {
+          source: 'email',
+          sender: 'ShopPay',
+          text: 'ShopPay cong 245.000d don DH7766 Ref: SP776699',
+          ai_mode: 'force',
+        },
+      },
+    });
+    expect(((await ingest2.json()) as { result: { structuredContent: { status: string } } }).result.structuredContent.status).toBe('duplicate');
+
+    // 5. Resource pay://parser/rules & Prompt tao-regex-thong-bao-iphone
+    const resRules = await callMcp(env, mcpKey, {
+      jsonrpc: '2.0',
+      id: 69,
+      method: 'resources/read',
+      params: { uri: 'pay://parser/rules' },
+    });
+    expect(resRules.status).toBe(200);
+    expect(JSON.stringify(await resRules.json())).toContain('iPhone ShopPay Rule');
+
+    const iphonePromptRes = await callMcp(env, mcpKey, {
+      jsonrpc: '2.0',
+      id: 70,
+      method: 'prompts/get',
+      params: {
+        name: 'tao-regex-thong-bao-iphone',
+        arguments: { sample_text: 'TPBank +150.000VND ND: DH99', sender: 'TPBank' },
+      },
+    });
+    expect(iphonePromptRes.status).toBe(200);
+    const iphonePromptText = JSON.stringify(await iphonePromptRes.json());
+    expect(iphonePromptText).toContain('parse_bank_message');
+    expect(iphonePromptText).toContain('manage_workers_ai');
+
+    // 6. Security regressions: F-002 owner_id='default' guard on set_builtin_fallback & F-003 MCP AI rate limit
+    const nonDefaultFallbackRes = await callMcp(env, mcpKey, {
+      jsonrpc: '2.0',
+      id: 71,
+      method: 'tools/call',
+      params: {
+        name: 'manage_regex_rules',
+        arguments: {
+          action: 'set_builtin_fallback',
+          owner_id: 'shop_2',
+          builtin_fallback_enabled: false,
+        },
+      },
+    });
+    const nonDefaultFallbackJson = (await nonDefaultFallbackRes.json()) as {
+      result: { isError?: boolean; content: Array<{ text: string }> };
+    };
+    expect(nonDefaultFallbackJson.result.isError).toBe(true);
+    expect(nonDefaultFallbackJson.result.content[0].text).toContain('default');
+
+    const defaultFallbackRes = await callMcp(env, mcpKey, {
+      jsonrpc: '2.0',
+      id: 72,
+      method: 'tools/call',
+      params: {
+        name: 'manage_regex_rules',
+        arguments: {
+          action: 'set_builtin_fallback',
+          owner_id: 'default',
+          builtin_fallback_enabled: true,
+        },
+      },
+    });
+    const defaultFallbackJson = (await defaultFallbackRes.json()) as {
+      result: { isError?: boolean; structuredContent: { builtin_fallback_enabled: boolean } };
+    };
+    expect(defaultFallbackJson.result.isError).not.toBe(true);
+    expect(defaultFallbackJson.result.structuredContent.builtin_fallback_enabled).toBe(true);
+
+    // F-003: Rate-limit burst AI calls (limit 20/60s per IP) from MCP client IP
+    const rateIpHeaders = { 'CF-Connecting-IP': '198.51.100.77' };
+    for (let i = 0; i < 20; i += 1) {
+      const okAi = await callMcp(
+        env,
+        mcpKey,
+        {
+          jsonrpc: '2.0',
+          id: 100 + i,
+          method: 'tools/call',
+          params: {
+            name: 'parse_bank_message',
+            arguments: {
+              source: 'iphone',
+              text: `ShopPay cong ${245000 + i}d Ref: RL${i}`,
+              ai_mode: 'force',
+            },
+          },
+        },
+        '/mcp',
+        rateIpHeaders,
+      );
+      const okAiJson = (await okAi.json()) as { result: { isError?: boolean } };
+      expect(okAiJson.result.isError).not.toBe(true);
+    }
+
+    const blockedAi = await callMcp(
+      env,
+      mcpKey,
+      {
+        jsonrpc: '2.0',
+        id: 121,
+        method: 'tools/call',
+        params: {
+          name: 'parse_bank_message',
+          arguments: {
+            source: 'iphone',
+            text: 'ShopPay cong 999000d Ref: RL99',
+            ai_mode: 'force',
+          },
+        },
+      },
+      '/mcp',
+      rateIpHeaders,
+    );
+    const blockedAiJson = (await blockedAi.json()) as {
+      result: { isError?: boolean; content: Array<{ text: string }> };
+    };
+    expect(blockedAiJson.result.isError).toBe(true);
+    expect(blockedAiJson.result.content[0].text).toContain('quá nhanh');
+
+    // Non-AI regex parsing (ai_mode='off') from the same IP remains unaffected
+    const regexOnlyRes = await callMcp(
+      env,
+      mcpKey,
+      {
+        jsonrpc: '2.0',
+        id: 122,
+        method: 'tools/call',
+        params: {
+          name: 'parse_bank_message',
+          arguments: {
+            source: 'iphone',
+            text: 'TPBank +150.000VND ND: DH99',
+            ai_mode: 'off',
+          },
+        },
+      },
+      '/mcp',
+      rateIpHeaders,
+    );
+    expect(((await regexOnlyRes.json()) as { result: { isError?: boolean } }).result.isError).not.toBe(true);
   });
 });

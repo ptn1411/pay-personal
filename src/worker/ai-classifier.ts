@@ -1,5 +1,10 @@
 import { findBank } from '../shared/banks';
-import type { AppSettings, ParsedTransactionResult } from '../shared/types';
+import type { AiGeneratedRuleOutcome, AppSettings, ParsedTransactionResult, ParserAiStatus } from '../shared/types';
+import {
+  buildAiRuleGeneratorPrompt,
+  parseAiGeneratedParserPayload,
+  runUniversalParserEngine,
+} from '../shared/universal-parser';
 import { callOpenAiCompatibleChat, extractOpenAiTextAndJson } from './openai-compat';
 import { extractOrderId, isExplicitNonTransactionNotice } from './parser';
 
@@ -10,6 +15,25 @@ export type AiClassifierProviderUsed =
   | 'none';
 
 export const DEFAULT_AI_MODEL = '@cf/meta/llama-3.1-8b-instruct-fp8';
+
+export const RECOMMENDED_WORKERS_AI_MODELS = [
+  '@cf/meta/llama-3.1-8b-instruct-fp8',
+  '@cf/meta/llama-3.3-70b-instruct-fp8-fast',
+  '@cf/qwen/qwen2.5-coder-32b-instruct',
+  '@cf/google/gemma-3-12b-it',
+] as const;
+
+export function buildParserAiStatus(env: { AI?: unknown }, settings: AppSettings): ParserAiStatus {
+  return {
+    ai_bound: Boolean(env.AI),
+    ai_runtime_available: isAiRuntimeAvailable(env, settings),
+    ai_fallback_enabled: settings.ai_fallback_enabled,
+    ai_provider: settings.ai_provider,
+    ai_model: settings.ai_model,
+    ai_custom_text_model: settings.ai_custom_text_model,
+    ai_workers_fallback: settings.ai_workers_fallback,
+  };
+}
 
 const AI_TIMEOUT_MS = 4500;
 
@@ -151,6 +175,52 @@ function applyClassifiedPayload(params: {
   };
 }
 
+export function buildAiClassifierPrompts(params: {
+  sender: string;
+  subject?: string;
+  text: string;
+}): { system: string; user: string } {
+  const system = [
+    'You are a strict Vietnamese banking & e-wallet notification classifier (including iOS/iPhone Lock Screen & Shortcuts push notifications, SMS, and Email).',
+    'Decide whether a notification represents an ACTUAL COMPLETED balance change (money received or money spent/transferred).',
+    'Return ONLY a JSON object with keys:',
+    '{"is_transaction":boolean,"transaction_type":"credit"|"debit","amount":number,"bank_code":string|null,"bank_name":string|null,"account_number":string|null,"order_id":string|null,"reference_code":string|null,"sender_name":string|null,"description":string|null,"reason":string}',
+    'Rules:',
+    '- Mark is_transaction=false for bill-due reminders (hóa đơn đến kỳ, chưa thanh toán, chạm để thanh toán), payment requests (yêu cầu chuyển tiền), promos/cashback/card ads (tặng quà, hoàn X% tối đa ...đ/tháng, hoàn tiền lên đến, ưu đãi, xài/mở thẻ Visa Debit nhận ưu đãi, khám phá ngay), OTP, or failed/cancelled transactions.',
+    '- Only mark is_transaction=true when money actually entered ("credit") or left ("debit") an account/wallet.',
+    '- Extract VietQR/Napas reference codes (e.g. FT..., SO GD, Ma tham chieu, Ref) into "reference_code" and merchant order codes (e.g. DH1024, ORD..., PAY...) into "order_id".',
+    '- "amount" must be a positive integer in VND (no dots/commas).',
+  ].join('\n');
+
+  const user = [
+    `Sender: ${params.sender || 'Unknown'}`,
+    params.subject ? `Subject: ${params.subject}` : null,
+    `Message: ${params.text.slice(0, 1400)}`,
+  ]
+    .filter(Boolean)
+    .join('\n');
+
+  return { system, user };
+}
+
+function formatRawAiOutput(raw: unknown, apiKey?: string, maxLen = 2000): string {
+  let out: string;
+  if (typeof raw === 'string') {
+    out = raw;
+  } else {
+    try {
+      out = JSON.stringify(raw, null, 2);
+    } catch {
+      out = String(raw ?? '');
+    }
+  }
+  const cleanKey = (apiKey || '').trim();
+  if (cleanKey.length >= 6) {
+    out = out.split(cleanKey).join('***');
+  }
+  return out.slice(0, maxLen);
+}
+
 export async function classifyWithWorkersAi(params: {
   ai?: Ai;
   model?: string;
@@ -169,26 +239,17 @@ export async function classifyWithWorkersAi(params: {
   providerUsed: AiClassifierProviderUsed;
   modelUsed: string;
   endpointUsed?: string;
+  promptUsed: { system: string; user: string };
+  rawOutput?: string;
+  latencyMs: number;
 }> {
+  const t0 = Date.now();
   const selectedModel = params.model?.trim() || DEFAULT_AI_MODEL;
-  const systemPrompt = [
-    'You are a strict Vietnamese banking & e-wallet notification classifier.',
-    'Decide whether a notification represents an ACTUAL COMPLETED balance change (money received or money spent/transferred).',
-    'Return ONLY a JSON object with keys:',
-    '{"is_transaction":boolean,"transaction_type":"credit"|"debit","amount":number,"bank_code":string|null,"bank_name":string|null,"account_number":string|null,"order_id":string|null,"reference_code":string|null,"sender_name":string|null,"description":string|null,"reason":string}',
-    'Rules:',
-    '- Mark is_transaction=false for bill-due reminders (hóa đơn đến kỳ, chưa thanh toán, chạm để thanh toán), payment requests (yêu cầu chuyển tiền), promos/cashback/card ads (tặng quà, hoàn X% tối đa ...đ/tháng, hoàn tiền lên đến, ưu đãi, xài/mở thẻ Visa Debit nhận ưu đãi, khám phá ngay), OTP, or failed/cancelled transactions.',
-    '- Only mark is_transaction=true when money actually entered ("credit") or left ("debit") an account/wallet.',
-    '- "amount" must be a positive integer in VND (no dots/commas).',
-  ].join('\n');
-
-  const userPrompt = [
-    `Sender: ${params.sender || 'Unknown'}`,
-    params.subject ? `Subject: ${params.subject}` : null,
-    `Message: ${params.text.slice(0, 1400)}`,
-  ]
-    .filter(Boolean)
-    .join('\n');
+  const promptUsed = buildAiClassifierPrompts({
+    sender: params.sender,
+    subject: params.subject,
+    text: params.text,
+  });
 
   let customErrorMsg: string | undefined;
   const customSettings = params.settings;
@@ -205,8 +266,8 @@ export async function classifyWithWorkersAi(params: {
         apiKey: customSettings.ai_custom_api_key,
         model: customModel,
         messages: [
-          { role: 'system', content: systemPrompt },
-          { role: 'user', content: userPrompt },
+          { role: 'system', content: promptUsed.system },
+          { role: 'user', content: promptUsed.user },
         ],
         maxTokens: 300,
         temperature: 0,
@@ -216,6 +277,7 @@ export async function classifyWithWorkersAi(params: {
       });
 
       const data = (chatRes.parsedJson || extractOpenAiTextAndJson(chatRes.rawText).json) as AiClassifierPayload | null;
+      const rawOutput = formatRawAiOutput(chatRes.parsedJson || chatRes.rawText, customSettings.ai_custom_api_key);
       if (data && typeof data.is_transaction === 'boolean') {
         const applied = applyClassifiedPayload({
           data,
@@ -229,6 +291,9 @@ export async function classifyWithWorkersAi(params: {
           providerUsed: 'openai_compatible',
           modelUsed: chatRes.modelUsed,
           endpointUsed: chatRes.endpointUsed,
+          promptUsed,
+          rawOutput,
+          latencyMs: Math.max(1, Date.now() - t0),
         };
       }
       customErrorMsg = `Model ${customModel} trả về phản hồi không đúng cấu trúc JSON phân loại`;
@@ -244,6 +309,8 @@ export async function classifyWithWorkersAi(params: {
         aiError: customErrorMsg,
         providerUsed: 'none',
         modelUsed: customModel,
+        promptUsed,
+        latencyMs: Math.max(1, Date.now() - t0),
       };
     }
   }
@@ -255,6 +322,8 @@ export async function classifyWithWorkersAi(params: {
       aiError: customErrorMsg || 'Workers AI binding chưa khả dụng ở môi trường hiện tại',
       providerUsed: 'none',
       modelUsed: selectedModel,
+      promptUsed,
+      latencyMs: Math.max(1, Date.now() - t0),
     };
   }
 
@@ -265,8 +334,8 @@ export async function classifyWithWorkersAi(params: {
     };
     const aiPromise = aiRunner.run(selectedModel, {
       messages: [
-        { role: 'system', content: systemPrompt },
-        { role: 'user', content: userPrompt },
+        { role: 'system', content: promptUsed.system },
+        { role: 'user', content: promptUsed.user },
       ],
       temperature: 0,
       max_tokens: 256,
@@ -276,15 +345,20 @@ export async function classifyWithWorkersAi(params: {
       timer = setTimeout(() => reject(new Error('Workers AI timeout')), AI_TIMEOUT_MS);
     });
 
-    const rawOutput = await Promise.race([aiPromise, timeoutPromise]);
-    const data = extractOpenAiTextAndJson(rawOutput).json as AiClassifierPayload | null;
+    const rawOutputObj = await Promise.race([aiPromise, timeoutPromise]);
+    const extracted = extractOpenAiTextAndJson(rawOutputObj);
+    const rawOutput = formatRawAiOutput(extracted.json || extracted.text || rawOutputObj);
+    const data = extracted.json as AiClassifierPayload | null;
     if (!data || typeof data.is_transaction !== 'boolean') {
       return {
         result: params.fallback,
         usedAi: false,
-        aiError: customErrorMsg,
+        aiError: customErrorMsg || 'Workers AI trả về JSON không đúng cấu trúc phân loại',
         providerUsed: 'none',
         modelUsed: selectedModel,
+        promptUsed,
+        rawOutput,
+        latencyMs: Math.max(1, Date.now() - t0),
       };
     }
 
@@ -300,6 +374,9 @@ export async function classifyWithWorkersAi(params: {
       aiError: customErrorMsg,
       providerUsed: customErrorMsg ? 'workers_ai_fallback' : 'workers_ai',
       modelUsed: selectedModel,
+      promptUsed,
+      rawOutput,
+      latencyMs: Math.max(1, Date.now() - t0),
     };
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
@@ -310,8 +387,193 @@ export async function classifyWithWorkersAi(params: {
       aiError: customErrorMsg ? `${customErrorMsg} | Workers AI: ${msg}` : msg,
       providerUsed: 'none',
       modelUsed: selectedModel,
+      promptUsed,
+      latencyMs: Math.max(1, Date.now() - t0),
     };
   } finally {
     if (timer !== undefined) clearTimeout(timer);
   }
+}
+
+export async function generateRegexRuleWithWorkersAi(params: {
+  ai?: Ai;
+  settings: AppSettings;
+  allowLocal?: boolean;
+  sampleText: string;
+  source?: string;
+  sender?: string;
+  ownerId?: string;
+}): Promise<Omit<AiGeneratedRuleOutcome, 'saved'>> {
+  const t0 = Date.now();
+  const sampleText = (params.sampleText || '').trim();
+  const promptUsed = buildAiRuleGeneratorPrompt({
+    sampleText,
+    source: params.source,
+    sender: params.sender,
+  });
+  const selectedModel = params.settings.ai_model?.trim() || DEFAULT_AI_MODEL;
+  const ownerId = params.ownerId || 'default';
+
+  if (!sampleText) {
+    return {
+      ok: false,
+      rules: [],
+      dry_run: null,
+      provider_used: 'none',
+      model_used: selectedModel,
+      latency_ms: 0,
+      prompt_used: promptUsed,
+      raw_reply: '',
+      error: 'Thiếu nội dung thông báo mẫu (sample_text) để AI phân tích',
+    };
+  }
+
+  const ruleGenSystem =
+    'Return ONLY one valid JSON block matching {"rules":[...]} with ReDoS-safe linear regex (no lookarounds, no backreferences, named group (?<amount>...)).';
+
+  let rawReply = '';
+  let providerUsed: AiClassifierProviderUsed = 'none';
+  let modelUsed = selectedModel;
+  let customErrorMsg: string | undefined;
+
+  const canUseCustomOpenAi =
+    params.settings.ai_provider === 'openai_compatible' &&
+    Boolean(params.settings.ai_custom_base_url?.trim()) &&
+    Boolean(params.settings.ai_custom_text_model?.trim());
+
+  if (canUseCustomOpenAi) {
+    const customModel = params.settings.ai_custom_text_model.trim();
+    modelUsed = customModel;
+    try {
+      const chatRes = await callOpenAiCompatibleChat({
+        baseUrl: params.settings.ai_custom_base_url,
+        apiKey: params.settings.ai_custom_api_key,
+        model: customModel,
+        messages: [
+          { role: 'system', content: ruleGenSystem },
+          { role: 'user', content: promptUsed },
+        ],
+        maxTokens: 900,
+        temperature: 0.1,
+        jsonMode: false,
+        timeoutMs: 9000,
+        allowLocal: params.allowLocal,
+      });
+      rawReply = formatRawAiOutput(
+        chatRes.rawText || (chatRes.parsedJson ? JSON.stringify(chatRes.parsedJson, null, 2) : ''),
+        params.settings.ai_custom_api_key,
+        4000,
+      );
+      providerUsed = 'openai_compatible';
+      modelUsed = chatRes.modelUsed;
+    } catch (err) {
+      customErrorMsg = err instanceof Error ? err.message : String(err);
+      if (params.settings.ai_workers_fallback === false || !params.ai) {
+        return {
+          ok: false,
+          rules: [],
+          dry_run: null,
+          provider_used: 'none',
+          model_used: customModel,
+          latency_ms: Math.max(1, Date.now() - t0),
+          prompt_used: promptUsed,
+          raw_reply: '',
+          error: customErrorMsg,
+        };
+      }
+    }
+  }
+
+  if (!rawReply) {
+    if (!params.ai) {
+      return {
+        ok: false,
+        rules: [],
+        dry_run: null,
+        provider_used: 'none',
+        model_used: selectedModel,
+        latency_ms: Math.max(1, Date.now() - t0),
+        prompt_used: promptUsed,
+        raw_reply: '',
+        error: customErrorMsg || 'Workers AI binding chưa khả dụng ở môi trường hiện tại',
+      };
+    }
+
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const aiRunner = params.ai as unknown as {
+        run(model: string, input: Record<string, unknown>): Promise<unknown>;
+      };
+      const aiPromise = aiRunner.run(selectedModel, {
+        messages: [
+          { role: 'system', content: ruleGenSystem },
+          { role: 'user', content: promptUsed },
+        ],
+        temperature: 0.1,
+        max_tokens: 900,
+      });
+      const timeoutPromise = new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error('Workers AI timeout')), 9000);
+      });
+      const rawOut = await Promise.race([aiPromise, timeoutPromise]);
+      const extracted = extractOpenAiTextAndJson(rawOut);
+      rawReply = extracted.text || (extracted.json ? JSON.stringify(extracted.json, null, 2) : formatRawAiOutput(rawOut));
+      providerUsed = customErrorMsg ? 'workers_ai_fallback' : 'workers_ai';
+      modelUsed = selectedModel;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      return {
+        ok: false,
+        rules: [],
+        dry_run: null,
+        provider_used: 'none',
+        model_used: selectedModel,
+        latency_ms: Math.max(1, Date.now() - t0),
+        prompt_used: promptUsed,
+        raw_reply: '',
+        error: customErrorMsg ? `${customErrorMsg} | Workers AI: ${msg}` : msg,
+      };
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+    }
+  }
+
+  const parsed = parseAiGeneratedParserPayload(rawReply, ownerId);
+  if (!parsed.ok || parsed.rules.length === 0) {
+    return {
+      ok: false,
+      rules: [],
+      dry_run: null,
+      provider_used: providerUsed,
+      model_used: modelUsed,
+      latency_ms: Math.max(1, Date.now() - t0),
+      prompt_used: promptUsed,
+      raw_reply: rawReply.slice(0, 4000),
+      error: parsed.error || 'AI không trả về quy tắc Regex hợp lệ',
+    };
+  }
+
+  const dryRun = runUniversalParserEngine({
+    payload: sampleText,
+    source: params.source,
+    sender: params.sender,
+    ownerId,
+    config: {
+      schema_version: 1,
+      builtin_fallback_enabled: false,
+      rules: parsed.rules.map((r) => ({ ...r, enabled: true })),
+      saved_samples: [],
+    },
+  });
+
+  return {
+    ok: true,
+    rules: parsed.rules,
+    dry_run: dryRun,
+    provider_used: providerUsed,
+    model_used: modelUsed,
+    latency_ms: Math.max(1, Date.now() - t0),
+    prompt_used: promptUsed,
+    raw_reply: rawReply.slice(0, 4000),
+  };
 }

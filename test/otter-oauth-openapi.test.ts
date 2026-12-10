@@ -480,13 +480,13 @@ describe('Otter OAuth 2.1 + MCP Tool Groups + OpenAPI GPT Actions', () => {
     }
   });
 
-  it('partitions all 28 MCP tools cleanly across MCP_TOOL_GROUPS and filters tools/list, tools/call, and buildOpenApiSpec', async () => {
+  it('partitions all 32 MCP tools cleanly across MCP_TOOL_GROUPS and filters tools/list, tools/call, and buildOpenApiSpec', async () => {
     const groupedNames = MCP_TOOL_GROUPS.flatMap((g) => [...g.toolNames]);
     const mcpToolNames = MCP_TOOLS.map((t) => t.name);
     expect(MCP_TOOL_GROUPS).toHaveLength(4);
     expect(new Set(groupedNames).size).toBe(groupedNames.length);
     expect(new Set(groupedNames)).toEqual(new Set(mcpToolNames));
-    expect(groupedNames).toHaveLength(28);
+    expect(groupedNames).toHaveLength(32);
     for (const group of MCP_TOOL_GROUPS) {
       expect(group.label.length).toBeGreaterThan(0);
       expect(group.description.length).toBeGreaterThan(0);
@@ -501,7 +501,7 @@ describe('Otter OAuth 2.1 + MCP Tool Groups + OpenAPI GPT Actions', () => {
 
     vi.spyOn(db, 'getSettings').mockResolvedValue(settingsWithDisabled);
 
-    // tools/list omits ops (4) and studio (7) -> leaves ledger (8) + pos_qr (9) = 17
+    // tools/list omits ops (7) and studio (7) -> leaves ledger (9) + pos_qr (9) = 18
     const listRes = await handleMcpRequest(
       new Request('https://pay.example.com/mcp', {
         method: 'POST',
@@ -518,7 +518,7 @@ describe('Otter OAuth 2.1 + MCP Tool Groups + OpenAPI GPT Actions', () => {
     expect(listRes.status).toBe(200);
     const listJson = (await listRes.json()) as { result: { tools: Array<{ name: string }> } };
     const listedNames = listJson.result.tools.map((t) => t.name);
-    expect(listedNames).toHaveLength(17);
+    expect(listedNames).toHaveLength(18);
     expect(listedNames).not.toContain('get_shop_settings');
     expect(listedNames).not.toContain('manage_webhook');
     expect(listedNames).toContain('get_dashboard_summary');
@@ -555,7 +555,7 @@ describe('Otter OAuth 2.1 + MCP Tool Groups + OpenAPI GPT Actions', () => {
     const specFiltered = buildOpenApiSpec('https://pay.example.com', 'Otter Pay', settingsWithDisabled) as {
       paths: Record<string, unknown>;
     };
-    expect(Object.keys(specFiltered.paths)).toHaveLength(17);
+    expect(Object.keys(specFiltered.paths)).toHaveLength(18);
     expect(specFiltered.paths['/api/gpt/actions/get_shop_settings']).toBeUndefined();
     expect(specFiltered.paths['/api/gpt/actions/manage_webhook']).toBeUndefined();
     expect(specFiltered.paths['/api/gpt/actions/get_dashboard_summary']).toBeDefined();
@@ -606,7 +606,7 @@ describe('Otter OAuth 2.1 + MCP Tool Groups + OpenAPI GPT Actions', () => {
       'mcp:write',
     ]);
     expect(spec.components.securitySchemes.bearerAuth.scheme).toBe('bearer');
-    expect(Object.keys(spec.paths)).toHaveLength(28);
+    expect(Object.keys(spec.paths)).toHaveLength(32);
     expect(spec.paths['/api/gpt/actions/get_dashboard_summary'].post['x-openai-isConsequential']).toBe(false);
     expect(spec.paths['/api/gpt/actions/create_payment_link'].post['x-openai-isConsequential']).toBe(true);
 

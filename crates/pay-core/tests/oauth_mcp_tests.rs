@@ -484,10 +484,10 @@ fn mcp_catalog_rpc_redaction_and_openapi_parity() {
         let mut rng = TestRng::new(0xABCD_EF01u64);
 
         // Counts & instructions length
-        assert_eq!(mcp_tools_count(), 28);
-        assert_eq!(mcp_resources_count(), 11);
-        assert_eq!(mcp_prompts_count(), 5);
-        assert!(mcp_server_instructions().len() <= 512);
+        assert_eq!(mcp_tools_count(), 32);
+        assert_eq!(mcp_resources_count(), 12);
+        assert_eq!(mcp_prompts_count(), 6);
+        assert!(mcp_server_instructions().len() <= 480);
 
         // Widgets
         for uri in [
@@ -740,5 +740,521 @@ fn mcp_catalog_rpc_redaction_and_openapi_parity() {
             .query_all("SELECT ?", &[DbValue::Integer(1)])
             .await
             .unwrap();
+    });
+}
+
+struct MockAiHook;
+
+#[async_trait(?Send)]
+impl pay_core::pipeline::AiRefineHook for MockAiHook {
+    fn runtime_flags(&self, _settings: &AppSettings) -> (bool, bool) {
+        (true, true)
+    }
+
+    async fn maybe_refine(
+        &self,
+        _settings: &AppSettings,
+        _sender: &str,
+        _subject: &str,
+        _text: &str,
+        parsed: ParsedTransactionResult,
+        _custom_prefixes: &[String],
+    ) -> ParsedTransactionResult {
+        parsed
+    }
+
+    async fn classify_detailed(
+        &self,
+        _settings: &AppSettings,
+        _sender: &str,
+        _subject: &str,
+        _text: &str,
+        fallback: &ParsedTransactionResult,
+        _custom_prefixes: &[String],
+    ) -> pay_core::pipeline::AiClassifyDetail {
+        let mut res = fallback.clone();
+        res.is_transaction = true;
+        res.amount = 185_000;
+        res.bank_code = "TPB".to_string();
+        res.bank_name = "TPBank".to_string();
+        res.order_id = Some("DH7788".to_string());
+        res.reference_code = Some("FT77889900".to_string());
+        pay_core::pipeline::AiClassifyDetail {
+            result: res,
+            used_ai: true,
+            provider_used: "workers_ai".to_string(),
+            model_used: "@cf/meta/llama-3.1-8b-instruct-fp8".to_string(),
+            ai_reason: Some("Giao dịch nhận tiền TPBank hợp lệ".to_string()),
+            ai_error: None,
+            latency_ms: Some(42),
+            endpoint_used: None,
+            raw_output: Some("{\"is_transaction\":true,\"amount\":185000}".to_string()),
+        }
+    }
+}
+
+struct AiStubMcpServices {
+    base: StubMcpServices,
+    ai_hook: MockAiHook,
+}
+
+#[async_trait(?Send)]
+impl McpServices for AiStubMcpServices {
+    fn now_ms(&self) -> i64 {
+        self.base.now_ms()
+    }
+    fn fill_random(&self, buf: &mut [u8]) {
+        self.base.fill_random(buf);
+    }
+    fn allow_local_webhooks(&self) -> bool {
+        self.base.allow_local_webhooks()
+    }
+    fn app_title(&self) -> String {
+        self.base.app_title()
+    }
+    fn env_cfg(&self) -> RuntimeEnvConfig {
+        self.base.env_cfg()
+    }
+    async fn load_merged_catalog(&self, settings: &AppSettings) -> Result<Value, String> {
+        self.base.load_merged_catalog(settings).await
+    }
+    async fn fetch_remote_catalog_payload(
+        &self,
+        url: &str,
+        api_key: Option<&str>,
+    ) -> Result<Value, String> {
+        self.base.fetch_remote_catalog_payload(url, api_key).await
+    }
+    async fn verify_transfer_receipt(
+        &self,
+        settings: &AppSettings,
+        args: &Map<String, Value>,
+    ) -> Result<Value, String> {
+        self.base.verify_transfer_receipt(settings, args).await
+    }
+    fn is_ai_available(&self, _settings: &AppSettings) -> bool {
+        true
+    }
+    fn ai_bound(&self) -> bool {
+        true
+    }
+    fn client_ip(&self) -> &str {
+        "203.0.113.55"
+    }
+    fn ai_refine_hook(&self) -> &dyn pay_core::pipeline::AiRefineHook {
+        &self.ai_hook
+    }
+    async fn classify_with_ai(
+        &self,
+        settings: &AppSettings,
+        sender: &str,
+        subject: &str,
+        text: &str,
+        fallback: &ParsedTransactionResult,
+    ) -> Result<Value, String> {
+        self.base
+            .classify_with_ai(settings, sender, subject, text, fallback)
+            .await
+    }
+    async fn generate_regex_rule_ai(
+        &self,
+        _settings: &AppSettings,
+        sample_text: &str,
+        source: Option<&str>,
+        sender: Option<&str>,
+        owner_id: &str,
+    ) -> pay_core::types::AiGeneratedRuleOutcome {
+        let mut raw = Map::new();
+        raw.insert("id".into(), json!("upr_ai_mock"));
+        raw.insert("name".into(), json!("AI Mock iPhone Rule"));
+        raw.insert("mode".into(), json!("regex"));
+        raw.insert(
+            "regex_pattern".into(),
+            json!(r"(?i)\+(?<amount>[0-9.,]+).*ND:\s*(?<description>\S+).*Ref:\s*(?<transaction_id>[A-Z0-9]+)"),
+        );
+        raw.insert("sources".into(), json!(["ios_shortcut"]));
+        let rule = pay_core::universal_parser::sanitize_universal_parser_rule_input(
+            &raw,
+            None,
+            owner_id,
+            "2026-12-10T00:00:00.000Z",
+        )
+        .unwrap();
+        pay_core::types::AiGeneratedRuleOutcome {
+            ok: true,
+            rules: vec![rule],
+            dry_run: None,
+            saved: false,
+            provider_used: "workers_ai".to_string(),
+            model_used: "@cf/meta/llama-3.1-8b-instruct-fp8".to_string(),
+            latency_ms: 88,
+            prompt_used: pay_core::universal_parser::build_ai_rule_generator_prompt(
+                Some(sample_text),
+                source,
+                sender,
+            ),
+            raw_reply: "{\"rules\":[...]}".to_string(),
+            error: None,
+        }
+    }
+    async fn fetch_openai_compatible_models(
+        &self,
+        _base_url: &str,
+        _api_key: &str,
+    ) -> Result<(Vec<String>, String), String> {
+        Ok((
+            vec!["gpt-4o-mini".to_string()],
+            "https://api.openai.com/v1/models".to_string(),
+        ))
+    }
+    async fn ingest_manual_tx(&self, payload: &Value, raw_body: &str) -> Result<Value, String> {
+        self.base.ingest_manual_tx(payload, raw_body).await
+    }
+    async fn send_test_webhook(&self, rule: &WebhookRule) -> Result<Value, String> {
+        self.base.send_test_webhook(rule).await
+    }
+    async fn retry_transaction_deliveries(
+        &self,
+        detail: &TransactionRecord,
+        settings: &AppSettings,
+    ) -> Result<(), String> {
+        self.base
+            .retry_transaction_deliveries(detail, settings)
+            .await
+    }
+    async fn broadcast_payment_link(&self, link: &PaymentLinkRecord) {
+        self.base.broadcast_payment_link(link).await;
+    }
+    async fn broadcast_transaction_update(&self, tx: &TransactionRecord) {
+        self.base.broadcast_transaction_update(tx).await;
+    }
+    async fn revoke_staff_realtime(&self) {
+        self.base.revoke_staff_realtime().await;
+    }
+    async fn schedule_wakeup(&self, epoch_ms: i64) {
+        self.base.schedule_wakeup(epoch_ms).await;
+    }
+    async fn sync_alarm(&self) {
+        self.base.sync_alarm().await;
+    }
+}
+
+#[test]
+fn mcp_regex_and_workers_ai_tools_resources_prompts_and_security_guards() {
+    block_on(async {
+        let db = SqliteTestDb::new_migrated();
+        let now_ms = 1_796_515_200_000i64;
+        let now_iso = "2026-12-10T00:00:00.000Z";
+        let services = AiStubMcpServices {
+            base: StubMcpServices::new(now_ms),
+            ai_hook: MockAiHook,
+        };
+        let mut rng = TestRng::new(0x1122_3344_5566_7788u64);
+        let settings = get_settings(&db, &services.env_cfg(), now_iso, &mut |b| rng.fill(b))
+            .await
+            .unwrap();
+
+        // 1. parse_bank_message with AI force returns 5-stage output + prompts
+        let parsed_rpc = dispatch_single_rpc(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 10,
+                "method": "tools/call",
+                "params": {
+                    "name": "parse_bank_message",
+                    "arguments": {
+                        "source": "ios_shortcut",
+                        "sender": "TPBank",
+                        "text": "Vua nhan 185,000 VND don DH7788 Ref FT77889900",
+                        "ai_mode": "force"
+                    }
+                }
+            }),
+            &db,
+            &services,
+            "https://pay.example.com",
+            &settings,
+            false,
+            "2025-03-26",
+        )
+        .await
+        .response
+        .unwrap();
+        let sc = &parsed_rpc["result"]["structuredContent"];
+        assert_eq!(sc["used_ai"], true);
+        assert_eq!(sc["stages"]["preprocessing"]["source"], "ios_shortcut");
+        assert_eq!(sc["stages"]["workers_ai"]["used_ai"], true);
+        assert!(sc["ai_prompts"]["classifier_system"]
+            .as_str()
+            .unwrap()
+            .contains("iOS/iPhone"));
+        assert!(sc["ai_prompts"]["rule_generator"]
+            .as_str()
+            .unwrap()
+            .contains("ios_shortcut"));
+
+        // 2. get_regex_and_ai_config + manage_regex_rules (F-002 owner check + import_ai_payload)
+        let cfg_rpc = dispatch_single_rpc(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 11,
+                "method": "tools/call",
+                "params": {
+                    "name": "get_regex_and_ai_config",
+                    "arguments": {
+                        "validate_pattern": "(a+)+",
+                        "template_pattern": "Nhan +{amount} ND: {description}",
+                        "sample_text": "Nhan +50,000 VND"
+                    }
+                }
+            }),
+            &db,
+            &services,
+            "https://pay.example.com",
+            &settings,
+            false,
+            "2025-03-26",
+        )
+        .await
+        .response
+        .unwrap();
+        assert_eq!(
+            cfg_rpc["result"]["structuredContent"]["regex_validation"]["safe"],
+            false
+        );
+        assert!(cfg_rpc["result"]["structuredContent"]["template_compilation"]["regex"]
+            .as_str()
+            .is_some());
+
+        // F-002: non-default owner cannot mutate global builtin_fallback_enabled
+        let f002_err = dispatch_single_rpc(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 12,
+                "method": "tools/call",
+                "params": {
+                    "name": "manage_regex_rules",
+                    "arguments": {
+                        "action": "set_builtin_fallback",
+                        "owner_id": "shop_other",
+                        "builtin_fallback_enabled": false
+                    }
+                }
+            }),
+            &db,
+            &services,
+            "https://pay.example.com",
+            &settings,
+            true,
+            "2025-03-26",
+        )
+        .await
+        .response
+        .unwrap();
+        assert_eq!(f002_err["result"]["isError"], true);
+
+        // import_ai_payload saves valid regex rule cleanly
+        let imp_rpc = dispatch_single_rpc(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 13,
+                "method": "tools/call",
+                "params": {
+                    "name": "manage_regex_rules",
+                    "arguments": {
+                        "action": "import_ai_payload",
+                        "ai_reply_text": "```json\n{\"rules\":[{\"name\":\"VPBank iOS\",\"mode\":\"regex\",\"regex_pattern\":\"VPB (?<amount>[0-9,]+) Ref (?<transaction_id>[A-Z0-9]+)\",\"sources\":[\"*\"]}]}\n```"
+                    }
+                }
+            }),
+            &db,
+            &services,
+            "https://pay.example.com",
+            &settings,
+            true,
+            "2025-03-26",
+        )
+        .await
+        .response
+        .unwrap();
+        assert_eq!(imp_rpc["result"]["structuredContent"]["imported_count"], 1);
+
+        // 3. manage_workers_ai generate_regex_rule with save=true + list_models
+        let gen_rpc = dispatch_single_rpc(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 14,
+                "method": "tools/call",
+                "params": {
+                    "name": "manage_workers_ai",
+                    "arguments": {
+                        "action": "generate_regex_rule",
+                        "sample_text": "TPBank +99,000 VND ND: DH123 Ref: FT999111",
+                        "source": "ios_shortcut",
+                        "sender": "TPBank",
+                        "save": true
+                    }
+                }
+            }),
+            &db,
+            &services,
+            "https://pay.example.com",
+            &settings,
+            true,
+            "2025-03-26",
+        )
+        .await
+        .response
+        .unwrap();
+        assert_eq!(gen_rpc["result"]["structuredContent"]["saved"], true);
+
+        // 4. ingest_notification commits + dedupes across channels via reference_code
+        let ing1 = dispatch_single_rpc(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 15,
+                "method": "tools/call",
+                "params": {
+                    "name": "ingest_notification",
+                    "arguments": {
+                        "source": "ios_shortcut",
+                        "sender": "TPBank",
+                        "text": "TPBank +99,000 VND ND: DH123 Ref: FT999111"
+                    }
+                }
+            }),
+            &db,
+            &services,
+            "https://pay.example.com",
+            &settings,
+            true,
+            "2025-03-26",
+        )
+        .await
+        .response
+        .unwrap();
+        assert_eq!(ing1["result"]["structuredContent"]["status"], "processed");
+
+        let ing2 = dispatch_single_rpc(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 16,
+                "method": "tools/call",
+                "params": {
+                    "name": "ingest_notification",
+                    "arguments": {
+                        "source": "sms",
+                        "sender": "TPBank",
+                        "external_event_id": "sms-different-id",
+                        "text": "TPBank: TK 00112233 +99,000 VND ND: DH123 So GD: FT999111"
+                    }
+                }
+            }),
+            &db,
+            &services,
+            "https://pay.example.com",
+            &settings,
+            true,
+            "2025-03-26",
+        )
+        .await
+        .response
+        .unwrap();
+        assert_eq!(ing2["result"]["structuredContent"]["status"], "duplicate");
+
+        // 5. Resource pay://parser/rules & Prompt tao-regex-thong-bao-iphone
+        let res_rpc = dispatch_single_rpc(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 17,
+                "method": "resources/read",
+                "params": { "uri": "pay://parser/rules" }
+            }),
+            &db,
+            &services,
+            "https://pay.example.com",
+            &settings,
+            false,
+            "2025-03-26",
+        )
+        .await
+        .response
+        .unwrap();
+        assert!(res_rpc["result"]["contents"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("ai_status"));
+
+        let prompt_rpc = dispatch_single_rpc(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 18,
+                "method": "prompts/get",
+                "params": {
+                    "name": "tao-regex-thong-bao-iphone",
+                    "arguments": { "sample_text": "TPBank +50k", "sender": "TPBank" }
+                }
+            }),
+            &db,
+            &services,
+            "https://pay.example.com",
+            &settings,
+            false,
+            "2025-03-26",
+        )
+        .await
+        .response
+        .unwrap();
+        assert!(prompt_rpc["result"]["messages"][0]["content"]["text"]
+            .as_str()
+            .unwrap()
+            .contains("ai_mode=\"force\""));
+
+        // 6. F-003: Rate-limit >20 AI calls per 60s from MCP
+        // We already consumed 2 AI calls above (id 10 + id 14); run 18 more allowed calls, then 21st hits limit.
+        for i in 0..18 {
+            let ok_res = dispatch_single_rpc(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 100 + i,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "parse_bank_message",
+                        "arguments": { "text": "test +10000 VND", "ai_mode": "force" }
+                    }
+                }),
+                &db,
+                &services,
+                "https://pay.example.com",
+                &settings,
+                false,
+                "2025-03-26",
+            )
+            .await
+            .response
+            .unwrap();
+            assert_ne!(ok_res["result"]["isError"], true);
+        }
+        let rate_limited = dispatch_single_rpc(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 999,
+                "method": "tools/call",
+                "params": {
+                    "name": "parse_bank_message",
+                    "arguments": { "text": "test +10000 VND", "ai_mode": "force" }
+                }
+            }),
+            &db,
+            &services,
+            "https://pay.example.com",
+            &settings,
+            false,
+            "2025-03-26",
+        )
+        .await
+        .response
+        .unwrap();
+        assert_eq!(rate_limited["result"]["isError"], true);
     });
 }

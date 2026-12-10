@@ -1,7 +1,10 @@
+use crate::ai_classifier::{
+    build_classifier_prompts, should_invoke_ai_fallback, DEFAULT_AI_MODEL,
+};
 use crate::banks::find_bank;
 use crate::crypto::sha256_hex;
 use crate::db::auth::epoch_ms_to_iso;
-use crate::db::executor::{row_opt_i64, DbError, DbExecutor, DbStatement, DbValue};
+use crate::db::executor::{row_opt_i64, row_opt_str, DbError, DbExecutor, DbStatement, DbValue};
 use crate::db::inbound::{
     claim_inbound_event, insert_forward_confirmation, mark_inbound_event_duplicate,
     mark_inbound_event_skipped, save_inbound_email_snapshot, ClaimInboundResult,
@@ -22,13 +25,17 @@ use crate::parser::{
     parse_bank_notification, split_notification_batch, to_nfc,
 };
 use crate::types::{
-    AppSettings, InboundChannel, IngestOutcome, IngestOutcomeStatus, ParsedTransactionResult,
-    PaymentLinkRecord, TransactionDirection, TransactionRecord, UniversalParserConfig,
+    AiPromptsBundle, AiProviderMode, AiTestMode, AppSettings, DuplicateCheckPreview, InboundChannel,
+    IngestOutcome, IngestOutcomeStatus, NotificationPipelineStages, ParsedTransactionResult,
+    PaymentLinkRecord, PipelineAiPromptPair, PipelineAiStageReport, PipelinePreprocessingReport,
+    PipelineRegexStageReport, PipelineValidationStageReport, TransactionDirection,
+    TransactionRecord, UniversalParsedTransaction, UniversalParserConfig,
     UniversalParserEngineResult, UniversalParserRule,
 };
 use crate::universal_parser::{
-    adapt_input_source, run_universal_parser_engine, sanitize_owner_id, sanitize_source_name,
-    universal_to_legacy_parsed,
+    adapt_input_source_full, build_ai_rule_generator_prompt, run_universal_parser_engine,
+    sanitize_owner_id, sanitize_source_name, universal_from_legacy_parsed,
+    universal_to_legacy_parsed, validate_universal_output, AdaptedSourceEnvelope,
 };
 use crate::vietqr::normalize_account_number;
 use async_trait::async_trait;
@@ -40,9 +47,41 @@ use std::sync::OnceLock;
 
 pub const DEDUPE_WINDOW_MS: i64 = 10 * 60 * 1000;
 const STORED_PAYLOAD_LIMIT: usize = 16_000;
+const CLEAN_ACC_SQL: &str =
+    "REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(UPPER(COALESCE(account_number, '')), ' ', ''), '-', ''), '.', ''), '*', ''), 'X', '')";
+
+pub fn extract_account_tail4(raw: Option<&str>) -> Option<String> {
+    let digits: String = raw
+        .unwrap_or("")
+        .chars()
+        .filter(|c| c.is_ascii_digit())
+        .collect();
+    if digits.len() >= 4 {
+        Some(digits[digits.len() - 4..].to_string())
+    } else {
+        None
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct AiClassifyDetail {
+    pub result: ParsedTransactionResult,
+    pub used_ai: bool,
+    pub provider_used: String,
+    pub model_used: String,
+    pub ai_reason: Option<String>,
+    pub ai_error: Option<String>,
+    pub latency_ms: Option<i64>,
+    pub endpoint_used: Option<String>,
+    pub raw_output: Option<String>,
+}
 
 #[async_trait(?Send)]
 pub trait AiRefineHook {
+    fn runtime_flags(&self, _settings: &AppSettings) -> (bool, bool) {
+        (false, false)
+    }
+
     async fn maybe_refine(
         &self,
         settings: &AppSettings,
@@ -52,6 +91,37 @@ pub trait AiRefineHook {
         parsed: ParsedTransactionResult,
         custom_prefixes: &[String],
     ) -> ParsedTransactionResult;
+
+    async fn classify_detailed(
+        &self,
+        settings: &AppSettings,
+        _sender: &str,
+        _subject: &str,
+        _text: &str,
+        fallback: &ParsedTransactionResult,
+        _custom_prefixes: &[String],
+    ) -> AiClassifyDetail {
+        let model_used = if settings.ai_provider == AiProviderMode::OpenaiCompatible
+            && !settings.ai_custom_text_model.trim().is_empty()
+        {
+            settings.ai_custom_text_model.trim().to_string()
+        } else if !settings.ai_model.trim().is_empty() {
+            settings.ai_model.trim().to_string()
+        } else {
+            DEFAULT_AI_MODEL.to_string()
+        };
+        AiClassifyDetail {
+            result: fallback.clone(),
+            used_ai: false,
+            provider_used: "none".to_string(),
+            model_used,
+            ai_reason: None,
+            ai_error: Some("Workers AI binding chưa khả dụng ở môi trường hiện tại".to_string()),
+            latency_ms: None,
+            endpoint_used: None,
+            raw_output: None,
+        }
+    }
 }
 
 pub struct NoopAiRefineHook;
@@ -942,6 +1012,157 @@ pub async fn commit_parsed_transaction(
     .await
 }
 
+pub fn compute_event_key(
+    channel_str: &str,
+    external_event_id: &str,
+    parsed: &ParsedTransactionResult,
+    now_ms: i64,
+) -> String {
+    let trimmed = external_event_id.trim();
+    if !trimmed.is_empty() {
+        return trimmed.to_string();
+    }
+    let time_anchor = parsed
+        .transaction_date
+        .clone()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| match parsed.balance_after {
+            Some(b) => format!("bal:{b}"),
+            None => format!("min:{}", now_ms / 60_000),
+        });
+    let raw_anchor = format!(
+        "{channel_str}:{}:{}:{}:{}:{}:{}:{}:{time_anchor}",
+        parsed.bank_code,
+        parsed.account_number.as_deref().unwrap_or(""),
+        match parsed.transaction_type {
+            TransactionDirection::Debit => "debit",
+            TransactionDirection::Credit => "credit",
+        },
+        parsed.amount,
+        parsed.order_id.as_deref().unwrap_or(""),
+        parsed.reference_code.as_deref().unwrap_or(""),
+        parsed
+            .balance_after
+            .map(|b| b.to_string())
+            .unwrap_or_default(),
+    );
+    let hash = sha256_hex(&raw_anchor);
+    format!("derived:{}", &hash[..32])
+}
+
+pub async fn preview_duplicate_transaction(
+    db: &dyn DbExecutor,
+    channel: &str,
+    external_event_id: Option<&str>,
+    parsed: &ParsedTransactionResult,
+    now_ms: i64,
+) -> Result<DuplicateCheckPreview, DbError> {
+    let derived_key = compute_event_key(channel, external_event_id.unwrap_or(""), parsed, now_ms);
+
+    if let Some(ev) = db
+        .query_one(
+            "SELECT id, status, transaction_id FROM inbound_events WHERE channel = ? AND external_event_id = ? LIMIT 1",
+            &[
+                DbValue::Text(channel.to_string()),
+                DbValue::Text(derived_key.clone()),
+            ],
+        )
+        .await?
+    {
+        let status = row_opt_str(&ev, "status").unwrap_or_default();
+        if matches!(status.as_str(), "processed" | "pending" | "duplicate") {
+            return Ok(DuplicateCheckPreview {
+                would_be_duplicate: true,
+                reason: Some("idempotency_key".to_string()),
+                matched_transaction_id: row_opt_i64(&ev, "transaction_id"),
+                derived_event_key: derived_key,
+            });
+        }
+    }
+
+    if !parsed.is_transaction || parsed.amount <= 0 {
+        return Ok(DuplicateCheckPreview {
+            would_be_duplicate: false,
+            reason: None,
+            matched_transaction_id: None,
+            derived_event_key: derived_key,
+        });
+    }
+
+    let rounded_amount = parsed.amount;
+    let tx_type_str = match parsed.transaction_type {
+        TransactionDirection::Debit => "debit",
+        TransactionDirection::Credit => "credit",
+    };
+    let clean_ref = parsed.reference_code.as_deref().unwrap_or("").trim();
+    let acc_tail4 = extract_account_tail4(parsed.account_number.as_deref());
+    if clean_ref.chars().count() >= 4 {
+        let (sql, binds) = if let Some(ref tail4) = acc_tail4 {
+            (
+                format!(
+                    "SELECT id FROM transactions WHERE bank_code = ? AND transaction_type = ? AND amount = ? AND UPPER(TRIM(COALESCE(reference_code, ''))) = UPPER(?) AND (LENGTH({CLEAN_ACC_SQL}) < 4 OR SUBSTR({CLEAN_ACC_SQL}, -4) = ?) LIMIT 1"
+                ),
+                vec![
+                    DbValue::Text(parsed.bank_code.clone()),
+                    DbValue::Text(tx_type_str.to_string()),
+                    DbValue::Integer(rounded_amount),
+                    DbValue::Text(clean_ref.to_string()),
+                    DbValue::Text(tail4.clone()),
+                ],
+            )
+        } else {
+            (
+                "SELECT id FROM transactions WHERE bank_code = ? AND transaction_type = ? AND amount = ? AND UPPER(TRIM(COALESCE(reference_code, ''))) = UPPER(?) LIMIT 1".to_string(),
+                vec![
+                    DbValue::Text(parsed.bank_code.clone()),
+                    DbValue::Text(tx_type_str.to_string()),
+                    DbValue::Integer(rounded_amount),
+                    DbValue::Text(clean_ref.to_string()),
+                ],
+            )
+        };
+        if let Some(row) = db.query_one(&sql, &binds).await? {
+            return Ok(DuplicateCheckPreview {
+                would_be_duplicate: true,
+                reason: Some("reference_code".to_string()),
+                matched_transaction_id: row_opt_i64(&row, "id"),
+                derived_event_key: derived_key,
+            });
+        }
+    }
+
+    if let Some(ref oid) = parsed.order_id {
+        let window_start_iso = epoch_ms_to_iso(now_ms - DEDUPE_WINDOW_MS);
+        if let Some(row) = db
+            .query_one(
+                "SELECT id FROM transactions WHERE bank_code = ? AND transaction_type = ? AND amount = ? AND order_id = ? AND created_at >= ? LIMIT 1",
+                &[
+                    DbValue::Text(parsed.bank_code.clone()),
+                    DbValue::Text(tx_type_str.to_string()),
+                    DbValue::Integer(rounded_amount),
+                    DbValue::Text(oid.clone()),
+                    DbValue::Text(window_start_iso),
+                ],
+            )
+            .await?
+        {
+            return Ok(DuplicateCheckPreview {
+                would_be_duplicate: true,
+                reason: Some("order_window_10m".to_string()),
+                matched_transaction_id: row_opt_i64(&row, "id"),
+                derived_event_key: derived_key,
+            });
+        }
+    }
+
+    Ok(DuplicateCheckPreview {
+        would_be_duplicate: false,
+        reason: None,
+        matched_transaction_id: None,
+        derived_event_key: derived_key,
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn commit_parsed_transaction_with_source(
     db: &dyn DbExecutor,
@@ -958,36 +1179,7 @@ pub async fn commit_parsed_transaction_with_source(
     now_ms: i64,
 ) -> Result<CommitTxResult, DbError> {
     let now_iso = epoch_ms_to_iso(now_ms);
-
-    let mut event_key = external_event_id.trim().to_string();
-    if event_key.is_empty() {
-        let time_anchor = parsed
-            .transaction_date
-            .clone()
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| match parsed.balance_after {
-                Some(b) => format!("bal:{b}"),
-                None => format!("min:{}", now_ms / 60_000),
-            });
-        let raw_anchor = format!(
-            "{channel_str}:{}:{}:{}:{}:{}:{}:{}:{time_anchor}",
-            parsed.bank_code,
-            parsed.account_number.as_deref().unwrap_or(""),
-            match parsed.transaction_type {
-                TransactionDirection::Debit => "debit",
-                TransactionDirection::Credit => "credit",
-            },
-            parsed.amount,
-            parsed.order_id.as_deref().unwrap_or(""),
-            parsed.reference_code.as_deref().unwrap_or(""),
-            parsed
-                .balance_after
-                .map(|b| b.to_string())
-                .unwrap_or_default(),
-        );
-        let hash = sha256_hex(&raw_anchor);
-        event_key = format!("derived:{}", &hash[..32]);
-    }
+    let event_key = compute_event_key(channel_str, external_event_id, &parsed, now_ms);
 
     let event_row_id = match claim_inbound_event(
         db,
@@ -1094,44 +1286,75 @@ pub async fn commit_parsed_transaction_with_source(
         TransactionDirection::Debit => "debit",
         TransactionDirection::Credit => "credit",
     };
+    let clean_ref = parsed.reference_code.as_deref().unwrap_or("").trim().to_string();
+    let has_strong_ref = clean_ref.chars().count() >= 4;
+    let acc_tail4 = extract_account_tail4(parsed.account_number.as_deref());
     let tx_date_iso = parse_tx_date_iso(parsed.transaction_date.as_deref(), &now_iso);
     let raw_trunc: String = raw_data.chars().take(STORED_PAYLOAD_LIMIT).collect();
 
-    let tx_insert = if let Some(ref oid) = parsed.order_id {
-        db.execute(
-            r#"INSERT INTO transactions (
+    let mut not_exists_clauses: Vec<String> = Vec::new();
+    let mut not_exists_binds: Vec<DbValue> = Vec::new();
+    if has_strong_ref {
+        if let Some(ref tail4) = acc_tail4 {
+            not_exists_clauses.push(format!(
+                "NOT EXISTS (SELECT 1 FROM transactions WHERE bank_code = ? AND transaction_type = ? AND amount = ? AND UPPER(TRIM(COALESCE(reference_code, ''))) = UPPER(?) AND (LENGTH({CLEAN_ACC_SQL}) < 4 OR SUBSTR({CLEAN_ACC_SQL}, -4) = ?))"
+            ));
+            not_exists_binds.push(DbValue::Text(parsed.bank_code.clone()));
+            not_exists_binds.push(DbValue::Text(tx_type_str.to_string()));
+            not_exists_binds.push(DbValue::Integer(rounded_amount));
+            not_exists_binds.push(DbValue::Text(clean_ref.clone()));
+            not_exists_binds.push(DbValue::Text(tail4.clone()));
+        } else {
+            not_exists_clauses.push(
+                "NOT EXISTS (SELECT 1 FROM transactions WHERE bank_code = ? AND transaction_type = ? AND amount = ? AND UPPER(TRIM(COALESCE(reference_code, ''))) = UPPER(?))".to_string(),
+            );
+            not_exists_binds.push(DbValue::Text(parsed.bank_code.clone()));
+            not_exists_binds.push(DbValue::Text(tx_type_str.to_string()));
+            not_exists_binds.push(DbValue::Integer(rounded_amount));
+            not_exists_binds.push(DbValue::Text(clean_ref.clone()));
+        }
+    }
+    if let Some(ref oid) = parsed.order_id {
+        not_exists_clauses.push(
+            "NOT EXISTS (SELECT 1 FROM transactions WHERE bank_code = ? AND transaction_type = ? AND amount = ? AND order_id = ? AND created_at >= ?)".to_string(),
+        );
+        not_exists_binds.push(DbValue::Text(parsed.bank_code.clone()));
+        not_exists_binds.push(DbValue::Text(tx_type_str.to_string()));
+        not_exists_binds.push(DbValue::Integer(rounded_amount));
+        not_exists_binds.push(DbValue::Text(oid.clone()));
+        not_exists_binds.push(DbValue::Text(window_start_iso.clone()));
+    }
+
+    let mut base_binds = vec![
+        DbValue::from(parsed.order_id.clone()),
+        DbValue::from(parsed.reference_code.clone()),
+        DbValue::Integer(rounded_amount),
+        DbValue::Text(parsed.bank_code.clone()),
+        DbValue::Text(parsed.bank_name.clone()),
+        DbValue::from(parsed.account_number.clone()),
+        DbValue::from(parsed.sender_name.clone()),
+        DbValue::Text(tx_type_str.to_string()),
+        DbValue::Text(tx_date_iso),
+        DbValue::from(parsed.description.clone()),
+        DbValue::from(parsed.balance_after),
+        DbValue::Text(channel_str.to_string()),
+        DbValue::Text(raw_trunc),
+        DbValue::Text(now_iso.clone()),
+    ];
+
+    let tx_insert = if !not_exists_clauses.is_empty() {
+        let sql = format!(
+            "INSERT INTO transactions (
             order_id, reference_code, amount, bank_code, bank_name, account_number,
             sender_name, transaction_type, transaction_date, description, balance_after,
             source, webhook_status, raw_data, created_at
           )
           SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?
-          WHERE NOT EXISTS (
-            SELECT 1 FROM transactions
-            WHERE bank_code = ? AND transaction_type = ? AND amount = ? AND order_id = ? AND created_at >= ?
-          )"#,
-            &[
-                DbValue::Text(oid.clone()),
-                DbValue::from(parsed.reference_code.clone()),
-                DbValue::Integer(rounded_amount),
-                DbValue::Text(parsed.bank_code.clone()),
-                DbValue::Text(parsed.bank_name.clone()),
-                DbValue::from(parsed.account_number.clone()),
-                DbValue::from(parsed.sender_name.clone()),
-                DbValue::Text(tx_type_str.to_string()),
-                DbValue::Text(tx_date_iso.clone()),
-                DbValue::from(parsed.description.clone()),
-                DbValue::from(parsed.balance_after),
-                DbValue::Text(channel_str.to_string()),
-                DbValue::Text(raw_trunc),
-                DbValue::Text(now_iso.clone()),
-                DbValue::Text(parsed.bank_code.clone()),
-                DbValue::Text(tx_type_str.to_string()),
-                DbValue::Integer(rounded_amount),
-                DbValue::Text(oid.clone()),
-                DbValue::Text(window_start_iso.clone()),
-            ],
-        )
-        .await?
+          WHERE {}",
+            not_exists_clauses.join(" AND ")
+        );
+        base_binds.extend(not_exists_binds);
+        db.execute(&sql, &base_binds).await?
     } else {
         db.execute(
             r#"INSERT INTO transactions (
@@ -1139,28 +1362,65 @@ pub async fn commit_parsed_transaction_with_source(
             sender_name, transaction_type, transaction_date, description, balance_after,
             source, webhook_status, raw_data, created_at
           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)"#,
-            &[
-                DbValue::Null,
-                DbValue::from(parsed.reference_code.clone()),
-                DbValue::Integer(rounded_amount),
-                DbValue::Text(parsed.bank_code.clone()),
-                DbValue::Text(parsed.bank_name.clone()),
-                DbValue::from(parsed.account_number.clone()),
-                DbValue::from(parsed.sender_name.clone()),
-                DbValue::Text(tx_type_str.to_string()),
-                DbValue::Text(tx_date_iso),
-                DbValue::from(parsed.description.clone()),
-                DbValue::from(parsed.balance_after),
-                DbValue::Text(channel_str.to_string()),
-                DbValue::Text(raw_trunc),
-                DbValue::Text(now_iso.clone()),
-            ],
+            &base_binds,
         )
         .await?
     };
 
-    if let Some(ref oid) = parsed.order_id {
-        if tx_insert.changes == 0 {
+    if !not_exists_clauses.is_empty() && tx_insert.changes == 0 {
+        if has_strong_ref {
+            let (sql, binds) = if let Some(ref tail4) = acc_tail4 {
+                (
+                    format!(
+                        "SELECT * FROM transactions WHERE bank_code = ? AND transaction_type = ? AND amount = ? AND UPPER(TRIM(COALESCE(reference_code, ''))) = UPPER(?) AND (LENGTH({CLEAN_ACC_SQL}) < 4 OR SUBSTR({CLEAN_ACC_SQL}, -4) = ?) LIMIT 1"
+                    ),
+                    vec![
+                        DbValue::Text(parsed.bank_code.clone()),
+                        DbValue::Text(tx_type_str.to_string()),
+                        DbValue::Integer(rounded_amount),
+                        DbValue::Text(clean_ref),
+                        DbValue::Text(tail4.clone()),
+                    ],
+                )
+            } else {
+                (
+                    "SELECT * FROM transactions WHERE bank_code = ? AND transaction_type = ? AND amount = ? AND UPPER(TRIM(COALESCE(reference_code, ''))) = UPPER(?) LIMIT 1".to_string(),
+                    vec![
+                        DbValue::Text(parsed.bank_code.clone()),
+                        DbValue::Text(tx_type_str.to_string()),
+                        DbValue::Integer(rounded_amount),
+                        DbValue::Text(clean_ref),
+                    ],
+                )
+            };
+            if let Some(dup_row) = db.query_one(&sql, &binds).await? {
+                let dup_tx = map_transaction_row(&dup_row);
+                mark_inbound_event_duplicate(
+                    db,
+                    event_row_id,
+                    dup_tx.id,
+                    "Trùng mã tham chiếu giao dịch (reference_code)",
+                    &now_iso,
+                )
+                .await?;
+                return Ok(CommitTxResult {
+                    outcome: IngestOutcome {
+                        status: IngestOutcomeStatus::Duplicate,
+                        message: "Giao dịch trùng mã tham chiếu ngân hàng".to_string(),
+                        duplicate: true,
+                        event_id: Some(event_row_id),
+                        transaction: Some(dup_tx),
+                        parsed: Some(parsed),
+                        batch_count: None,
+                        processed_count: None,
+                        duplicate_count: None,
+                        results: None,
+                    },
+                    pending_dispatch: None,
+                });
+            }
+        }
+        if let Some(ref oid) = parsed.order_id {
             if let Some(dup_row) = db
                 .query_one(
                     "SELECT * FROM transactions WHERE bank_code = ? AND transaction_type = ? AND amount = ? AND order_id = ? AND created_at >= ? LIMIT 1",
@@ -2294,10 +2554,399 @@ pub async fn try_universal_rules_override(
     None
 }
 
+#[derive(Debug, Clone)]
+pub struct AiPipelineMeta {
+    pub used_ai: bool,
+    pub provider_used: String,
+    pub model_used: String,
+    pub ai_reason: Option<String>,
+    pub ai_error: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct EvaluatedNotificationPipeline {
+    pub envelope: AdaptedSourceEnvelope,
+    pub engine: UniversalParserEngineResult,
+    pub regex_parsed: ParsedTransactionResult,
+    pub final_parsed: ParsedTransactionResult,
+    pub final_normalized: UniversalParsedTransaction,
+    pub stages: NotificationPipelineStages,
+    pub ai_prompts: AiPromptsBundle,
+    pub ai_meta: AiPipelineMeta,
+}
+
 pub struct UniversalIngestBatchResult {
     pub outcome: IngestOutcome,
     pub universal: UniversalParserEngineResult,
+    pub stages: NotificationPipelineStages,
     pub pending_dispatches: Vec<PendingTxDispatch>,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn evaluate_notification_pipeline(
+    db: &dyn DbExecutor,
+    env_cfg: &RuntimeEnvConfig,
+    ai_hook: &dyn AiRefineHook,
+    payload: &Value,
+    explicit_source: Option<&str>,
+    explicit_sender: Option<&str>,
+    explicit_subject: Option<&str>,
+    owner_id: Option<&str>,
+    draft_rule: Option<&UniversalParserRule>,
+    override_config: Option<&UniversalParserConfig>,
+    override_settings: Option<&AppSettings>,
+    override_prefixes: Option<&[String]>,
+    ai_mode: AiTestMode,
+    now_ms: i64,
+    wall_clock: &dyn Fn() -> f64,
+    rng: &mut dyn FnMut(&mut [u8]),
+) -> Result<EvaluatedNotificationPipeline, DbError> {
+    let now_iso = epoch_ms_to_iso(now_ms);
+    ensure_schema(db, &now_iso).await?;
+    let settings = match override_settings {
+        Some(s) => s.clone(),
+        None => get_settings(db, env_cfg, &now_iso, rng).await?,
+    };
+    let effective_prefixes = match override_prefixes {
+        Some(p) => p.to_vec(),
+        None => resolve_merged_order_prefixes(db, &settings).await,
+    };
+    let cfg = match override_config {
+        Some(c) => c.clone(),
+        None => get_universal_parser_config(db, &now_iso, now_ms).await?,
+    };
+
+    let envelope =
+        adapt_input_source_full(payload, explicit_source, explicit_sender, explicit_subject);
+    let effective_subject = explicit_subject
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .unwrap_or_else(|| envelope.subject.trim().to_string());
+    let effective_sender = explicit_sender
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            let trimmed = envelope.sender.trim();
+            (!trimmed.is_empty()).then_some(trimmed)
+        })
+        .unwrap_or("Unknown")
+        .to_string();
+
+    let engine = run_universal_parser_engine(
+        payload,
+        Some(&envelope.source),
+        Some(&effective_sender),
+        owner_id,
+        &cfg,
+        draft_rule,
+        &effective_prefixes,
+        wall_clock,
+    );
+    let regex_parsed = universal_to_legacy_parsed(&engine, &effective_prefixes);
+    let custom_rule_matched_valid =
+        engine.matched && !engine.used_builtin_fallback && engine.validation.valid;
+
+    let failed_trace_errors = engine
+        .rule_traces
+        .iter()
+        .find(|t| t.matched && !t.valid)
+        .map(|t| t.validation_errors.clone())
+        .unwrap_or_default();
+    let mut engine_validation_errors: Vec<String> = Vec::new();
+    for f in &engine.validation.missing_fields {
+        engine_validation_errors.push(format!("Thiếu {f}"));
+    }
+    for f in &engine.validation.invalid_fields {
+        engine_validation_errors.push(format!("Không hợp lệ {f}"));
+    }
+    engine_validation_errors.extend(engine.validation.warnings.iter().cloned());
+    engine_validation_errors.extend(failed_trace_errors);
+    engine_validation_errors.retain(|e| !e.trim().is_empty());
+
+    let (classifier_system, classifier_user) =
+        build_classifier_prompts(&effective_sender, &effective_subject, &envelope.normalized_text);
+    let rule_generator_prompt = build_ai_rule_generator_prompt(
+        Some(&envelope.normalized_text),
+        Some(&envelope.source),
+        Some(&effective_sender),
+    );
+
+    let (ai_bound, ai_runtime_available) = ai_hook.runtime_flags(&settings);
+    let should_invoke = !custom_rule_matched_valid
+        && should_invoke_ai_fallback(&regex_parsed, &effective_subject, &envelope.normalized_text);
+    let allow_auto_fallback = cfg.builtin_fallback_enabled && draft_rule.is_none();
+    let should_run_ai = ai_mode == AiTestMode::Force
+        || (ai_mode == AiTestMode::Auto
+            && settings.ai_fallback_enabled
+            && allow_auto_fallback
+            && should_invoke);
+
+    let mut final_parsed = regex_parsed.clone();
+    let mut final_normalized = engine.normalized.clone();
+    let mut used_ai = false;
+    let mut provider_used = "none".to_string();
+    let mut model_used = if settings.ai_provider == AiProviderMode::OpenaiCompatible
+        && !settings.ai_custom_text_model.trim().is_empty()
+    {
+        settings.ai_custom_text_model.trim().to_string()
+    } else if !settings.ai_model.trim().is_empty() {
+        settings.ai_model.trim().to_string()
+    } else {
+        DEFAULT_AI_MODEL.to_string()
+    };
+    let mut ai_reason: Option<String> = None;
+    let mut ai_error: Option<String> = None;
+    let mut latency_ms: Option<i64> = None;
+    let mut endpoint_used: Option<String> = None;
+    let mut raw_ai_output: Option<String> = None;
+    let mut ai_invoked = false;
+
+    if should_run_ai && ai_runtime_available {
+        ai_invoked = true;
+        let detail = ai_hook
+            .classify_detailed(
+                &settings,
+                &effective_sender,
+                &effective_subject,
+                &envelope.normalized_text,
+                &regex_parsed,
+                &effective_prefixes,
+            )
+            .await;
+        used_ai = detail.used_ai;
+        provider_used = detail.provider_used;
+        model_used = detail.model_used;
+        ai_reason = detail.ai_reason;
+        ai_error = detail.ai_error;
+        latency_ms = detail.latency_ms;
+        endpoint_used = detail.endpoint_used;
+        raw_ai_output = detail.raw_output;
+        if used_ai {
+            final_parsed = detail.result;
+            final_normalized = universal_from_legacy_parsed(
+                &final_parsed,
+                &envelope.source,
+                &envelope.raw_message,
+            );
+        }
+    } else if should_run_ai && !ai_runtime_available {
+        ai_error = Some("Workers AI binding chưa khả dụng ở môi trường hiện tại".to_string());
+    }
+
+    let mut validation_errors: Vec<String> = Vec::new();
+    if used_ai {
+        if !final_parsed.is_transaction || final_parsed.amount <= 0 {
+            validation_errors.push(
+                ai_reason
+                    .clone()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| {
+                        "Workers AI xác định thông báo không phải biến động số dư hợp lệ"
+                            .to_string()
+                    }),
+            );
+        }
+    } else if !engine.validation.valid || final_parsed.amount <= 0 {
+        validation_errors = if !engine_validation_errors.is_empty() {
+            engine_validation_errors
+        } else {
+            vec!["Không trích xuất được số tiền biến động hợp lệ".to_string()]
+        };
+        final_parsed.is_transaction = false;
+        final_parsed.amount = 0;
+        let joined: String = validation_errors.join("; ").chars().take(400).collect();
+        final_parsed
+            .raw_fields
+            .insert("_validation_error".to_string(), joined);
+    }
+
+    let final_valid = final_parsed.is_transaction && final_parsed.amount > 0;
+    let channel = sanitize_source_name(Some(&envelope.source));
+    let duplicate_check = preview_duplicate_transaction(
+        db,
+        &channel,
+        Some(&envelope.external_event_id),
+        &final_parsed,
+        now_ms,
+    )
+    .await?;
+
+    let effective_engine = if used_ai {
+        UniversalParserEngineResult {
+            matched: final_valid,
+            used_builtin_fallback: engine.used_builtin_fallback,
+            matched_rule: engine.matched_rule.clone(),
+            normalized: final_normalized.clone(),
+            validation: validate_universal_output(&final_normalized, &[]),
+            bank_code: final_parsed.bank_code.clone(),
+            bank_name: final_parsed.bank_name.clone(),
+            order_id: final_parsed.order_id.clone(),
+            sender_name: final_parsed.sender_name.clone(),
+            rule_traces: engine.rule_traces.clone(),
+        }
+    } else {
+        engine.clone()
+    };
+
+    let batch_segments = split_notification_batch(&envelope.normalized_text).len();
+    let stages = NotificationPipelineStages {
+        preprocessing: PipelinePreprocessingReport {
+            source: envelope.source.clone(),
+            sender: effective_sender.clone(),
+            subject: effective_subject.clone(),
+            raw_length: envelope.raw_message.chars().count(),
+            normalized_text: envelope.normalized_text.clone(),
+            stripped_ios_noise: envelope.stripped_ios_noise,
+            batch_segments,
+        },
+        regex_engine: PipelineRegexStageReport {
+            matched: engine.matched,
+            matched_rule_name: engine.matched_rule.as_ref().map(|r| r.name.clone()),
+            used_builtin_fallback: engine.used_builtin_fallback,
+            rule_traces_count: engine.rule_traces.len(),
+            regex_amount: regex_parsed.amount,
+            regex_bank_code: regex_parsed.bank_code.clone(),
+            regex_direction: regex_parsed.transaction_type,
+            regex_reference_code: regex_parsed.reference_code.clone(),
+            regex_order_id: regex_parsed.order_id.clone(),
+        },
+        workers_ai: PipelineAiStageReport {
+            ai_bound,
+            ai_runtime_available,
+            ai_fallback_enabled: settings.ai_fallback_enabled,
+            ai_mode,
+            should_invoke_fallback: should_invoke,
+            invoked: ai_invoked,
+            used_ai,
+            provider: provider_used.clone(),
+            model: model_used.clone(),
+            latency_ms,
+            endpoint_used,
+            ai_reason: ai_reason.clone(),
+            ai_error: ai_error.clone(),
+            raw_output: raw_ai_output,
+            prompt: PipelineAiPromptPair {
+                system: classifier_system.clone(),
+                user: classifier_user.clone(),
+            },
+        },
+        validation_and_dedupe: PipelineValidationStageReport {
+            valid: final_valid,
+            errors: validation_errors,
+            duplicate_check,
+        },
+    };
+
+    Ok(EvaluatedNotificationPipeline {
+        envelope,
+        engine: effective_engine,
+        regex_parsed,
+        final_parsed,
+        final_normalized,
+        stages,
+        ai_prompts: AiPromptsBundle {
+            classifier_system,
+            classifier_user,
+            rule_generator: rule_generator_prompt,
+        },
+        ai_meta: AiPipelineMeta {
+            used_ai,
+            provider_used,
+            model_used,
+            ai_reason,
+            ai_error,
+        },
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn ingest_universal_payload_full(
+    db: &dyn DbExecutor,
+    env_cfg: &RuntimeEnvConfig,
+    ai_hook: &dyn AiRefineHook,
+    raw_body: &str,
+    payload: &Value,
+    explicit_source: Option<&str>,
+    explicit_sender: Option<&str>,
+    explicit_subject: Option<&str>,
+    explicit_event_id: Option<&str>,
+    owner_id: Option<&str>,
+    draft_rule: Option<&UniversalParserRule>,
+    override_config: Option<&UniversalParserConfig>,
+    ai_mode: AiTestMode,
+    now_ms: i64,
+    wall_clock: &dyn Fn() -> f64,
+    rng: &mut dyn FnMut(&mut [u8]),
+) -> Result<UniversalIngestBatchResult, DbError> {
+    let now_iso = epoch_ms_to_iso(now_ms);
+    ensure_schema(db, &now_iso).await?;
+    let settings = get_settings(db, env_cfg, &now_iso, rng).await?;
+    let effective_prefixes = resolve_merged_order_prefixes(db, &settings).await;
+    let cfg = match override_config {
+        Some(c) => c.clone(),
+        None => get_universal_parser_config(db, &now_iso, now_ms).await?,
+    };
+
+    let eval_res = evaluate_notification_pipeline(
+        db,
+        env_cfg,
+        ai_hook,
+        payload,
+        explicit_source,
+        explicit_sender,
+        explicit_subject,
+        owner_id,
+        draft_rule,
+        Some(&cfg),
+        Some(&settings),
+        Some(&effective_prefixes),
+        ai_mode,
+        now_ms,
+        wall_clock,
+        rng,
+    )
+    .await?;
+
+    let channel = sanitize_source_name(Some(&eval_res.envelope.source));
+    let event_key = explicit_event_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .unwrap_or_else(|| eval_res.envelope.external_event_id.clone());
+    let preview_detail = eval_res
+        .final_parsed
+        .description
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| eval_res.envelope.normalized_text.chars().take(240).collect());
+    let subject_opt = (!eval_res.stages.preprocessing.subject.is_empty())
+        .then_some(eval_res.stages.preprocessing.subject.as_str());
+    let preview = inbound_preview(subject_opt, &preview_detail);
+
+    let committed = commit_parsed_transaction_with_source(
+        db,
+        &channel,
+        &event_key,
+        &eval_res.stages.preprocessing.sender,
+        None,
+        subject_opt,
+        &preview,
+        raw_body,
+        eval_res.final_parsed,
+        &settings,
+        env_cfg.allow_local_webhooks,
+        now_ms,
+    )
+    .await?;
+
+    Ok(UniversalIngestBatchResult {
+        outcome: committed.outcome,
+        universal: eval_res.engine,
+        stages: eval_res.stages,
+        pending_dispatches: committed.pending_dispatch.into_iter().collect(),
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2315,77 +2964,25 @@ pub async fn ingest_universal_payload(
     wall_clock: &dyn Fn() -> f64,
     rng: &mut dyn FnMut(&mut [u8]),
 ) -> Result<UniversalIngestBatchResult, DbError> {
-    let now_iso = epoch_ms_to_iso(now_ms);
-    ensure_schema(db, &now_iso).await?;
-    let settings = get_settings(db, env_cfg, &now_iso, rng).await?;
-    let effective_prefixes = resolve_merged_order_prefixes(db, &settings).await;
-    let cfg = match override_config {
-        Some(c) => c.clone(),
-        None => get_universal_parser_config(db, &now_iso, now_ms).await?,
-    };
-    let envelope = adapt_input_source(payload, explicit_source, explicit_sender);
-    let engine_res = run_universal_parser_engine(
-        payload,
-        Some(&envelope.source),
-        Some(&envelope.sender),
-        owner_id,
-        &cfg,
-        draft_rule,
-        &effective_prefixes,
-        wall_clock,
-    );
-
-    let mut legacy_parsed = universal_to_legacy_parsed(&engine_res, &effective_prefixes);
-    if !engine_res.validation.valid || legacy_parsed.amount <= 0 {
-        let mut errs: Vec<String> = Vec::new();
-        for f in &engine_res.validation.missing_fields {
-            errs.push(format!("Thiếu {f}"));
-        }
-        for f in &engine_res.validation.invalid_fields {
-            errs.push(format!("Không hợp lệ {f}"));
-        }
-        errs.extend(engine_res.validation.warnings.iter().cloned());
-        legacy_parsed.is_transaction = false;
-        legacy_parsed.amount = 0;
-        if !errs.is_empty() {
-            let joined: String = errs.join("; ").chars().take(400).collect();
-            legacy_parsed
-                .raw_fields
-                .insert("_validation_error".to_string(), joined);
-        }
-    }
-
-    let channel = sanitize_source_name(Some(&envelope.source));
-    let preview_detail = legacy_parsed
-        .description
-        .as_deref()
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .unwrap_or_else(|| envelope.normalized_text.chars().take(240).collect());
-    let subject_opt = (!envelope.subject.is_empty()).then_some(envelope.subject.as_str());
-    let preview = inbound_preview(subject_opt, &preview_detail);
-
-    let committed = commit_parsed_transaction_with_source(
+    ingest_universal_payload_full(
         db,
-        &channel,
-        &envelope.external_event_id,
-        &envelope.sender,
-        None,
-        subject_opt,
-        &preview,
+        env_cfg,
+        &NoopAiRefineHook,
         raw_body,
-        legacy_parsed,
-        &settings,
-        env_cfg.allow_local_webhooks,
+        payload,
+        explicit_source,
+        explicit_sender,
+        None,
+        None,
+        owner_id,
+        draft_rule,
+        override_config,
+        AiTestMode::Auto,
         now_ms,
+        wall_clock,
+        rng,
     )
-    .await?;
-
-    Ok(UniversalIngestBatchResult {
-        outcome: committed.outcome,
-        universal: engine_res,
-        pending_dispatches: committed.pending_dispatch.into_iter().collect(),
-    })
+    .await
 }
 
 /// Convenience helper for inline execution (tests and `#[event(email)]`): dispatches webhooks

@@ -1,24 +1,36 @@
 import PostalMime from 'postal-mime';
 import { buildStoredMailPayload } from '../shared/mail';
 import type {
+  AiTestMode,
   AppSettings,
+  DuplicateCheckPreview,
   InboundChannel,
+  NotificationPipelineStages,
   ParsedTransactionResult,
   TransactionRecord,
+  UniversalParsedTransaction,
   UniversalParserConfig,
   UniversalParserEngineResult,
   UniversalParserRule,
 } from '../shared/types';
 import {
   adaptInputSource,
+  buildAiRuleGeneratorPrompt,
   runUniversalParserEngine,
   sanitizeOwnerId,
   sanitizeSourceName,
+  universalFromLegacyParsed,
   universalToLegacyParsed,
+  validateUniversalOutput,
 } from '../shared/universal-parser';
 import { findBank } from '../shared/banks';
 import { normalizeAccountNumber } from '../shared/vietqr';
-import { classifyWithWorkersAi, isAiRuntimeAvailable, shouldInvokeAiFallback } from './ai-classifier';
+import {
+  buildAiClassifierPrompts,
+  classifyWithWorkersAi,
+  isAiRuntimeAvailable,
+  shouldInvokeAiFallback,
+} from './ai-classifier';
 import { sha256Hex } from './crypto';
 import {
   ensureSchema,
@@ -82,6 +94,13 @@ async function maybeRefineWithAi(params: {
 
 const DEDUPE_WINDOW_MS = 10 * 60 * 1000;
 const STORED_PAYLOAD_LIMIT = 16000;
+const CLEAN_ACC_SQL =
+  "REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(UPPER(COALESCE(account_number, '')), ' ', ''), '-', ''), '.', ''), '*', ''), 'X', '')";
+
+function extractAccountTail4(raw: string | null | undefined): string | null {
+  const digits = String(raw || '').replace(/\D+/g, '');
+  return digits.length >= 4 ? digits.slice(-4) : null;
+}
 
 async function saveInboundEmailSnapshot(
   db: D1Database,
@@ -155,6 +174,102 @@ function extractPureEmail(raw: string | null | undefined): string {
   return m ? (m[1] || m[0]).trim().toLowerCase() : raw.trim().toLowerCase();
 }
 
+export async function computeEventKey(
+  channel: string,
+  explicitEventId: string,
+  parsed: ParsedTransactionResult,
+): Promise<string> {
+  const trimmed = explicitEventId.trim();
+  if (trimmed) return trimmed;
+  const timeAnchor =
+    parsed.transaction_date ||
+    (parsed.balance_after !== null && parsed.balance_after !== undefined
+      ? `bal:${parsed.balance_after}`
+      : `min:${Math.floor(Date.now() / 60000)}`);
+  const hash = await sha256Hex(
+    `${channel}:${parsed.bank_code}:${parsed.account_number || ''}:${parsed.transaction_type}:${parsed.amount}:${parsed.order_id || ''}:${parsed.reference_code || ''}:${parsed.balance_after ?? ''}:${timeAnchor}`,
+  );
+  return `derived:${hash.slice(0, 32)}`;
+}
+
+export async function previewDuplicateTransaction(params: {
+  db: D1Database;
+  channel: string;
+  externalEventId?: string;
+  parsed: ParsedTransactionResult;
+}): Promise<DuplicateCheckPreview> {
+  const { db, channel, parsed } = params;
+  const derivedKey = await computeEventKey(channel, params.externalEventId || '', parsed);
+
+  const existingEv = await db
+    .prepare('SELECT id, status, transaction_id FROM inbound_events WHERE channel = ? AND external_event_id = ? LIMIT 1')
+    .bind(channel, derivedKey)
+    .first<{ id: number; status: string; transaction_id: number | null }>();
+  if (existingEv && (existingEv.status === 'processed' || existingEv.status === 'pending' || existingEv.status === 'duplicate')) {
+    return {
+      would_be_duplicate: true,
+      reason: 'idempotency_key',
+      matched_transaction_id: existingEv.transaction_id ? Number(existingEv.transaction_id) : null,
+      derived_event_key: derivedKey,
+    };
+  }
+
+  if (!parsed.is_transaction || parsed.amount <= 0) {
+    return {
+      would_be_duplicate: false,
+      reason: null,
+      matched_transaction_id: null,
+      derived_event_key: derivedKey,
+    };
+  }
+
+  const roundedAmount = Math.round(parsed.amount);
+  const cleanRef = (parsed.reference_code || '').trim();
+  const accTail4 = extractAccountTail4(parsed.account_number);
+  if (cleanRef.length >= 4) {
+    const refDupSql = accTail4
+      ? `SELECT id FROM transactions WHERE bank_code = ? AND transaction_type = ? AND amount = ? AND UPPER(TRIM(COALESCE(reference_code, ''))) = UPPER(?) AND (LENGTH(${CLEAN_ACC_SQL}) < 4 OR SUBSTR(${CLEAN_ACC_SQL}, -4) = ?) LIMIT 1`
+      : "SELECT id FROM transactions WHERE bank_code = ? AND transaction_type = ? AND amount = ? AND UPPER(TRIM(COALESCE(reference_code, ''))) = UPPER(?) LIMIT 1";
+    const refDupBinds = accTail4
+      ? [parsed.bank_code, parsed.transaction_type, roundedAmount, cleanRef, accTail4]
+      : [parsed.bank_code, parsed.transaction_type, roundedAmount, cleanRef];
+    const refDup = await db.prepare(refDupSql).bind(...refDupBinds).first<{ id: number }>();
+    if (refDup) {
+      return {
+        would_be_duplicate: true,
+        reason: 'reference_code',
+        matched_transaction_id: Number(refDup.id),
+        derived_event_key: derivedKey,
+      };
+    }
+  }
+
+  if (parsed.order_id) {
+    const windowStartIso = new Date(Date.now() - DEDUPE_WINDOW_MS).toISOString();
+    const orderDup = await db
+      .prepare(
+        'SELECT id FROM transactions WHERE bank_code = ? AND transaction_type = ? AND amount = ? AND order_id = ? AND created_at >= ? LIMIT 1',
+      )
+      .bind(parsed.bank_code, parsed.transaction_type, roundedAmount, parsed.order_id, windowStartIso)
+      .first<{ id: number }>();
+    if (orderDup) {
+      return {
+        would_be_duplicate: true,
+        reason: 'order_window_10m',
+        matched_transaction_id: Number(orderDup.id),
+        derived_event_key: derivedKey,
+      };
+    }
+  }
+
+  return {
+    would_be_duplicate: false,
+    reason: null,
+    matched_transaction_id: null,
+    derived_event_key: derivedKey,
+  };
+}
+
 async function commitParsedTransaction(params: {
   db: D1Database;
   env: Env;
@@ -176,18 +291,7 @@ async function commitParsedTransaction(params: {
   })());
   const nowIso = new Date().toISOString();
 
-  let eventKey = params.externalEventId.trim();
-  if (!eventKey) {
-    const timeAnchor =
-      parsed.transaction_date ||
-      (parsed.balance_after !== null && parsed.balance_after !== undefined
-        ? `bal:${parsed.balance_after}`
-        : `min:${Math.floor(Date.now() / 60000)}`);
-    const hash = await sha256Hex(
-      `${channel}:${parsed.bank_code}:${parsed.account_number || ''}:${parsed.transaction_type}:${parsed.amount}:${parsed.order_id || ''}:${parsed.reference_code || ''}:${parsed.balance_after ?? ''}:${timeAnchor}`,
-    );
-    eventKey = `derived:${hash.slice(0, 32)}`;
-  }
+  const eventKey = await computeEventKey(String(channel), params.externalEventId, parsed);
 
   // Layer 1 Idempotency check on (channel, external_event_id): atomic claim via ON CONFLICT DO NOTHING
   const insEv = await db
@@ -270,28 +374,47 @@ async function commitParsedTransaction(params: {
     };
   }
 
-  // Layer 2 Dedupe: 10-minute window on (bank_code, transaction_type, amount, order_id) when order_id exists
+  // Layer 2 Dedupe:
+  //   (a) strong reference_code match across channels (bank_code, transaction_type, amount, reference_code)
+  //   (b) 10-minute window on (bank_code, transaction_type, amount, order_id) when order_id exists
   const windowStartIso = new Date(Date.now() - DEDUPE_WINDOW_MS).toISOString();
   const roundedAmount = Math.round(parsed.amount);
-  const findWindowDup = async () =>
-    db
-      .prepare(
-        'SELECT * FROM transactions WHERE bank_code = ? AND transaction_type = ? AND amount = ? AND order_id = ? AND created_at >= ? LIMIT 1',
-      )
-      .bind(parsed.bank_code, parsed.transaction_type, roundedAmount, parsed.order_id, windowStartIso)
-      .first<Record<string, unknown>>();
+  const cleanRef = (parsed.reference_code || '').trim();
+  const hasStrongRef = cleanRef.length >= 4;
+  const accTail4 = extractAccountTail4(parsed.account_number);
 
-  const markWindowDuplicate = async (dupRow: Record<string, unknown>): Promise<IngestOutcome> => {
+  const findRefDup = async () => {
+    if (!hasStrongRef) return null;
+    const sql = accTail4
+      ? `SELECT * FROM transactions WHERE bank_code = ? AND transaction_type = ? AND amount = ? AND UPPER(TRIM(COALESCE(reference_code, ''))) = UPPER(?) AND (LENGTH(${CLEAN_ACC_SQL}) < 4 OR SUBSTR(${CLEAN_ACC_SQL}, -4) = ?) LIMIT 1`
+      : "SELECT * FROM transactions WHERE bank_code = ? AND transaction_type = ? AND amount = ? AND UPPER(TRIM(COALESCE(reference_code, ''))) = UPPER(?) LIMIT 1";
+    const binds = accTail4
+      ? [parsed.bank_code, parsed.transaction_type, roundedAmount, cleanRef, accTail4]
+      : [parsed.bank_code, parsed.transaction_type, roundedAmount, cleanRef];
+    return db.prepare(sql).bind(...binds).first<Record<string, unknown>>();
+  };
+
+  const findWindowDup = async () =>
+    parsed.order_id
+      ? db
+          .prepare(
+            'SELECT * FROM transactions WHERE bank_code = ? AND transaction_type = ? AND amount = ? AND order_id = ? AND created_at >= ? LIMIT 1',
+          )
+          .bind(parsed.bank_code, parsed.transaction_type, roundedAmount, parsed.order_id, windowStartIso)
+          .first<Record<string, unknown>>()
+      : null;
+
+  const markDuplicate = async (dupRow: Record<string, unknown>, reason: string, message: string): Promise<IngestOutcome> => {
     const dupTx = mapTransactionRow(dupRow);
     await db
       .prepare(
         "UPDATE inbound_events SET status = 'duplicate', transaction_id = ?, error_message = ?, processed_at = ? WHERE id = ?",
       )
-      .bind(dupTx.id, 'Trùng giao dịch trong cửa sổ 10 phút', nowIso, eventRowId)
+      .bind(dupTx.id, reason, nowIso, eventRowId)
       .run();
     return {
       status: 'duplicate',
-      message: 'Giao dịch trùng lặp trong cửa sổ 10 phút',
+      message,
       duplicate: true,
       event_id: eventRowId,
       transaction: dupTx,
@@ -307,71 +430,111 @@ async function commitParsedTransaction(params: {
     return nowIso;
   })();
 
-  const txInsert = parsed.order_id
-    ? await db
-        .prepare(
-          `INSERT INTO transactions (
-            order_id, reference_code, amount, bank_code, bank_name, account_number,
-            sender_name, transaction_type, transaction_date, description, balance_after,
-            source, webhook_status, raw_data, created_at
-          )
-          SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?
-          WHERE NOT EXISTS (
-            SELECT 1 FROM transactions
-            WHERE bank_code = ? AND transaction_type = ? AND amount = ? AND order_id = ? AND created_at >= ?
-          )`,
-        )
-        .bind(
-          parsed.order_id,
-          parsed.reference_code,
-          roundedAmount,
-          parsed.bank_code,
-          parsed.bank_name,
-          parsed.account_number,
-          parsed.sender_name,
-          parsed.transaction_type,
-          txDateIso,
-          parsed.description,
-          parsed.balance_after,
-          channel,
-          rawData.slice(0, STORED_PAYLOAD_LIMIT),
-          nowIso,
-          parsed.bank_code,
-          parsed.transaction_type,
-          roundedAmount,
-          parsed.order_id,
-          windowStartIso,
-        )
-        .run()
-    : await db
-        .prepare(
-          `INSERT INTO transactions (
-            order_id, reference_code, amount, bank_code, bank_name, account_number,
-            sender_name, transaction_type, transaction_date, description, balance_after,
-            source, webhook_status, raw_data, created_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)`,
-        )
-        .bind(
-          parsed.order_id,
-          parsed.reference_code,
-          roundedAmount,
-          parsed.bank_code,
-          parsed.bank_name,
-          parsed.account_number,
-          parsed.sender_name,
-          parsed.transaction_type,
-          txDateIso,
-          parsed.description,
-          parsed.balance_after,
-          channel,
-          rawData.slice(0, STORED_PAYLOAD_LIMIT),
-          nowIso,
-        )
-        .run();
+  const notExistsClauses: string[] = [];
+  const notExistsBinds: unknown[] = [];
+  if (hasStrongRef) {
+    if (accTail4) {
+      notExistsClauses.push(
+        `NOT EXISTS (
+          SELECT 1 FROM transactions
+          WHERE bank_code = ? AND transaction_type = ? AND amount = ? AND UPPER(TRIM(COALESCE(reference_code, ''))) = UPPER(?)
+            AND (LENGTH(${CLEAN_ACC_SQL}) < 4 OR SUBSTR(${CLEAN_ACC_SQL}, -4) = ?)
+        )`,
+      );
+      notExistsBinds.push(parsed.bank_code, parsed.transaction_type, roundedAmount, cleanRef, accTail4);
+    } else {
+      notExistsClauses.push(
+        `NOT EXISTS (
+          SELECT 1 FROM transactions
+          WHERE bank_code = ? AND transaction_type = ? AND amount = ? AND UPPER(TRIM(COALESCE(reference_code, ''))) = UPPER(?)
+        )`,
+      );
+      notExistsBinds.push(parsed.bank_code, parsed.transaction_type, roundedAmount, cleanRef);
+    }
+  }
+  if (parsed.order_id) {
+    notExistsClauses.push(
+      `NOT EXISTS (
+        SELECT 1 FROM transactions
+        WHERE bank_code = ? AND transaction_type = ? AND amount = ? AND order_id = ? AND created_at >= ?
+      )`,
+    );
+    notExistsBinds.push(parsed.bank_code, parsed.transaction_type, roundedAmount, parsed.order_id, windowStartIso);
+  }
 
-  if (parsed.order_id && Number(txInsert.meta.changes || 0) === 0) {
-    const dupRow = await findWindowDup();
-    if (dupRow) return markWindowDuplicate(dupRow);
+  const txInsert =
+    notExistsClauses.length > 0
+      ? await db
+          .prepare(
+            `INSERT INTO transactions (
+              order_id, reference_code, amount, bank_code, bank_name, account_number,
+              sender_name, transaction_type, transaction_date, description, balance_after,
+              source, webhook_status, raw_data, created_at
+            )
+            SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?
+            WHERE ${notExistsClauses.join(' AND ')}`,
+          )
+          .bind(
+            parsed.order_id,
+            parsed.reference_code,
+            roundedAmount,
+            parsed.bank_code,
+            parsed.bank_name,
+            parsed.account_number,
+            parsed.sender_name,
+            parsed.transaction_type,
+            txDateIso,
+            parsed.description,
+            parsed.balance_after,
+            channel,
+            rawData.slice(0, STORED_PAYLOAD_LIMIT),
+            nowIso,
+            ...notExistsBinds,
+          )
+          .run()
+      : await db
+          .prepare(
+            `INSERT INTO transactions (
+              order_id, reference_code, amount, bank_code, bank_name, account_number,
+              sender_name, transaction_type, transaction_date, description, balance_after,
+              source, webhook_status, raw_data, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)`,
+          )
+          .bind(
+            parsed.order_id,
+            parsed.reference_code,
+            roundedAmount,
+            parsed.bank_code,
+            parsed.bank_name,
+            parsed.account_number,
+            parsed.sender_name,
+            parsed.transaction_type,
+            txDateIso,
+            parsed.description,
+            parsed.balance_after,
+            channel,
+            rawData.slice(0, STORED_PAYLOAD_LIMIT),
+            nowIso,
+          )
+          .run();
+
+  if (notExistsClauses.length > 0 && Number(txInsert.meta.changes || 0) === 0) {
+    const refDup = await findRefDup();
+    if (refDup) {
+      return markDuplicate(
+        refDup,
+        'Trùng mã tham chiếu giao dịch (reference_code)',
+        'Giao dịch trùng mã tham chiếu ngân hàng',
+      );
+    }
+    const winDup = await findWindowDup();
+    if (winDup) {
+      return markDuplicate(
+        winDup,
+        'Trùng giao dịch trong cửa sổ 10 phút',
+        'Giao dịch trùng lặp trong cửa sổ 10 phút',
+      );
+    }
   }
 
   const txId = Number(txInsert.meta.last_row_id);
@@ -1136,7 +1299,9 @@ export function parseWebhookPayload(
   const freeText = String(
     body.message || body.text || body.body || body.content || body.description || '',
   );
-  const titleHint = String(body.title || body.subject || '');
+  const rawTitleHint = String(body.title || body.subject || '').trim();
+  const isGenericIosTitle = /^(?:i\s*phone|ios(?:\s+shortcut)?|ph[ií]m\s+t[aắ]t|shortcuts?)$/i.test(rawTitleHint);
+  const titleHint = isGenericIosTitle ? '' : rawTitleHint;
   const sender = String(
     body.sender ||
       body.appName ||
@@ -1146,7 +1311,7 @@ export function parseWebhookPayload(
       body.bank_name ||
       body.from ||
       titleHint ||
-      'Webhook',
+      (isGenericIosTitle ? 'iOS Shortcut' : 'Webhook'),
   );
 
   if (body.amount !== undefined && Number(body.amount) !== 0 && Number.isFinite(Number(body.amount))) {
@@ -1237,7 +1402,9 @@ export async function ingestWebhookJson(params: {
     );
     const segments = splitNotificationBatch(freeText);
     if (segments.length > 1) {
-      const titleHint = String(body.title || body.subject || '');
+      const rawTitleHint = String(body.title || body.subject || '').trim();
+      const isGenericIosTitle = /^(?:i\s*phone|ios(?:\s+shortcut)?|ph[ií]m\s+t[aắ]t|shortcuts?)$/i.test(rawTitleHint);
+      const titleHint = isGenericIosTitle ? '' : rawTitleHint;
       const sender = String(
         body.sender ||
           body.appName ||
@@ -1247,29 +1414,60 @@ export async function ingestWebhookJson(params: {
           body.bank_name ||
           body.from ||
           titleHint ||
-          'Webhook',
+          (isGenericIosTitle ? 'iOS Shortcut' : 'Webhook'),
       );
       const baseEventId = body.event_id ? String(body.event_id).trim() : '';
       const outcomes: IngestOutcome[] = [];
 
+      const batchSource =
+        typeof body.source === 'string' && body.source.trim()
+          ? body.source
+          : isGenericIosTitle
+            ? 'ios_shortcut'
+            : 'webhook';
+      const batchOwnerId =
+        typeof body.owner_id === 'string'
+          ? body.owner_id
+          : typeof body.owner === 'string'
+            ? body.owner
+            : undefined;
       const effectivePrefixes = await resolveMergedOrderPrefixes(db, settings);
       for (let i = 0; i < segments.length; i++) {
         const seg = segments[i];
-        const segRegexParsed = parseBankNotification({
+        const segUni = await tryUniversalRulesOverride({
+          db,
+          payload: { ...body, message: seg, text: seg },
+          source: batchSource,
           sender,
-          subject: titleHint,
-          text: seg,
+          ownerId: batchOwnerId,
           customPrefixes: effectivePrefixes,
         });
-        const segParsed = await maybeRefineWithAi({
-          env,
-          settings,
-          sender,
-          subject: titleHint,
-          text: seg,
-          parsed: segRegexParsed,
-          customPrefixes: effectivePrefixes,
-        });
+        let segParsed: ParsedTransactionResult;
+        if (segUni?.stop && segUni.parsed) {
+          segParsed = segUni.parsed;
+        } else {
+          const segRegexParsed = parseBankNotification({
+            sender,
+            subject: titleHint,
+            text: seg,
+            customPrefixes: effectivePrefixes,
+          });
+          segParsed = await maybeRefineWithAi({
+            env,
+            settings,
+            sender,
+            subject: titleHint,
+            text: seg,
+            parsed: segRegexParsed,
+            customPrefixes: effectivePrefixes,
+          });
+          if ((!segParsed.is_transaction || segParsed.amount <= 0) && segUni?.validationErrorFallback) {
+            segParsed = {
+              ...segParsed,
+              raw_fields: { ...segParsed.raw_fields, _validation_error: segUni.validationErrorFallback },
+            };
+          }
+        }
         const itemOutcome = await commitParsedTransaction({
           db,
           env,
@@ -1423,30 +1621,56 @@ export async function tryUniversalRulesOverride(params: {
   return null;
 }
 
-/** Ingest any notification source via Universal Notification Parser Engine (with dedupe & error log). */
-export async function ingestUniversalPayload(params: {
+/**
+ * Runs Stages 1-4 of the notification pipeline (Preprocessing -> Regex Engine -> Workers AI Fallback -> Validate + Deduplicate Preview)
+ * without writing to D1, returning full diagnostics and AI prompts for UI / MCP / Ingest.
+ */
+export async function evaluateNotificationPipeline(params: {
   db: D1Database;
   env: Env;
-  rawBody: string;
   payload: unknown;
   source?: string | null;
   sender?: string | null;
+  subject?: string | null;
   ownerId?: string | null;
   draftRule?: UniversalParserRule | null;
-  overrideConfig?: UniversalParserConfig | null;
-  waitUntil?: (promise: Promise<unknown>) => void;
-}): Promise<IngestOutcome & { universal: UniversalParserEngineResult }> {
+  aiMode?: AiTestMode;
+  settings?: AppSettings;
+  config?: UniversalParserConfig;
+  overridePrefixes?: string[];
+}): Promise<{
+  envelope: ReturnType<typeof adaptInputSource>;
+  engine: UniversalParserEngineResult;
+  regexParsed: ParsedTransactionResult;
+  finalParsed: ParsedTransactionResult;
+  finalNormalized: UniversalParsedTransaction;
+  stages: NotificationPipelineStages;
+  aiPrompts: {
+    classifier_system: string;
+    classifier_user: string;
+    rule_generator: string;
+  };
+  aiMeta: {
+    usedAi: boolean;
+    providerUsed: 'openai_compatible' | 'workers_ai' | 'workers_ai_fallback' | 'none';
+    modelUsed: string;
+    aiReason?: string;
+    aiError?: string;
+  };
+}> {
   await ensureSchema(params.db);
-  const settings = await getSettings(params.db, params.env);
-  const effectivePrefixes = await resolveMergedOrderPrefixes(params.db, settings);
-  const cfg = params.overrideConfig ?? (await getUniversalParserConfig(params.db));
+  const settings = params.settings ?? (await getSettings(params.db, params.env));
+  const effectivePrefixes = params.overridePrefixes ?? (await resolveMergedOrderPrefixes(params.db, settings));
+  const cfg = params.config ?? (await getUniversalParserConfig(params.db));
   const envelope = adaptInputSource(params.payload, params.source, params.sender);
+  const effectiveSubject = (params.subject || envelope.subject || '').trim();
+  const effectiveSender = (params.sender || envelope.sender || 'Unknown').trim();
   const extractOrder = (desc: string | null) => extractOrderId(desc, effectivePrefixes);
 
-  const engineRes = runUniversalParserEngine({
+  const engine = runUniversalParserEngine({
     payload: params.payload,
     source: envelope.source,
-    sender: envelope.sender,
+    sender: effectiveSender,
     ownerId: params.ownerId,
     config: cfg,
     draftRule: params.draftRule,
@@ -1454,48 +1678,260 @@ export async function ingestUniversalPayload(params: {
     builtinFallback: (envInput) =>
       parseBankEmail({
         from: envInput.sender,
-        subject: envInput.subject,
+        subject: effectiveSubject || envInput.subject,
         text: envInput.normalizedText,
         html: envInput.html,
         customPrefixes: effectivePrefixes,
       }),
   });
 
-  let legacyParsed = universalToLegacyParsed(engineRes, extractOrder);
-  if (!engineRes.validation.valid || legacyParsed.amount <= 0) {
-    const validationErrs = [
-      ...engineRes.validation.missing_fields.map((f) => `Thiếu ${f}`),
-      ...engineRes.validation.invalid_fields.map((f) => `Không hợp lệ ${f}`),
-      ...engineRes.validation.warnings,
-    ].filter(Boolean);
-    legacyParsed = {
-      ...legacyParsed,
-      is_transaction: false,
-      amount: 0,
-      raw_fields: validationErrs.length
-        ? { ...legacyParsed.raw_fields, _validation_error: validationErrs.join('; ').slice(0, 400) }
-        : legacyParsed.raw_fields,
-    };
+  const regexParsed = universalToLegacyParsed(engine, extractOrder);
+  const customRuleMatchedValid = Boolean(engine.matched && !engine.used_builtin_fallback && engine.validation.valid);
+
+  const failedTrace = engine.rule_traces.find((t) => t.matched && !t.valid);
+  const engineValidationErrors = [
+    ...engine.validation.missing_fields.map((f) => `Thiếu ${f}`),
+    ...engine.validation.invalid_fields.map((f) => `Không hợp lệ ${f}`),
+    ...engine.validation.warnings,
+    ...(failedTrace ? failedTrace.validation_errors : []),
+  ].filter(Boolean);
+
+  const aiMode: AiTestMode = params.aiMode ?? 'auto';
+  const classifierPrompts = buildAiClassifierPrompts({
+    sender: effectiveSender,
+    subject: effectiveSubject,
+    text: envelope.normalizedText,
+  });
+  const ruleGenPrompt = buildAiRuleGeneratorPrompt({
+    sampleText: envelope.normalizedText,
+    source: envelope.source,
+    sender: effectiveSender,
+  });
+
+  const aiBound = Boolean(params.env.AI);
+  const aiRuntimeAvailable = isAiRuntimeAvailable(params.env, settings);
+  const shouldInvoke =
+    !customRuleMatchedValid && shouldInvokeAiFallback(regexParsed, effectiveSubject, envelope.normalizedText);
+  const allowAutoFallback = cfg.builtin_fallback_enabled && !params.draftRule;
+  const shouldRunAi =
+    aiMode === 'force' || (aiMode === 'auto' && settings.ai_fallback_enabled && allowAutoFallback && shouldInvoke);
+
+  let finalParsed = regexParsed;
+  let finalNormalized: UniversalParsedTransaction = engine.normalized;
+  let usedAi = false;
+  let providerUsed: 'openai_compatible' | 'workers_ai' | 'workers_ai_fallback' | 'none' = 'none';
+  let modelUsed =
+    settings.ai_provider === 'openai_compatible' && settings.ai_custom_text_model?.trim()
+      ? settings.ai_custom_text_model.trim()
+      : settings.ai_model;
+  let aiReason: string | undefined;
+  let aiError: string | undefined;
+  let latencyMs: number | undefined;
+  let endpointUsed: string | undefined;
+  let rawAiOutput: string | undefined;
+  let aiInvoked = false;
+
+  if (shouldRunAi && aiRuntimeAvailable) {
+    aiInvoked = true;
+    const aiRes = await classifyWithWorkersAi({
+      ai: params.env.AI,
+      model: settings.ai_model,
+      settings,
+      allowLocal: params.env.ALLOW_LOCAL_WEBHOOKS === 'true',
+      sender: effectiveSender,
+      subject: effectiveSubject,
+      text: envelope.normalizedText,
+      customPrefixes: effectivePrefixes,
+      fallback: regexParsed,
+    });
+    usedAi = aiRes.usedAi;
+    providerUsed = aiRes.providerUsed;
+    modelUsed = aiRes.modelUsed;
+    aiReason = aiRes.aiReason;
+    aiError = aiRes.aiError;
+    latencyMs = aiRes.latencyMs;
+    endpointUsed = aiRes.endpointUsed;
+    rawAiOutput = aiRes.rawOutput;
+
+    if (aiRes.usedAi) {
+      finalParsed = aiRes.result;
+      finalNormalized = universalFromLegacyParsed(finalParsed, envelope.source, envelope.rawMessage);
+    }
+  } else if (shouldRunAi && !aiRuntimeAvailable) {
+    aiError = 'Workers AI binding chưa khả dụng ở môi trường hiện tại';
   }
 
+  let validationErrors: string[] = [];
+  if (usedAi) {
+    if (!finalParsed.is_transaction || finalParsed.amount <= 0) {
+      validationErrors = [aiReason || 'Workers AI xác định thông báo không phải biến động số dư hợp lệ'];
+    }
+  } else {
+    if (!engine.validation.valid || finalParsed.amount <= 0) {
+      validationErrors = engineValidationErrors.length > 0
+        ? engineValidationErrors
+        : ['Không trích xuất được số tiền biến động hợp lệ'];
+      finalParsed = {
+        ...finalParsed,
+        is_transaction: false,
+        amount: 0,
+        raw_fields: {
+          ...finalParsed.raw_fields,
+          _validation_error: validationErrors.join('; ').slice(0, 400),
+        },
+      };
+    }
+  }
+
+  const finalValid = Boolean(finalParsed.is_transaction && finalParsed.amount > 0);
   const channel = sanitizeSourceName(envelope.source);
+  const duplicateCheck = await previewDuplicateTransaction({
+    db: params.db,
+    channel,
+    externalEventId: envelope.externalEventId,
+    parsed: finalParsed,
+  });
+
+  // Sync engine view when AI refined or rejected the transaction
+  const effectiveEngine: UniversalParserEngineResult = usedAi
+    ? {
+        ...engine,
+        matched: finalValid,
+        normalized: finalNormalized,
+        validation: validateUniversalOutput(finalNormalized, null),
+        bank_code: finalParsed.bank_code,
+        bank_name: finalParsed.bank_name,
+        order_id: finalParsed.order_id,
+        sender_name: finalParsed.sender_name,
+      }
+    : engine;
+
+  const stages: NotificationPipelineStages = {
+    preprocessing: {
+      source: envelope.source,
+      sender: effectiveSender,
+      subject: effectiveSubject,
+      raw_length: envelope.rawMessage.length,
+      normalized_text: envelope.normalizedText,
+      stripped_ios_noise: envelope.strippedIosNoise,
+      batch_segments: splitNotificationBatch(envelope.normalizedText).length,
+    },
+    regex_engine: {
+      matched: engine.matched,
+      matched_rule_name: engine.matched_rule?.name ?? null,
+      used_builtin_fallback: engine.used_builtin_fallback,
+      rule_traces_count: engine.rule_traces.length,
+      regex_amount: regexParsed.amount,
+      regex_bank_code: regexParsed.bank_code,
+      regex_direction: regexParsed.transaction_type,
+      regex_reference_code: regexParsed.reference_code,
+      regex_order_id: regexParsed.order_id,
+    },
+    workers_ai: {
+      ai_bound: aiBound,
+      ai_runtime_available: aiRuntimeAvailable,
+      ai_fallback_enabled: settings.ai_fallback_enabled,
+      ai_mode: aiMode,
+      should_invoke_fallback: shouldInvoke,
+      invoked: aiInvoked,
+      used_ai: usedAi,
+      provider: providerUsed,
+      model: modelUsed,
+      latency_ms: latencyMs,
+      endpoint_used: endpointUsed,
+      ai_reason: aiReason,
+      ai_error: aiError,
+      raw_output: rawAiOutput,
+      prompt: classifierPrompts,
+    },
+    validation_and_dedupe: {
+      valid: finalValid,
+      errors: validationErrors,
+      duplicate_check: duplicateCheck,
+    },
+  };
+
+  return {
+    envelope,
+    engine: effectiveEngine,
+    regexParsed,
+    finalParsed,
+    finalNormalized,
+    stages,
+    aiPrompts: {
+      classifier_system: classifierPrompts.system,
+      classifier_user: classifierPrompts.user,
+      rule_generator: ruleGenPrompt,
+    },
+    aiMeta: {
+      usedAi,
+      providerUsed,
+      modelUsed,
+      aiReason,
+      aiError,
+    },
+  };
+}
+
+/** Ingest any notification source via Universal Notification Parser Engine (with AI fallback, dedupe & error log). */
+export async function ingestUniversalPayload(params: {
+  db: D1Database;
+  env: Env;
+  rawBody: string;
+  payload: unknown;
+  source?: string | null;
+  sender?: string | null;
+  subject?: string | null;
+  externalEventId?: string | null;
+  ownerId?: string | null;
+  draftRule?: UniversalParserRule | null;
+  overrideConfig?: UniversalParserConfig | null;
+  aiMode?: AiTestMode;
+  waitUntil?: (promise: Promise<unknown>) => void;
+}): Promise<IngestOutcome & { universal: UniversalParserEngineResult; stages: NotificationPipelineStages }> {
+  await ensureSchema(params.db);
+  const settings = await getSettings(params.db, params.env);
+  const effectivePrefixes = await resolveMergedOrderPrefixes(params.db, settings);
+  const cfg = params.overrideConfig ?? (await getUniversalParserConfig(params.db));
+
+  const evalRes = await evaluateNotificationPipeline({
+    db: params.db,
+    env: params.env,
+    payload: params.payload,
+    source: params.source,
+    sender: params.sender,
+    subject: params.subject,
+    ownerId: params.ownerId,
+    draftRule: params.draftRule,
+    aiMode: params.aiMode ?? 'auto',
+    settings,
+    config: cfg,
+    overridePrefixes: effectivePrefixes,
+  });
+
+  const channel = sanitizeSourceName(evalRes.envelope.source);
+  const eventKey = (params.externalEventId || '').trim() || evalRes.envelope.externalEventId;
   const outcome = await commitParsedTransaction({
     db: params.db,
     env: params.env,
     channel,
-    externalEventId: envelope.externalEventId,
-    sender: envelope.sender,
+    externalEventId: eventKey,
+    sender: evalRes.stages.preprocessing.sender,
     recipient: null,
-    subject: envelope.subject || null,
-    preview: inboundPreview(envelope.subject, legacyParsed.description || envelope.normalizedText.slice(0, 240)),
+    subject: evalRes.stages.preprocessing.subject || null,
+    preview: inboundPreview(
+      evalRes.stages.preprocessing.subject,
+      evalRes.finalParsed.description || evalRes.envelope.normalizedText.slice(0, 240),
+    ),
     rawData: params.rawBody,
-    parsed: legacyParsed,
+    parsed: evalRes.finalParsed,
     settings,
     waitUntil: params.waitUntil,
   });
 
   return {
     ...outcome,
-    universal: engineRes,
+    universal: evalRes.engine,
+    stages: evalRes.stages,
   };
 }

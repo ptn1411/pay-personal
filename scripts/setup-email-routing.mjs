@@ -72,7 +72,15 @@ if (!domain || !/^[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?\.[a-z]{2,}$/.test(domain)) {
 
 const catchAll = hasFlag('--catch-all');
 const workerName = getArg('--worker') || readDefaultWorkerName();
+if (!/^[a-z0-9][a-z0-9_-]{0,62}$/i.test(workerName)) {
+  console.error('❌ Tên Worker (--worker) không hợp lệ (chỉ gồm chữ, số, _ hoặc -)');
+  process.exit(1);
+}
 const address = (getArg('--address') || `pay@${domain}`).toLowerCase();
+if (!/^[a-z0-9._+-]{1,64}@[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?\.[a-z]{2,}$/.test(address)) {
+  console.error('❌ Địa chỉ email (--address) không hợp lệ');
+  process.exit(1);
+}
 const dryRun = hasFlag('--dry-run');
 
 function runWrangler(wranglerArgs, { allowFailure = false } = {}) {

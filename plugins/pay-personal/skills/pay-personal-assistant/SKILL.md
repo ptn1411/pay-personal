@@ -45,3 +45,10 @@ Use this workflow when operating the `pay-personal` MCP server for Vietnamese sh
    - `classic_thermal`, `modern_card`, `ticket_stub`, `vintage_stamp`, `luxury_frame`, `minimal_nordic`, `bold_street`, `corporate_invoice`, `pastel_ribbon`, `dark_vip`.
 2. Update branding via `configure_receipt_style` (`template`, `accent_color`, `font_style`, `header_align`, `divider_style`, `show_logo`, `logo_shape`, `logo_size`, `custom_tagline`, `stamp_label`, `receipt_footer`, `bill_prefix`, `bill_seq_mode`).
 3. Update shop identity (`shop_name`, `shop_phone`, `shop_address`, `qr_subtitle`) via `update_shop_settings`, or create procedural QR art styles with `manage_halftone_presets`.
+
+### 5. iPhone Notification Pipeline (Regex Engine + Cloudflare Workers AI)
+
+1. Read `pay://parser/rules` or call `get_regex_and_ai_config` (optionally passing `validate_pattern` or `sample_text`) to inspect active Universal Parser rules, ReDoS safety, and Workers AI status.
+2. Dry-run any iPhone / SMS / Push / Email notification via `parse_bank_message` (`source: "ios_shortcut"`, `ai_mode: "auto" | "force" | "off"`). Inspect the 5-stage trace (`stages.preprocessing`, `stages.regex_engine`, `stages.workers_ai`, `stages.validation_and_dedupe`) and ready-to-use `ai_prompts`.
+3. Use `manage_workers_ai` (`list_models`, `configure`, `test_classify`, `generate_regex_rule`) to test or synthesize ReDoS-safe linear Regex rules directly from sample iPhone notifications, and `manage_regex_rules` (`create`, `update`, `toggle`, `restore_version`, `save_sample`, `import_ai_payload`) to persist and version rules.
+4. Commit real notifications through the full 5-stage pipeline (including `reference_code` cross-channel deduplication) via `ingest_notification`.

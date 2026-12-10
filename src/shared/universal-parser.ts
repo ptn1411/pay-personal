@@ -27,6 +27,7 @@ export interface AdaptedSourceEnvelope {
   subject: string;
   rawMessage: string;
   normalizedText: string;
+  strippedIosNoise: boolean;
   html: string;
   externalEventId: string;
   occurredAtHint: string | null;
@@ -56,6 +57,19 @@ export function sanitizeOwnerId(raw: string | null | undefined): string {
   return clean.slice(0, 64) || 'default';
 }
 
+const GENERIC_IOS_DEVICE_TITLE_RE = /^(?:i\s*phone|ios(?:\s+shortcut)?|ph[ií]m\s+t[aắ]t|shortcuts?)$/i;
+const IOS_ZERO_WIDTH_BIDI_RE = /[\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]/g;
+
+export function stripIosNotificationArtifacts(raw: string): string {
+  if (!raw) return '';
+  return raw
+    .replace(IOS_ZERO_WIDTH_BIDI_RE, '')
+    .replace(/[\u00a0\u202f]/g, ' ')
+    .replace(/[\u2018\u2019]/g, "'")
+    .replace(/[\u201c\u201d]/g, '"')
+    .replace(/(?<=\d|\s)[\u2013\u2014](?=\s*\d)/g, '-');
+}
+
 export function sanitizeSourceName(raw: string | null | undefined): string {
   const clean = (raw || '')
     .trim()
@@ -63,12 +77,27 @@ export function sanitizeSourceName(raw: string | null | undefined): string {
     .replace(/\s+/g, '_')
     .replace(/[^a-z0-9._-]/g, '');
   if (!clean) return 'webhook';
-  if (clean === 'android' || clean === 'macrodroid' || clean === 'iphone' || clean === 'ios') {
+  if (
+    clean === 'iphone' ||
+    clean === 'ios' ||
+    clean === 'ios_shortcut' ||
+    clean === 'iphone_shortcut' ||
+    clean === 'shortcuts'
+  ) {
+    return 'ios_shortcut';
+  }
+  if (clean === 'android' || clean === 'macrodroid') {
     return 'android_notification';
   }
   if (clean === 'mail' || clean === 'gmail') return 'email';
   if (clean === 'tg') return 'telegram';
   return clean.slice(0, 40);
+}
+
+export function sanitizeRuleSourcePattern(raw: string | null | undefined): string {
+  const trimmed = (raw || '').trim().toLowerCase();
+  if (trimmed === '*' || trimmed === 'all') return '*';
+  return sanitizeSourceName(raw);
 }
 
 export function normalizeRegexNamedGroups(pattern: string): string {
@@ -109,12 +138,53 @@ export function validateSafeRegex(rawPattern: string): SafeRegexCheckResult {
     };
   }
 
-  // Detect nested quantifiers (star height > 1), quantified alternation (a|aa)+, and chained quantifiers like a** or (a?)+
+  // Detect nested quantifiers (star height > 1), quantified alternation (a|aa)+,
+  // chained/adjacent variable quantifiers, and multiple broad wildcards (.* / .+ / [\s\S]+ / [^x]+).
   const frames: Array<{ hasQuant: boolean; hasAlt: boolean }> = [{ hasQuant: false, hasAlt: false }];
   let inClass = false;
+  let classStart = -1;
   let justOpenedGroup = false;
   let i = 0;
   let wildcardRuns = 0;
+  let variableQuantCount = 0;
+  let lastAtomBroad = false;
+  let lastAtomWhitespace = false;
+  let prevAtomVarQuant = false;
+  let consecutiveVarQuantAtoms = 0;
+
+  const beginAtom = (isBroad: boolean, isWhitespace = false) => {
+    if (!prevAtomVarQuant) consecutiveVarQuantAtoms = 0;
+    prevAtomVarQuant = false;
+    lastAtomBroad = isBroad;
+    lastAtomWhitespace = isWhitespace;
+  };
+
+  const recordVariableQuantifier = (isPlus: boolean, isWideRange: boolean): string | null => {
+    variableQuantCount += 1;
+    if (variableQuantCount > 32) {
+      return 'Regex chứa quá nhiều quantifier biến thiên (tối đa 32)';
+    }
+    if (lastAtomBroad && isWideRange) {
+      wildcardRuns += 1;
+      if (wildcardRuns > 4) {
+        return 'Quá nhiều wildcard rộng (.*, .+, [^...]+, [\\s\\S]+) trong cùng một Regex (nguy cơ ReDoS)';
+      }
+    }
+    if (lastAtomWhitespace && isPlus) {
+      // Strictly non-empty whitespace (\s+) acts as a token boundary rather than an ambiguous stretch.
+      consecutiveVarQuantAtoms = 0;
+      prevAtomVarQuant = false;
+    } else {
+      consecutiveVarQuantAtoms += 1;
+      prevAtomVarQuant = true;
+      if (consecutiveVarQuantAtoms >= 3) {
+        return 'Phát hiện chuỗi 3+ quantifier biến thiên liên tiếp không có ký tự phân cách (nguy cơ ReDoS đa thức)';
+      }
+    }
+    lastAtomBroad = false;
+    lastAtomWhitespace = false;
+    return null;
+  };
 
   while (i < pattern.length) {
     const ch = pattern[i];
@@ -127,38 +197,43 @@ export function validateSafeRegex(rawPattern: string): SafeRegexCheckResult {
           error: 'Ký tự escape \\ ở cuối Regex không hợp lệ',
         };
       }
+      if (!inClass) {
+        beginAtom(false, pattern[i + 1] === 's');
+      }
       i += 2;
       continue;
     }
     if (inClass) {
-      if (ch === ']') inClass = false;
+      if (ch === ']') {
+        const innerClass = pattern.slice(classStart + 1, i);
+        const isBroadClass =
+          innerClass.startsWith('^') ||
+          /\\s.*\\S|\\S.*\\s|\\d.*\\D|\\D.*\\d|\\w.*\\W|\\W.*\\w/.test(innerClass);
+        inClass = false;
+        lastAtomBroad = isBroadClass;
+        lastAtomWhitespace = false;
+      }
       i += 1;
       continue;
     }
     const wasOpenGroup = justOpenedGroup;
     justOpenedGroup = false;
     if (ch === '[') {
+      beginAtom(false);
       inClass = true;
+      classStart = i;
       i += 1;
       continue;
     }
-    if (ch === '.' && (pattern[i + 1] === '*' || pattern[i + 1] === '+')) {
-      wildcardRuns += 1;
-      if (wildcardRuns > 4) {
-        return {
-          safe: false,
-          normalizedPattern: '',
-          error: 'Quá nhiều .* hoặc .+ không giới hạn trong cùng một Regex (nguy cơ ReDoS)',
-        };
-      }
-    }
     if (ch === '(') {
+      beginAtom(false);
       frames.push({ hasQuant: false, hasAlt: false });
       justOpenedGroup = true;
       i += 1;
       continue;
     }
     if (ch === '|') {
+      beginAtom(false);
       frames[frames.length - 1].hasAlt = true;
       i += 1;
       continue;
@@ -171,6 +246,8 @@ export function validateSafeRegex(rawPattern: string): SafeRegexCheckResult {
         }
         frames[frames.length - 1].hasQuant = true;
       }
+      lastAtomBroad = false;
+      lastAtomWhitespace = false;
       i += 1;
       continue;
     }
@@ -178,6 +255,7 @@ export function validateSafeRegex(rawPattern: string): SafeRegexCheckResult {
       if (frames.length <= 1) {
         return { safe: false, normalizedPattern: '', error: 'Dấu ngoặc đóng ) không khớp trong Regex' };
       }
+      beginAtom(false);
       const popped = frames.pop() ?? { hasQuant: false, hasAlt: false };
       const top = frames[frames.length - 1];
       if (popped.hasQuant) top.hasQuant = true;
@@ -203,6 +281,8 @@ export function validateSafeRegex(rawPattern: string): SafeRegexCheckResult {
       if (next === '*' || next === '+' || next === '{') {
         return { safe: false, normalizedPattern: '', error: 'Phát hiện quantifier lặp liên tiếp không hợp lệ' };
       }
+      const quantErr = recordVariableQuantifier(ch === '+', true);
+      if (quantErr) return { safe: false, normalizedPattern: '', error: quantErr };
       frames[frames.length - 1].hasQuant = true;
       i += 1;
       continue;
@@ -232,13 +312,20 @@ export function validateSafeRegex(rawPattern: string): SafeRegexCheckResult {
             return { safe: false, normalizedPattern: '', error: 'Phát hiện quantifier lồng sau {m,n}' };
           }
           if (commaIdx >= 0 && (maxRep === undefined || minRep !== maxRep)) {
+            const isWideRange = maxRep === undefined || maxRep - minRep > 40;
+            const quantErr = recordVariableQuantifier(minRep >= 1, isWideRange);
+            if (quantErr) return { safe: false, normalizedPattern: '', error: quantErr };
             frames[frames.length - 1].hasQuant = true;
+          } else {
+            lastAtomBroad = false;
+            lastAtomWhitespace = false;
           }
           i = braceClose + 1;
           continue;
         }
       }
     }
+    beginAtom(ch === '.');
     i += 1;
   }
 
@@ -522,9 +609,18 @@ export function adaptInputSource(
         (html ? decodeBasicHtml(html) : '');
       externalEventId = typeof obj.message_id === 'string' ? obj.message_id : '';
     } else {
-      detectedSource = detectedSource || 'webhook';
-      sender = sender || String(obj.sender || obj.from || obj.title || obj.bank || '').trim();
-      subject = String(obj.subject || obj.title || '').trim();
+      const rawTitle = String(obj.title || '').trim();
+      const rawPlatform = String(obj.platform || obj.device || '').trim().toLowerCase();
+      const isGenericIosTitle = GENERIC_IOS_DEVICE_TITLE_RE.test(rawTitle);
+      const isIosPayload =
+        detectedSource === 'ios_shortcut' ||
+        isGenericIosTitle ||
+        rawPlatform === 'ios' ||
+        rawPlatform === 'iphone';
+      detectedSource = detectedSource || (isIosPayload ? 'ios_shortcut' : 'webhook');
+      const explicitObjSender = String(obj.sender || obj.from || obj.bank || obj.appName || obj.app_name || '').trim();
+      sender = sender || explicitObjSender || (isGenericIosTitle ? 'iOS Shortcut' : rawTitle);
+      subject = String(obj.subject || (isGenericIosTitle ? '' : rawTitle)).trim();
       rawMessage = String(
         obj.rawMessage || obj.message || obj.text || obj.body || obj.content || obj.description || '',
       );
@@ -560,24 +656,26 @@ export function adaptInputSource(
   }
 
   const normalizedText = normalizeNotificationInput(rawMessage, html);
+  const preStripSource = (rawMessage || '').trim() ? rawMessage : decodeBasicHtml(html || '');
+  const strippedIosNoise = stripIosNotificationArtifacts(preStripSource) !== preStripSource;
   return {
     source: detectedSource || 'webhook',
     sender: sender || 'Unknown',
     subject,
     rawMessage,
     normalizedText,
+    strippedIosNoise,
     html,
     externalEventId,
     occurredAtHint,
   };
 }
 
-/** Stage 2: Normalizes Unicode NFC, strips HTML tags/control chars, and enforces ReDoS length ceiling. */
+/** Stage 2: Normalizes Unicode NFC, strips iOS bidi/zero-width artifacts & control chars, and enforces ReDoS length ceiling. */
 export function normalizeNotificationInput(rawMessage: string, html = ''): string {
   const source = (rawMessage || '').trim() ? rawMessage : decodeBasicHtml(html || '');
-  return source
+  return stripIosNotificationArtifacts(source)
     .normalize('NFC')
-    .replace(/\u00a0/g, ' ')
     .replace(/\r\n?/g, '\n')
     .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, ' ')
     .slice(0, MAX_PARSER_INPUT_CHARS)
@@ -856,8 +954,18 @@ export function ruleMatchesConditions(
   if (!rule.enabled) {
     return { ok: false, reason: 'disabled' };
   }
-  if (rule.sources.length > 0 && !rule.sources.map((s) => sanitizeSourceName(s)).includes(envelope.source)) {
-    return { ok: false, reason: `source_mismatch:${envelope.source}` };
+  if (rule.sources.length > 0 && !rule.sources.includes('*')) {
+    let matchedSource = false;
+    for (const s of rule.sources) {
+      const normalizedRuleSource = sanitizeRuleSourcePattern(s);
+      if (normalizedRuleSource === '*' || normalizedRuleSource === envelope.source) {
+        matchedSource = true;
+        break;
+      }
+    }
+    if (!matchedSource) {
+      return { ok: false, reason: `source_mismatch:${envelope.source}` };
+    }
   }
   if (rule.sender_filter.trim()) {
     const sf = rule.sender_filter.trim().toLowerCase();
@@ -1214,9 +1322,10 @@ export function sanitizeUniversalParserRuleInput(
     }
   }
 
-  const sources = Array.isArray(raw.sources)
-    ? Array.from(new Set(raw.sources.map((s) => sanitizeSourceName(String(s))).filter(Boolean)))
+  const rawSources = Array.isArray(raw.sources)
+    ? Array.from(new Set(raw.sources.map((s) => sanitizeRuleSourcePattern(String(s))).filter(Boolean)))
     : existing?.sources || [];
+  const sources = rawSources.includes('*') ? ['*'] : rawSources;
 
   const parseKwList = (v: unknown, fallback: string[]) =>
     Array.isArray(v)

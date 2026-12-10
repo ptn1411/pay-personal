@@ -6,6 +6,7 @@ import type {
   AdminAuthMethod,
   AdminPasswordSource,
   AiProviderMode,
+  AiTestMode,
   CatalogFieldMapping,
   EdgeCapabilities,
   OrderLineItem,
@@ -32,7 +33,13 @@ import { inspectCatalogPayload } from '../shared/catalog';
 import { fetchRemoteCatalogPayload, loadMergedCatalog, readResponseBytesBounded } from './catalog-fetcher';
 import { renderVietQrPng } from './qr-png';
 import { generateVietQRPayload, normalizeAccountNumber } from '../shared/vietqr';
-import { classifyWithWorkersAi, isAiRuntimeAvailable, shouldInvokeAiFallback } from './ai-classifier';
+import {
+  buildParserAiStatus,
+  classifyWithWorkersAi,
+  generateRegexRuleWithWorkersAi,
+  isAiRuntimeAvailable,
+  shouldInvokeAiFallback,
+} from './ai-classifier';
 import {
   fetchOpenAiCompatibleModels,
   maskSecretPreview,
@@ -127,6 +134,7 @@ import {
   splitNotificationBatch,
 } from './parser';
 import {
+  evaluateNotificationPipeline,
   ingestJsonEmail,
   ingestRawMimeEmail,
   ingestUniversalPayload,
@@ -2909,11 +2917,15 @@ async function handleVisionVerifyReceipt(params: {
   // Universal Notification Parser Rules, Testing & Logs
   if (path === '/api/parser/config' && method === 'GET') {
     const ownerId = resolveParserOwner(adminAuth, url);
-    const cfg = await getUniversalParserConfig(env.DB);
+    const [cfg, settings] = await Promise.all([
+      getUniversalParserConfig(env.DB),
+      getSettings(env.DB, env),
+    ]);
     return json({
       data: filterConfigForOwner(cfg, ownerId),
       presets: UNIVERSAL_PARSER_PRESETS,
       owner_id: ownerId,
+      ai_status: buildParserAiStatus(env, settings),
     });
   }
 
@@ -3221,6 +3233,9 @@ async function handleVisionVerifyReceipt(params: {
       rawMessage?: string;
       source?: string;
       sender?: string;
+      subject?: string;
+      ai_mode?: AiTestMode;
+      use_ai?: boolean;
       draft_rule?: Record<string, unknown> | null;
       commit?: boolean;
     }>(request, 512 * 1024);
@@ -3244,9 +3259,31 @@ async function handleVisionVerifyReceipt(params: {
       draftRule = dr.rule;
     }
 
+    const aiMode: AiTestMode =
+      body.ai_mode === 'force' || body.ai_mode === 'auto' || body.ai_mode === 'off'
+        ? body.ai_mode
+        : typeof body.use_ai === 'boolean'
+          ? body.use_ai
+            ? 'force'
+            : 'off'
+          : 'auto';
+
+    if (
+      (aiMode === 'force' || (aiMode === 'auto' && settings.ai_fallback_enabled)) &&
+      isAiRuntimeAvailable(env, settings)
+    ) {
+      const rate = await consumeActionRateLimit(env.DB, `parser_ai_test:${getClientIp(request)}`, 20, 60);
+      if (!rate.allowed) {
+        return json(
+          { error: `Kiểm thử AI quá nhanh. Vui lòng thử lại sau ${rate.retryAfterSec} giây.` },
+          429,
+          { 'Retry-After': String(rate.retryAfterSec) },
+        );
+      }
+    }
+
     const payloadVal =
       body.payload !== undefined ? body.payload : String(body.raw_message ?? body.rawMessage ?? '');
-    const extractOrder = (desc: string | null) => extractOrderId(desc, effectivePrefixes);
 
     if (body.commit) {
       const overrideConfig = draftRule
@@ -3259,44 +3296,114 @@ async function handleVisionVerifyReceipt(params: {
         payload: payloadVal,
         source: body.source,
         sender: body.sender,
+        subject: body.subject,
         ownerId,
         draftRule,
         overrideConfig,
+        aiMode,
         waitUntil,
       });
-      const legacy_parsed = universalToLegacyParsed(outcome.universal, extractOrder);
+      const extractOrder = (desc: string | null) => extractOrderId(desc, effectivePrefixes);
+      const legacy_parsed = outcome.parsed ?? universalToLegacyParsed(outcome.universal, extractOrder);
       return json({
         data: {
           ...outcome,
           engine: outcome.universal,
+          normalized: outcome.universal.normalized,
           legacy_parsed,
         },
       });
     }
 
-    const engine = runUniversalParserEngine({
+    const evalRes = await evaluateNotificationPipeline({
+      db: env.DB,
+      env,
       payload: payloadVal,
       source: body.source,
       sender: body.sender,
+      subject: body.subject,
       ownerId,
-      config: cfg,
       draftRule,
-      extractOrderFn: extractOrder,
-      builtinFallback: (envInput) =>
-        parseBankEmail({
-          from: envInput.sender,
-          subject: envInput.subject,
-          text: envInput.normalizedText,
-          html: envInput.html,
-          customPrefixes: effectivePrefixes,
-        }),
+      aiMode,
+      settings,
+      config: cfg,
+      overridePrefixes: effectivePrefixes,
     });
-    const legacy_parsed = universalToLegacyParsed(engine, extractOrder);
     return json({
       data: {
         status: 'dry_run',
-        engine,
-        legacy_parsed,
+        engine: evalRes.engine,
+        normalized: evalRes.finalNormalized,
+        legacy_parsed: evalRes.finalParsed,
+        stages: evalRes.stages,
+        ai_prompts: evalRes.aiPrompts,
+      },
+    });
+  }
+
+  if (path === '/api/parser/ai-generate' && method === 'POST') {
+    if (!isSameOriginMutation(request, url.origin)) {
+      return json({ error: 'Yêu cầu chéo nguồn bị từ chối' }, 403);
+    }
+    const rate = await consumeActionRateLimit(env.DB, `parser_ai_gen:${getClientIp(request)}`, 12, 60);
+    if (!rate.allowed) {
+      return json(
+        { error: `Tạo Regex bằng AI quá nhanh. Vui lòng thử lại sau ${rate.retryAfterSec} giây.` },
+        429,
+        { 'Retry-After': String(rate.retryAfterSec) },
+      );
+    }
+    const body = await readJsonBody<{
+      sample_text?: string;
+      raw_message?: string;
+      source?: string;
+      sender?: string;
+      owner_id?: string;
+      save?: boolean;
+    }>(request, 64 * 1024);
+    const sampleText = String(body.sample_text ?? body.raw_message ?? '').trim();
+    if (!sampleText) {
+      return json({ error: 'Vui lòng nhập nội dung thông báo mẫu (sample_text)' }, 400);
+    }
+    const ownerId = resolveParserOwner(adminAuth, url, body.owner_id);
+    const settings = await getSettings(env.DB, env);
+    const gen = await generateRegexRuleWithWorkersAi({
+      ai: env.AI,
+      settings,
+      allowLocal,
+      sampleText,
+      source: body.source,
+      sender: body.sender,
+      ownerId,
+    });
+
+    let saved = false;
+    if (body.save === true && gen.ok && gen.rules.length > 0) {
+      const cfg = await getUniversalParserConfig(env.DB);
+      const ownerCount = cfg.rules.filter((r) => sanitizeOwnerId(r.owner_id) === ownerId).length;
+      if (ownerCount + gen.rules.length > 100) {
+        return json({ error: 'Đã đạt tối đa 100 quy tắc cho mỗi người dùng' }, 400);
+      }
+      const usedIds = new Set(cfg.rules.map((r) => r.id));
+      const added = gen.rules.map((r) => {
+        let nextRule = r;
+        if (usedIds.has(nextRule.id)) {
+          nextRule = {
+            ...nextRule,
+            id: `upr_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`,
+          };
+        }
+        usedIds.add(nextRule.id);
+        return nextRule;
+      });
+      await saveUniversalParserConfig(env.DB, { ...cfg, rules: [...cfg.rules, ...added] });
+      saved = true;
+    }
+
+    return json({
+      data: {
+        ...gen,
+        saved,
       },
     });
   }

@@ -112,11 +112,12 @@ async function forwardLine(rawLine) {
   }
 }
 
-const pending = [];
+const pending = new Set();
 rl.on('line', (line) => {
-  pending.push(forwardLine(line));
+  const p = forwardLine(line).finally(() => pending.delete(p));
+  pending.add(p);
 });
 
 rl.on('close', () => {
-  Promise.allSettled(pending).finally(() => process.exit(0));
+  Promise.allSettled([...pending]).finally(() => process.exit(0));
 });

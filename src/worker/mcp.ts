@@ -23,6 +23,7 @@ import { getMcpWidgetHtml, MCP_APP_MIME, MCP_WIDGET_URIS } from '../shared/mcp-w
 import { parseStoredMail } from '../shared/mail';
 import type {
   AiProviderMode,
+  AiTestMode,
   AppSettings,
   BankAccountRecord,
   BillSeqMode,
@@ -41,24 +42,53 @@ import type {
   ReceiptStyleConfig,
   ReceiptTemplateId,
   TransactionRecord,
+  UniversalParserConfig,
+  UniversalParserRule,
+  UniversalParserRuleVersion,
+  UniversalParserSample,
   WebhookRule,
 } from '../shared/types';
+import {
+  buildAiRuleGeneratorPrompt,
+  compileTemplateToRegex,
+  filterConfigForOwner,
+  MAX_PREVIOUS_RULE_VERSIONS,
+  parseAiGeneratedParserPayload,
+  sanitizeOwnerId,
+  sanitizeSourceName,
+  sanitizeUniversalParserRuleInput,
+  UNIVERSAL_PARSER_PRESETS,
+  validateSafeRegex,
+} from '../shared/universal-parser';
 import { buildVietQRImageUrl, formatVND, generateVietQRPayload, normalizeAccountNumber } from '../shared/vietqr';
 import { amountToVietnameseWords } from '../shared/vn-speech';
-import { classifyWithWorkersAi, isAiRuntimeAvailable } from './ai-classifier';
-import { resolveOriginBoundSecret } from './openai-compat';
+import {
+  buildParserAiStatus,
+  classifyWithWorkersAi,
+  generateRegexRuleWithWorkersAi,
+  isAiRuntimeAvailable,
+  RECOMMENDED_WORKERS_AI_MODELS,
+} from './ai-classifier';
+import {
+  fetchOpenAiCompatibleModels,
+  resolveOpenAiEndpoints,
+  resolveOriginBoundSecret,
+  resolveSubmittedAiApiKey,
+} from './openai-compat';
 import { verifyTransferReceiptImage, VisionInputError } from './vision';
 import { fetchRemoteCatalogPayload, loadMergedCatalog } from './catalog-fetcher';
 import { sha256Hex, timingSafeEqualStr } from './crypto';
 import {
   cancelPaymentLink,
   checkLoginRateLimit,
+  consumeActionRateLimit,
   createPaymentLink,
   createWebhook,
   ensureSchema,
   getDashboardSummary,
   getSettings,
   getTransactionDetail,
+  getUniversalParserConfig,
   getWebhookById,
   listBankAccounts,
   listDeliveries,
@@ -69,6 +99,7 @@ import {
   mapPaymentLinkRow,
   mapTransactionRow,
   recordLoginFailure,
+  saveUniversalParserConfig,
   updateSettings,
   updateWebhook,
 } from './db';
@@ -79,8 +110,8 @@ import {
   sendTestWebhook,
 } from './dispatcher';
 import type { Env } from './env';
-import { parseBankNotification } from './parser';
-import { ingestWebhookJson } from './pipeline';
+import { splitNotificationBatch } from './parser';
+import { evaluateNotificationPipeline, ingestUniversalPayload, ingestWebhookJson } from './pipeline';
 import { renderVietQrPng } from './qr-png';
 import {
   broadcastRealtimePaymentLink,
@@ -95,7 +126,7 @@ const SUPPORTED_MCP_VERSIONS = ['2025-03-26', '2024-11-05'] as const;
 const MAX_BATCH_SIZE = 20;
 const MAX_MCP_BYTES = 256 * 1024;
 const MCP_SERVER_INSTRUCTIONS =
-  'Pay Personal MCP (VietQR, VND & SePay webhooks). VND uses integers. Order codes: uppercase alphanumeric (e.g. DH1024). QR/links require shop bank_accounts allowlist (omit bank_code/account_number for default). Read: get_dashboard_summary, list_transactions, check_order_payment, generate_vietqr, get_shop_settings. Write (mcp_allow_write + mcp:write): create_payment_link, update_shop_settings, configure_receipt_style.';
+  'Pay Personal MCP (VietQR, VND, SePay, Regex & Workers AI). VND uses integers. Order codes: uppercase alphanumeric (e.g. DH1024). QR/links require shop bank_accounts allowlist. Read: get_dashboard_summary, list_transactions, check_order_payment, generate_vietqr, parse_bank_message, get_regex_and_ai_config. Write: create_payment_link, ingest_notification, manage_regex_rules, manage_workers_ai, update_shop_settings.';
 
 interface JsonRpcRequest {
   jsonrpc?: string;
@@ -581,20 +612,53 @@ export const MCP_TOOLS: McpToolDef[] = [
   },
   {
     name: 'parse_bank_message',
-    title: 'Phân tích thử tin nhắn / thông báo ngân hàng',
-    description: 'Chạy thử bộ lọc Regex (+ Workers AI tuỳ chọn) lên một đoạn văn bản thông báo biến động để kiểm tra nhận diện số tiền, ngân hàng, mã đơn.',
+    title: 'Kiểm thử luồng 5 bước Regex Engine + Cloudflare Workers AI (chỉ đọc)',
+    description:
+      'Chạy thử đầy đủ luồng Tiền xử lý (iPhone/SMS/Email/Telegram) -> Regex Engine (quy tắc tùy chỉnh + ngân hàng VN) -> Workers AI Fallback -> Validate & kiểm tra trùng (reference_code / order_id) mà không ghi vào D1. Trả về trace từng bước và câu lệnh AI.',
     inputSchema: {
       type: 'object',
-      required: ['text'],
       properties: {
-        text: { type: 'string', description: 'Nội dung tin nhắn thông báo từ ngân hàng / ví' },
-        sender: { type: 'string', description: 'Tên app hoặc địa chỉ người gửi (VD: MoMo, TPBank)' },
+        text: { type: 'string', description: 'Nội dung tin nhắn thông báo từ iPhone / ngân hàng / ví' },
+        payload: { type: 'object', description: 'Payload JSON thô (tuỳ chọn thay cho text, VD: { title: "Iphone", message: "..." })' },
+        source: {
+          type: 'string',
+          description: 'Nguồn thông báo: ios_shortcut (hoặc iphone), sms, email, telegram, android_notification, webhook',
+        },
+        sender: { type: 'string', description: 'Tên app, ngân hàng hoặc địa chỉ người gửi (VD: MoMo, TPBank)' },
         subject: { type: 'string', description: 'Tiêu đề thông báo (tuỳ chọn)' },
-        use_ai: { type: 'boolean', description: 'Dùng thêm Cloudflare Workers AI nếu khả dụng' },
+        use_ai: { type: 'boolean', description: 'Bật/tắt Workers AI (tương đương ai_mode=force/off)' },
+        ai_mode: {
+          type: 'string',
+          enum: ['auto', 'force', 'off'],
+          description: 'auto = fallback khi Regex mơ hồ; force = luôn đi qua Workers AI; off = chỉ Regex',
+        },
+        owner_id: { type: 'string', description: 'Owner ID bộ quy tắc (mặc định default)' },
+        draft_rule: { type: 'object', description: 'Quy tắc Regex/Template/Builder nháp để thử trực tiếp (tuỳ chọn)' },
       },
       additionalProperties: false,
     },
     annotations: { readOnlyHint: true, idempotentHint: true },
+  },
+  {
+    name: 'ingest_notification',
+    title: 'Nhận & ghi sổ thông báo iPhone / SMS / Push qua Pipeline 5 bước',
+    description:
+      'Đưa thông báo thô (iPhone Shortcut, SMS, Push Notification, Telegram, Email text) qua trọn vẹn 5 bước: Tiền xử lý -> Regex Engine -> Workers AI Fallback -> Validate + Chống trùng (idempotency & reference_code) -> Ghi sổ giao dịch, đối soát Payment Link và bắn Webhook/Ting Ting.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        text: { type: 'string', description: 'Nội dung thông báo thô hoặc cụm nhiều thông báo gộp từ iPhone' },
+        payload: { type: 'object', description: 'Object JSON đầy đủ từ iPhone Shortcut / Webhook' },
+        source: { type: 'string', description: 'Nguồn: ios_shortcut, sms, telegram, email, android_notification, webhook' },
+        sender: { type: 'string', description: 'Tên ngân hàng / ví / ứng dụng' },
+        subject: { type: 'string', description: 'Tiêu đề thông báo' },
+        external_event_id: { type: 'string', description: 'Khoá chống trùng idempotency tuỳ chọn' },
+        owner_id: { type: 'string', description: 'Owner ID bộ quy tắc (mặc định default)' },
+        ai_mode: { type: 'string', enum: ['auto', 'force', 'off'], description: 'Chế độ Workers AI (mặc định auto)' },
+      },
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false },
   },
   {
     name: 'get_shop_settings',
@@ -1040,6 +1104,103 @@ export const MCP_TOOLS: McpToolDef[] = [
     },
     annotations: { readOnlyHint: true, idempotentHint: true },
   },
+  {
+    name: 'get_regex_and_ai_config',
+    title: 'Xem quy tắc Regex Engine, trạng thái Workers AI & câu lệnh AI',
+    description:
+      'Đọc danh sách quy tắc Universal Parser (Regex/Template/Builder), mẫu kiểm thử đã lưu, trạng thái Cloudflare Workers AI (đã che API key), kiểm tra nhanh an toàn ReDoS cho biểu thức Regex/Template và lấy câu lệnh prompt sẵn cho AI.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        owner_id: { type: 'string', description: 'Owner ID bộ quy tắc (mặc định default)' },
+        validate_pattern: { type: 'string', description: 'Biểu thức Regex cần kiểm tra ReDoS & tương thích Rust (tuỳ chọn)' },
+        template_pattern: { type: 'string', description: 'Mẫu Template {amount} cần biên dịch thử sang Regex (tuỳ chọn)' },
+        sample_text: { type: 'string', description: 'Tin nhắn mẫu để sinh câu lệnh prompt cho AI (tuỳ chọn)' },
+        sample_source: { type: 'string', description: 'Nguồn của sample_text (VD: ios_shortcut, sms)' },
+        sample_sender: { type: 'string', description: 'Người gửi của sample_text (VD: TPBank)' },
+      },
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: true, idempotentHint: true },
+  },
+  {
+    name: 'manage_regex_rules',
+    title: 'Quản lý quy tắc Regex / Template / Builder & mẫu kiểm thử',
+    description:
+      'Tạo, sửa, bật/tắt, xoá, khôi phục phiên bản quy tắc Universal Parser (có kiểm tra chống ReDoS), bật/tắt Fallback ngân hàng VN, lưu/xoá mẫu kiểm thử hoặc nhập trực tiếp JSON/Regex từ phản hồi AI.',
+    inputSchema: {
+      type: 'object',
+      required: ['action'],
+      properties: {
+        action: {
+          type: 'string',
+          enum: [
+            'create',
+            'update',
+            'toggle',
+            'delete',
+            'restore_version',
+            'set_builtin_fallback',
+            'save_sample',
+            'delete_sample',
+            'import_ai_payload',
+          ],
+          description: 'Hành động quản lý quy tắc Regex Engine',
+        },
+        owner_id: { type: 'string', description: 'Owner ID bộ quy tắc (mặc định default)' },
+        rule_id: { type: 'string', description: 'ID quy tắc (dùng cho update, toggle, delete, restore_version)' },
+        rule: { type: 'object', description: 'Cấu hình quy tắc { name, mode, regex_pattern, template_pattern, builder_fields, sources, priority... }' },
+        enabled: { type: 'boolean', description: 'Trạng thái bật/tắt (cho toggle)' },
+        version: { type: 'number', description: 'Số phiên bản cần khôi phục (cho restore_version)' },
+        builtin_fallback_enabled: { type: 'boolean', description: 'Bật/tắt Fallback bộ tách ngân hàng VN mặc định (cho set_builtin_fallback)' },
+        sample: {
+          type: 'object',
+          description: 'Mẫu kiểm thử { name, source, sender, raw_message, expected_amount } (cho save_sample)',
+        },
+        sample_id: { type: 'string', description: 'ID mẫu cần xoá (cho delete_sample)' },
+        ai_reply_text: { type: 'string', description: 'Đoạn JSON hoặc Regex do AI trả về để kiểm tra ReDoS và lưu (cho import_ai_payload)' },
+        sample_text: { type: 'string', description: 'Mẫu tin nhắn để chạy thử khi import_ai_payload (tuỳ chọn)' },
+      },
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false },
+  },
+  {
+    name: 'manage_workers_ai',
+    title: 'Cấu hình, kiểm thử phân loại & sinh Regex bằng Cloudflare Workers AI',
+    description:
+      'Liệt kê model Workers AI / OpenAI-compatible, cấu hình chế độ Workers AI / Fallback, chạy thử phân loại giao dịch trên thông báo iPhone (kèm JSON thô, độ trễ & câu lệnh prompt), hoặc nhờ Workers AI tự sinh quy tắc Regex an toàn ReDoS và chạy thử (tuỳ chọn lưu vào D1).',
+    inputSchema: {
+      type: 'object',
+      required: ['action'],
+      properties: {
+        action: {
+          type: 'string',
+          enum: ['configure', 'test_classify', 'generate_regex_rule', 'list_models'],
+          description: 'Hành động với Cloudflare Workers AI',
+        },
+        ai_fallback_enabled: { type: 'boolean' },
+        ai_provider: { type: 'string', enum: ['workers_ai', 'openai_compatible'] },
+        ai_model: { type: 'string', description: 'Model Cloudflare Workers AI (@cf/...)' },
+        ai_custom_base_url: { type: 'string' },
+        ai_custom_api_key: { type: 'string' },
+        ai_custom_text_model: { type: 'string' },
+        ai_custom_vision_model: { type: 'string' },
+        ai_workers_fallback: { type: 'boolean' },
+        base_url: { type: 'string', description: 'Base URL để lấy danh sách model OpenAI-compatible (cho list_models)' },
+        api_key: { type: 'string', description: 'API key tạm để lấy danh sách model (tuỳ chọn)' },
+        text: { type: 'string', description: 'Nội dung tin nhắn dùng cho test_classify' },
+        sample_text: { type: 'string', description: 'Thông báo mẫu dùng cho generate_regex_rule' },
+        sender: { type: 'string' },
+        subject: { type: 'string' },
+        source: { type: 'string', description: 'Nguồn thông báo (VD: ios_shortcut, sms, telegram)' },
+        owner_id: { type: 'string' },
+        save: { type: 'boolean', description: 'Đặt true để tự động lưu quy tắc Regex AI vừa sinh vào D1 (cho generate_regex_rule)' },
+      },
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: true },
+  },
 ];
 
 export type { McpToolGroupId };
@@ -1057,7 +1218,7 @@ export const MCP_TOOL_GROUPS: readonly McpToolGroupDef[] = [
     id: 'ledger',
     label: 'Sổ giao dịch & Đối soát',
     description:
-      'Tổng quan doanh thu, tra cứu giao dịch, kiểm tra đơn hàng, thử phân tích thông báo và ghi nhận giao dịch.',
+      'Tổng quan doanh thu, tra cứu giao dịch, kiểm tra đơn hàng, phân tích/nhận thông báo iPhone 5 bước và ghi nhận giao dịch.',
     toolNames: [
       'get_profile',
       'get_dashboard_summary',
@@ -1065,10 +1226,11 @@ export const MCP_TOOL_GROUPS: readonly McpToolGroupDef[] = [
       'get_transaction_detail',
       'check_order_payment',
       'parse_bank_message',
+      'ingest_notification',
       'verify_transfer_receipt',
       'record_manual_transaction',
     ],
-    approxTokens: 1050,
+    approxTokens: 1250,
   },
   {
     id: 'pos_qr',
@@ -1106,16 +1268,19 @@ export const MCP_TOOL_GROUPS: readonly McpToolGroupDef[] = [
   },
   {
     id: 'ops',
-    label: 'Vận hành, Webhook & Bảo mật',
+    label: 'Vận hành, Regex, Workers AI & Bảo mật',
     description:
-      'Hộp thư đầu vào, cấu hình Webhook outbound, cảnh báo Telegram, Workers AI và quyền Thu ngân.',
+      'Hộp thư đầu vào, cấu hình Webhook outbound, Regex Engine, Cloudflare Workers AI, Telegram và quyền Thu ngân.',
     toolNames: [
       'list_inbound_events',
       'list_webhooks_and_deliveries',
       'manage_webhook',
       'configure_alerts_and_security',
+      'get_regex_and_ai_config',
+      'manage_regex_rules',
+      'manage_workers_ai',
     ],
-    approxTokens: 850,
+    approxTokens: 1450,
   },
 ] as const;
 
@@ -1187,6 +1352,12 @@ const MCP_RESOURCES: McpResourceDef[] = [
     mimeType: 'application/json',
   },
   {
+    uri: 'pay://parser/rules',
+    name: 'Quy tắc Regex Engine & Trạng thái Workers AI',
+    description: 'Danh sách quy tắc Universal Parser, preset mẫu ngân hàng VN, mẫu kiểm thử và cấu hình Cloudflare Workers AI (đã ẩn API key).',
+    mimeType: 'application/json',
+  },
+  {
     uri: MCP_WIDGET_URIS.qrCheckout,
     name: 'Thẻ VietQR & Đối soát trực tiếp',
     description: 'Widget tương tác hiển thị mã VietQR PNG, đổi 5 mẫu thẻ và kiểm tra tiền về ngay trong khung chat.',
@@ -1249,6 +1420,16 @@ const MCP_PROMPTS = [
     arguments: [
       { name: 'shop_name', description: 'Tên cửa hàng muốn đặt (tuỳ chọn)', required: false },
       { name: 'business_type', description: 'Loại hình kinh doanh (VD: Quán cà phê, Spa, Shop thời trang)', required: false },
+    ],
+  },
+  {
+    name: 'tao-regex-thong-bao-iphone',
+    title: 'Phân tích & tạo quy tắc Regex + Workers AI cho thông báo iPhone',
+    description: 'Quy trình 5 bước giúp AI kiểm thử mẫu thông báo biến động số dư iPhone qua Regex Engine + Cloudflare Workers AI, sinh quy tắc an toàn ReDoS và lưu vào hệ thống.',
+    arguments: [
+      { name: 'sample_text', description: 'Nội dung tin nhắn/thông báo mẫu từ iPhone', required: true },
+      { name: 'sender', description: 'Tên ngân hàng hoặc ứng dụng (VD: TPBank, MoMo)', required: false },
+      { name: 'source', description: 'Nguồn thông báo (mặc định ios_shortcut)', required: false },
     ],
   },
 ];
@@ -1378,6 +1559,17 @@ async function getOrCreateStableProfileId(db: D1Database): Promise<string> {
   return persisted?.value && /\S/.test(persisted.value) ? persisted.value.trim() : candidate;
 }
 
+async function enforceMcpAiRateLimit(
+  db: D1Database,
+  clientIp: string,
+): Promise<ReturnType<typeof toolErr> | null> {
+  const rate = await consumeActionRateLimit(db, `mcp_ai:${clientIp || 'local'}`, 20, 60);
+  if (!rate.allowed) {
+    return toolErr(`Gọi tác vụ AI qua MCP quá nhanh. Vui lòng thử lại sau ${rate.retryAfterSec} giây.`);
+  }
+  return null;
+}
+
 async function executeMcpTool(
   name: string,
   args: Record<string, unknown>,
@@ -1386,6 +1578,7 @@ async function executeMcpTool(
   settings: AppSettings,
   effectiveAllowWrite: boolean,
   waitUntil?: (p: Promise<unknown>) => void,
+  clientIp = 'local',
 ) {
   const def = MCP_TOOLS.find((t) => t.name === name);
   if (!def) {
@@ -1685,43 +1878,142 @@ async function executeMcpTool(
       }
 
       case 'parse_bank_message': {
+        const hasPayloadObj = args.payload && typeof args.payload === 'object' && !Array.isArray(args.payload);
         const text = typeof args.text === 'string' ? args.text.trim() : '';
-        if (!text) return { result: toolErr('Thiếu nội dung text để phân tích') };
-        const sender = typeof args.sender === 'string' ? args.sender : 'Webhook';
-        const subject = typeof args.subject === 'string' ? args.subject : '';
-        const regexParsed = parseBankNotification({
+        if (!text && !hasPayloadObj) {
+          return { result: toolErr('Thiếu nội dung text hoặc payload để phân tích') };
+        }
+        const sender = typeof args.sender === 'string' && args.sender.trim() ? args.sender.trim() : undefined;
+        const subject = typeof args.subject === 'string' && args.subject.trim() ? args.subject.trim() : undefined;
+        const source = typeof args.source === 'string' && args.source.trim() ? args.source.trim() : undefined;
+        const ownerId = sanitizeOwnerId(typeof args.owner_id === 'string' ? args.owner_id : 'default');
+
+        const aiModeRaw = typeof args.ai_mode === 'string' ? args.ai_mode.trim().toLowerCase() : '';
+        const aiMode: AiTestMode =
+          aiModeRaw === 'force' || aiModeRaw === 'auto' || aiModeRaw === 'off'
+            ? (aiModeRaw as AiTestMode)
+            : typeof args.use_ai === 'boolean'
+              ? args.use_ai
+                ? 'force'
+                : 'off'
+              : 'auto';
+
+        if (
+          (aiMode === 'force' || (aiMode === 'auto' && settings.ai_fallback_enabled)) &&
+          isAiRuntimeAvailable(env, settings)
+        ) {
+          const rateErr = await enforceMcpAiRateLimit(env.DB, clientIp);
+          if (rateErr) return { result: rateErr };
+        }
+
+        let draftRule: UniversalParserRule | null = null;
+        if (args.draft_rule && typeof args.draft_rule === 'object' && !Array.isArray(args.draft_rule)) {
+          const dr = sanitizeUniversalParserRuleInput(
+            { id: 'draft_mcp_preview', ...(args.draft_rule as Record<string, unknown>) },
+            undefined,
+            ownerId,
+            new Date().toISOString(),
+          );
+          if (dr.error || !dr.rule) {
+            return { result: toolErr(dr.error || 'draft_rule không hợp lệ') };
+          }
+          draftRule = dr.rule;
+        }
+
+        const payloadVal = hasPayloadObj ? args.payload : text;
+        const evalRes = await evaluateNotificationPipeline({
+          db: env.DB,
+          env,
+          payload: payloadVal,
+          source,
           sender,
           subject,
-          text,
-          customPrefixes: settings.order_prefixes,
+          ownerId,
+          draftRule,
+          aiMode,
+          settings,
         });
-        if (args.use_ai && isAiRuntimeAvailable(env, settings)) {
-          const aiRes = await classifyWithWorkersAi({
-            ai: env.AI,
-            model: settings.ai_model,
-            settings,
-            allowLocal,
-            sender,
-            subject,
-            text,
-            customPrefixes: settings.order_prefixes,
-            fallback: regexParsed,
-          });
-          return {
-            result: toolOk({
-              used_ai: aiRes.usedAi,
-              provider: aiRes.providerUsed,
-              model: aiRes.modelUsed,
-              ai_reason: aiRes.aiReason,
-              ai_error: aiRes.aiError,
-              parsed: aiRes.result,
-            }),
-          };
+
+        return {
+          result: toolOk({
+            used_ai: evalRes.aiMeta.usedAi,
+            provider: evalRes.aiMeta.providerUsed,
+            model: evalRes.aiMeta.modelUsed,
+            ai_reason: evalRes.aiMeta.aiReason,
+            ai_error: evalRes.aiMeta.aiError,
+            parsed: evalRes.finalParsed,
+            engine: evalRes.engine,
+            normalized: evalRes.finalNormalized,
+            stages: evalRes.stages,
+            duplicate_check: evalRes.stages.validation_and_dedupe.duplicate_check,
+            ai_prompts: evalRes.aiPrompts,
+          }),
+        };
+      }
+
+      case 'ingest_notification': {
+        const hasPayloadObj = args.payload && typeof args.payload === 'object' && !Array.isArray(args.payload);
+        const text = typeof args.text === 'string' ? args.text.trim() : '';
+        if (!text && !hasPayloadObj) {
+          return { result: toolErr('Thiếu nội dung text hoặc payload thông báo') };
         }
-        return { result: toolOk({ used_ai: false, parsed: regexParsed }) };
+        const sender = typeof args.sender === 'string' && args.sender.trim() ? args.sender.trim() : undefined;
+        const subject = typeof args.subject === 'string' && args.subject.trim() ? args.subject.trim() : undefined;
+        const source = typeof args.source === 'string' && args.source.trim() ? args.source.trim() : undefined;
+        const externalEventId =
+          typeof args.external_event_id === 'string' && args.external_event_id.trim()
+            ? args.external_event_id.trim()
+            : undefined;
+        const ownerId = typeof args.owner_id === 'string' && args.owner_id.trim() ? args.owner_id.trim() : undefined;
+        const aiModeRaw = typeof args.ai_mode === 'string' ? args.ai_mode.trim().toLowerCase() : '';
+        const aiMode: AiTestMode =
+          aiModeRaw === 'force' || aiModeRaw === 'auto' || aiModeRaw === 'off' ? (aiModeRaw as AiTestMode) : 'auto';
+
+        if (aiMode === 'force' && isAiRuntimeAvailable(env, settings)) {
+          const rateErr = await enforceMcpAiRateLimit(env.DB, clientIp);
+          if (rateErr) return { result: rateErr };
+        }
+
+        const payloadObj: Record<string, unknown> = hasPayloadObj
+          ? { ...(args.payload as Record<string, unknown>) }
+          : {
+              message: text,
+              ...(sender ? { sender } : {}),
+              ...(subject ? { title: subject, subject } : {}),
+              ...(source ? { source } : {}),
+              ...(externalEventId ? { event_id: externalEventId } : {}),
+            };
+
+        if (text && !ownerId && splitNotificationBatch(text).length > 1) {
+          const batchOutcome = await ingestWebhookJson({
+            db: env.DB,
+            env,
+            rawBody: JSON.stringify(payloadObj),
+            body: payloadObj,
+            waitUntil,
+          });
+          return { result: toolOk(batchOutcome) };
+        }
+
+        const outcome = await ingestUniversalPayload({
+          db: env.DB,
+          env,
+          rawBody: JSON.stringify(payloadObj),
+          payload: payloadObj,
+          source,
+          sender,
+          subject,
+          externalEventId,
+          ownerId,
+          aiMode,
+          waitUntil,
+        });
+        return { result: toolOk(outcome) };
       }
 
       case 'verify_transfer_receipt': {
+        const rateErr = await enforceMcpAiRateLimit(env.DB, clientIp);
+        if (rateErr) return { result: rateErr };
         try {
           const result = await verifyTransferReceiptImage({
             db: env.DB,
@@ -2512,6 +2804,446 @@ async function executeMcpTool(
         };
       }
 
+      case 'get_regex_and_ai_config': {
+        const ownerId = sanitizeOwnerId(typeof args.owner_id === 'string' ? args.owner_id : 'default');
+        const cfg = await getUniversalParserConfig(env.DB);
+        const aiStatus = buildParserAiStatus(env, settings);
+
+        const out: Record<string, unknown> = {
+          owner_id: ownerId,
+          parser_config: filterConfigForOwner(cfg, ownerId),
+          presets: UNIVERSAL_PARSER_PRESETS,
+          ai_status: aiStatus,
+        };
+
+        if (typeof args.validate_pattern === 'string' && args.validate_pattern.trim()) {
+          out.regex_validation = validateSafeRegex(args.validate_pattern);
+        }
+        if (typeof args.template_pattern === 'string' && args.template_pattern.trim()) {
+          out.template_compilation = compileTemplateToRegex(args.template_pattern);
+        }
+        if (typeof args.sample_text === 'string' && args.sample_text.trim()) {
+          out.ai_prompts = {
+            rule_generator: buildAiRuleGeneratorPrompt({
+              sampleText: args.sample_text,
+              source: typeof args.sample_source === 'string' ? args.sample_source : 'ios_shortcut',
+              sender: typeof args.sample_sender === 'string' ? args.sample_sender : undefined,
+            }),
+          };
+        }
+        return { result: toolOk(out) };
+      }
+
+      case 'manage_regex_rules': {
+        const action = typeof args.action === 'string' ? args.action.trim() : '';
+        const ownerId = sanitizeOwnerId(typeof args.owner_id === 'string' ? args.owner_id : 'default');
+        const cfg = await getUniversalParserConfig(env.DB);
+        const nowIso = new Date().toISOString();
+
+        if (action === 'set_builtin_fallback') {
+          if (ownerId !== 'default') {
+            return {
+              result: toolErr('Chỉ owner_id="default" mới được phép thay đổi cấu hình builtin_fallback_enabled toàn cục'),
+            };
+          }
+          if (typeof args.builtin_fallback_enabled !== 'boolean') {
+            return { result: toolErr('Cần truyền builtin_fallback_enabled (boolean)') };
+          }
+          const saved = await saveUniversalParserConfig(env.DB, {
+            ...cfg,
+            builtin_fallback_enabled: args.builtin_fallback_enabled,
+          });
+          return {
+            result: toolOk({
+              action,
+              builtin_fallback_enabled: saved.builtin_fallback_enabled,
+            }),
+          };
+        }
+
+        if (action === 'create') {
+          const rawRule = args.rule && typeof args.rule === 'object' && !Array.isArray(args.rule)
+            ? (args.rule as Record<string, unknown>)
+            : null;
+          if (!rawRule) return { result: toolErr('Tạo quy tắc cần truyền object rule') };
+          const ownerCount = cfg.rules.filter((r) => sanitizeOwnerId(r.owner_id) === ownerId).length;
+          if (ownerCount >= 100) {
+            return { result: toolErr('Đã đạt tối đa 100 quy tắc cho mỗi người dùng') };
+          }
+          const res = sanitizeUniversalParserRuleInput(rawRule, undefined, ownerId, nowIso);
+          if (res.error || !res.rule) {
+            return { result: toolErr(res.error || 'Quy tắc không hợp lệ') };
+          }
+          if (cfg.rules.some((r) => sanitizeOwnerId(r.owner_id) === ownerId && r.id === res.rule!.id)) {
+            return { result: toolErr('ID quy tắc đã tồn tại') };
+          }
+          let createdRule = res.rule;
+          if (cfg.rules.some((r) => r.id === createdRule.id)) {
+            createdRule = {
+              ...createdRule,
+              id: `upr_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`,
+            };
+          }
+          await saveUniversalParserConfig(env.DB, { ...cfg, rules: [...cfg.rules, createdRule] });
+          return { result: toolOk({ action, rule: createdRule }) };
+        }
+
+        if (action === 'update') {
+          const ruleId = typeof args.rule_id === 'string' ? args.rule_id.trim() : '';
+          const rawRule = args.rule && typeof args.rule === 'object' && !Array.isArray(args.rule)
+            ? (args.rule as Record<string, unknown>)
+            : null;
+          if (!ruleId || !rawRule) return { result: toolErr('Cập nhật quy tắc cần rule_id và rule') };
+          const idx = cfg.rules.findIndex((r) => r.id === ruleId && sanitizeOwnerId(r.owner_id) === ownerId);
+          if (idx < 0) return { result: toolErr(`Không tìm thấy quy tắc "${ruleId}"`) };
+          const res = sanitizeUniversalParserRuleInput(rawRule, cfg.rules[idx], ownerId, nowIso);
+          if (res.error || !res.rule) {
+            return { result: toolErr(res.error || 'Quy tắc không hợp lệ') };
+          }
+          const nextRules = [...cfg.rules];
+          nextRules[idx] = res.rule;
+          await saveUniversalParserConfig(env.DB, { ...cfg, rules: nextRules });
+          return { result: toolOk({ action, rule: res.rule }) };
+        }
+
+        if (action === 'toggle') {
+          const ruleId = typeof args.rule_id === 'string' ? args.rule_id.trim() : '';
+          if (!ruleId) return { result: toolErr('Cần truyền rule_id') };
+          const idx = cfg.rules.findIndex((r) => r.id === ruleId && sanitizeOwnerId(r.owner_id) === ownerId);
+          if (idx < 0) return { result: toolErr(`Không tìm thấy quy tắc "${ruleId}"`) };
+          const updated: UniversalParserRule = {
+            ...cfg.rules[idx],
+            enabled: typeof args.enabled === 'boolean' ? args.enabled : !cfg.rules[idx].enabled,
+            updated_at: nowIso,
+          };
+          const nextRules = [...cfg.rules];
+          nextRules[idx] = updated;
+          await saveUniversalParserConfig(env.DB, { ...cfg, rules: nextRules });
+          return { result: toolOk({ action, rule: updated }) };
+        }
+
+        if (action === 'delete') {
+          const ruleId = typeof args.rule_id === 'string' ? args.rule_id.trim() : '';
+          if (!ruleId) return { result: toolErr('Cần truyền rule_id muốn xoá') };
+          const nextRules = cfg.rules.filter((r) => !(r.id === ruleId && sanitizeOwnerId(r.owner_id) === ownerId));
+          if (nextRules.length === cfg.rules.length) {
+            return { result: toolErr(`Không tìm thấy quy tắc "${ruleId}"`) };
+          }
+          await saveUniversalParserConfig(env.DB, { ...cfg, rules: nextRules });
+          return { result: toolOk({ action, deleted_rule_id: ruleId }) };
+        }
+
+        if (action === 'restore_version') {
+          const ruleId = typeof args.rule_id === 'string' ? args.rule_id.trim() : '';
+          const targetVer = Number(args.version);
+          if (!ruleId || !Number.isFinite(targetVer)) {
+            return { result: toolErr('Khôi phục phiên bản cần rule_id và version') };
+          }
+          const idx = cfg.rules.findIndex((r) => r.id === ruleId && sanitizeOwnerId(r.owner_id) === ownerId);
+          if (idx < 0) return { result: toolErr(`Không tìm thấy quy tắc "${ruleId}"`) };
+          const existing = cfg.rules[idx];
+          const snap = existing.previous_versions.find((v) => v.version === targetVer);
+          if (!snap) return { result: toolErr(`Không tìm thấy phiên bản v${targetVer}`) };
+          const currentSnapshot: UniversalParserRuleVersion = {
+            version: existing.version,
+            updated_at: nowIso,
+            name: existing.name,
+            mode: existing.mode,
+            regex_pattern: existing.regex_pattern,
+            template_pattern: existing.template_pattern,
+            builder_fields: existing.builder_fields,
+            field_mappings: existing.field_mappings,
+            sources: existing.sources,
+            sender_filter: existing.sender_filter,
+            include_keywords: existing.include_keywords,
+            exclude_keywords: existing.exclude_keywords,
+            direction_mode: existing.direction_mode,
+            currency: existing.currency,
+            bank_code: existing.bank_code,
+            bank_name: existing.bank_name,
+            priority: existing.priority,
+            case_insensitive: existing.case_insensitive,
+            required_fields: existing.required_fields,
+          };
+          const restored: UniversalParserRule = {
+            ...existing,
+            version: existing.version + 1,
+            updated_at: nowIso,
+            name: snap.name,
+            mode: snap.mode,
+            regex_pattern: snap.regex_pattern,
+            template_pattern: snap.template_pattern,
+            builder_fields: snap.builder_fields,
+            field_mappings: snap.field_mappings,
+            sources: snap.sources,
+            sender_filter: snap.sender_filter,
+            include_keywords: snap.include_keywords,
+            exclude_keywords: snap.exclude_keywords,
+            direction_mode: snap.direction_mode,
+            currency: snap.currency,
+            bank_code: snap.bank_code,
+            bank_name: snap.bank_name,
+            priority: snap.priority,
+            case_insensitive: snap.case_insensitive,
+            required_fields: snap.required_fields,
+            previous_versions: [currentSnapshot, ...existing.previous_versions].slice(0, MAX_PREVIOUS_RULE_VERSIONS),
+          };
+          const nextRules = [...cfg.rules];
+          nextRules[idx] = restored;
+          await saveUniversalParserConfig(env.DB, { ...cfg, rules: nextRules });
+          return { result: toolOk({ action, rule: restored }) };
+        }
+
+        if (action === 'save_sample') {
+          const rawSample = args.sample && typeof args.sample === 'object' && !Array.isArray(args.sample)
+            ? (args.sample as Record<string, unknown>)
+            : null;
+          const rawMsg = rawSample ? String(rawSample.raw_message ?? rawSample.rawMessage ?? '').trim() : '';
+          if (!rawSample || !rawMsg) {
+            return { result: toolErr('Lưu mẫu cần sample.raw_message không trống') };
+          }
+          const ownerCount = cfg.saved_samples.filter((s) => sanitizeOwnerId(s.owner_id) === ownerId).length;
+          if (ownerCount >= 100) {
+            return { result: toolErr('Đã đạt tối đa 100 mẫu kiểm thử cho mỗi người dùng') };
+          }
+          const rawExp = rawSample.expected_amount ?? rawSample.expectedAmount;
+          const expAmt = rawExp !== null && rawExp !== undefined && Number.isFinite(Number(rawExp)) && Number(rawExp) >= 0
+            ? Number(rawExp)
+            : null;
+          const sample: UniversalParserSample = {
+            id: `ups_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`,
+            owner_id: ownerId,
+            name: String(rawSample.name || 'Mẫu MCP').trim().slice(0, 100) || 'Mẫu MCP',
+            source: sanitizeSourceName(typeof rawSample.source === 'string' ? rawSample.source : 'ios_shortcut'),
+            sender: String(rawSample.sender || '').trim().slice(0, 100),
+            rawMessage: rawMsg.slice(0, 4096),
+            expectedAmount: expAmt,
+            created_at: nowIso,
+          };
+          await saveUniversalParserConfig(env.DB, { ...cfg, saved_samples: [sample, ...cfg.saved_samples] });
+          return { result: toolOk({ action, sample }) };
+        }
+
+        if (action === 'delete_sample') {
+          const sampleId = typeof args.sample_id === 'string' ? args.sample_id.trim() : '';
+          if (!sampleId) return { result: toolErr('Cần truyền sample_id muốn xoá') };
+          const nextSamples = cfg.saved_samples.filter(
+            (s) => !(s.id === sampleId && sanitizeOwnerId(s.owner_id) === ownerId),
+          );
+          if (nextSamples.length === cfg.saved_samples.length) {
+            return { result: toolErr(`Không tìm thấy mẫu "${sampleId}"`) };
+          }
+          await saveUniversalParserConfig(env.DB, { ...cfg, saved_samples: nextSamples });
+          return { result: toolOk({ action, deleted_sample_id: sampleId }) };
+        }
+
+        if (action === 'import_ai_payload') {
+          const replyText = typeof args.ai_reply_text === 'string' ? args.ai_reply_text.trim() : '';
+          if (!replyText) return { result: toolErr('Cần truyền ai_reply_text từ phản hồi của AI') };
+          const parsed = parseAiGeneratedParserPayload(replyText, ownerId, nowIso);
+          if (!parsed.ok || parsed.rules.length === 0) {
+            return { result: toolErr(parsed.error || 'Không tìm thấy quy tắc hợp lệ trong phản hồi AI') };
+          }
+          const ownerCount = cfg.rules.filter((r) => sanitizeOwnerId(r.owner_id) === ownerId).length;
+          if (ownerCount + parsed.rules.length > 100) {
+            return { result: toolErr('Số quy tắc sau khi nhập vượt quá giới hạn 100 quy tắc/người dùng') };
+          }
+          const usedIds = new Set(cfg.rules.map((r) => r.id));
+          const createdRules: UniversalParserRule[] = parsed.rules.map((r) => {
+            let nextRule = r;
+            if (usedIds.has(nextRule.id)) {
+              nextRule = {
+                ...nextRule,
+                id: `upr_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`,
+              };
+            }
+            usedIds.add(nextRule.id);
+            return nextRule;
+          });
+          await saveUniversalParserConfig(env.DB, { ...cfg, rules: [...cfg.rules, ...createdRules] });
+          return {
+            result: toolOk({
+              action,
+              imported_count: createdRules.length,
+              rules: createdRules,
+            }),
+          };
+        }
+
+        return {
+          result: toolErr(
+            'action phải là create, update, toggle, delete, restore_version, set_builtin_fallback, save_sample, delete_sample hoặc import_ai_payload',
+          ),
+        };
+      }
+
+      case 'manage_workers_ai': {
+        const action = typeof args.action === 'string' ? args.action.trim() : '';
+
+        if (action === 'list_models') {
+          const out: Record<string, unknown> = {
+            action,
+            ai_status: buildParserAiStatus(env, settings),
+            workers_ai_models: [...RECOMMENDED_WORKERS_AI_MODELS],
+          };
+          const targetBaseUrl = (
+            typeof args.base_url === 'string' ? args.base_url : settings.ai_custom_base_url
+          ).trim();
+          if (targetBaseUrl) {
+            const rateErr = await enforceMcpAiRateLimit(env.DB, clientIp);
+            if (rateErr) return { result: rateErr };
+            resolveOpenAiEndpoints(targetBaseUrl, allowLocal);
+            const keyRes = resolveSubmittedAiApiKey({
+              storedBaseUrl: settings.ai_custom_base_url,
+              storedApiKey: settings.ai_custom_api_key,
+              targetBaseUrl,
+              submittedApiKey: typeof args.api_key === 'string' ? args.api_key : undefined,
+              allowLocal,
+            });
+            const remote = await fetchOpenAiCompatibleModels({
+              baseUrl: targetBaseUrl,
+              apiKey: keyRes.apiKey,
+              allowLocal,
+            });
+            out.openai_compatible_models = remote.models;
+            out.models_url = remote.modelsUrl;
+          }
+          return { result: toolOk(out) };
+        }
+
+        if (action === 'configure') {
+          const patch: Partial<AppSettings> = {};
+          if (args.ai_fallback_enabled !== undefined) patch.ai_fallback_enabled = Boolean(args.ai_fallback_enabled);
+          if (args.ai_provider !== undefined) {
+            if (args.ai_provider !== 'workers_ai' && args.ai_provider !== 'openai_compatible') {
+              return { result: toolErr('ai_provider phải là workers_ai hoặc openai_compatible') };
+            }
+            patch.ai_provider = args.ai_provider;
+          }
+          if (args.ai_model !== undefined) patch.ai_model = String(args.ai_model).trim().slice(0, 160);
+          if (args.ai_custom_text_model !== undefined) {
+            patch.ai_custom_text_model = String(args.ai_custom_text_model).trim().slice(0, 160);
+          }
+          if (args.ai_custom_vision_model !== undefined) {
+            patch.ai_custom_vision_model = String(args.ai_custom_vision_model).trim().slice(0, 160);
+          }
+          if (args.ai_workers_fallback !== undefined) {
+            patch.ai_workers_fallback = Boolean(args.ai_workers_fallback);
+          }
+          const targetBaseUrl =
+            args.ai_custom_base_url !== undefined
+              ? String(args.ai_custom_base_url).trim().slice(0, 400)
+              : settings.ai_custom_base_url;
+          if (args.ai_custom_base_url !== undefined) {
+            if (targetBaseUrl) resolveOpenAiEndpoints(targetBaseUrl, allowLocal);
+            patch.ai_custom_base_url = targetBaseUrl;
+          }
+          if (args.ai_custom_api_key !== undefined || args.ai_custom_base_url !== undefined) {
+            const keyRes = resolveSubmittedAiApiKey({
+              storedBaseUrl: settings.ai_custom_base_url,
+              storedApiKey: settings.ai_custom_api_key,
+              targetBaseUrl,
+              submittedApiKey: typeof args.ai_custom_api_key === 'string' ? args.ai_custom_api_key : undefined,
+              allowLocal,
+            });
+            if (keyRes.shouldUpdate) {
+              patch.ai_custom_api_key = keyRes.apiKey;
+            }
+          }
+          const updated = await updateSettings(env.DB, patch, env);
+          return { result: toolOk(toPublicMcpSettings(updated, effectiveAllowWrite)) };
+        }
+
+        if (action === 'test_classify') {
+          const text = typeof args.text === 'string' && args.text.trim()
+            ? args.text.trim()
+            : typeof args.sample_text === 'string'
+              ? args.sample_text.trim()
+              : '';
+          if (!text) return { result: toolErr('test_classify cần truyền text hoặc sample_text') };
+          const rateErr = await enforceMcpAiRateLimit(env.DB, clientIp);
+          if (rateErr) return { result: rateErr };
+          const evalRes = await evaluateNotificationPipeline({
+            db: env.DB,
+            env,
+            payload: text,
+            source: typeof args.source === 'string' ? args.source : 'ios_shortcut',
+            sender: typeof args.sender === 'string' ? args.sender : undefined,
+            subject: typeof args.subject === 'string' ? args.subject : undefined,
+            ownerId: typeof args.owner_id === 'string' ? args.owner_id : 'default',
+            aiMode: 'force',
+            settings,
+          });
+          return {
+            result: toolOk({
+              action,
+              used_ai: evalRes.aiMeta.usedAi,
+              provider: evalRes.aiMeta.providerUsed,
+              model: evalRes.aiMeta.modelUsed,
+              ai_reason: evalRes.aiMeta.aiReason,
+              ai_error: evalRes.aiMeta.aiError,
+              parsed: evalRes.finalParsed,
+              normalized: evalRes.finalNormalized,
+              stages: evalRes.stages,
+              ai_prompts: evalRes.aiPrompts,
+            }),
+          };
+        }
+
+        if (action === 'generate_regex_rule') {
+          const sampleText =
+            typeof args.sample_text === 'string' && args.sample_text.trim()
+              ? args.sample_text.trim()
+              : typeof args.text === 'string'
+                ? args.text.trim()
+                : '';
+          if (!sampleText) return { result: toolErr('generate_regex_rule cần truyền sample_text') };
+          const rateErr = await enforceMcpAiRateLimit(env.DB, clientIp);
+          if (rateErr) return { result: rateErr };
+          const ownerId = sanitizeOwnerId(typeof args.owner_id === 'string' ? args.owner_id : 'default');
+          const gen = await generateRegexRuleWithWorkersAi({
+            ai: env.AI,
+            settings,
+            allowLocal,
+            sampleText,
+            source: typeof args.source === 'string' ? args.source : 'ios_shortcut',
+            sender: typeof args.sender === 'string' ? args.sender : undefined,
+            ownerId,
+          });
+          let saved = false;
+          if (args.save === true && gen.ok && gen.rules.length > 0) {
+            const cfg = await getUniversalParserConfig(env.DB);
+            const ownerCount = cfg.rules.filter((r) => sanitizeOwnerId(r.owner_id) === ownerId).length;
+            if (ownerCount + gen.rules.length > 100) {
+              return { result: toolErr('Số quy tắc sau khi lưu vượt quá giới hạn 100 quy tắc/người dùng') };
+            }
+            const usedIds = new Set(cfg.rules.map((r) => r.id));
+            const nextAdded = gen.rules.map((r) => {
+              let item = r;
+              if (usedIds.has(item.id)) {
+                item = {
+                  ...item,
+                  id: `upr_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`,
+                };
+              }
+              usedIds.add(item.id);
+              return item;
+            });
+            await saveUniversalParserConfig(env.DB, { ...cfg, rules: [...cfg.rules, ...nextAdded] });
+            saved = true;
+          }
+          return {
+            result: toolOk({
+              action,
+              ...gen,
+              saved,
+            }),
+          };
+        }
+
+        return { result: toolErr('action phải là configure, test_classify, generate_regex_rule hoặc list_models') };
+      }
+
       default:
         return { unknownTool: true as const };
     }
@@ -2569,6 +3301,19 @@ async function readMcpResource(uri: string, env: Env, settings: AppSettings, eff
         null,
         2,
       );
+    case 'pay://parser/rules': {
+      const cfg = await getUniversalParserConfig(env.DB);
+      return JSON.stringify(
+        {
+          owner_id: 'default',
+          parser_config: filterConfigForOwner(cfg, 'default'),
+          presets: UNIVERSAL_PARSER_PRESETS,
+          ai_status: buildParserAiStatus(env, settings),
+        },
+        null,
+        2,
+      );
+    }
     default:
       return null;
   }
@@ -2653,6 +3398,23 @@ function buildMcpPrompt(name: string, args: Record<string, unknown>) {
         ],
       };
     }
+    case 'tao-regex-thong-bao-iphone': {
+      const sampleText = String(args.sample_text || '');
+      const sender = typeof args.sender === 'string' && args.sender.trim() ? args.sender.trim() : '';
+      const source = typeof args.source === 'string' && args.source.trim() ? args.source.trim() : 'ios_shortcut';
+      return {
+        description: 'Kiểm thử luồng 5 bước iPhone (Regex Engine + Workers AI) và tạo quy tắc mới',
+        messages: [
+          {
+            role: 'user',
+            content: {
+              type: 'text',
+              text: `Hãy phân tích mẫu thông báo iPhone sau qua Pay Personal MCP theo 4 bước:\n1. Gọi parse_bank_message với source="${source}"${sender ? `, sender="${sender}"` : ''}, ai_mode="force" và text=${JSON.stringify(sampleText)} để xem kết quả Tiền xử lý -> Regex Engine -> Workers AI -> Kiểm tra trùng (reference_code).\n2. Đọc pay://parser/rules hoặc gọi get_regex_and_ai_config để xem quy tắc hiện có và trạng thái Workers AI.\n3. Nếu Regex chưa khớp chuẩn, gọi manage_workers_ai (action="generate_regex_rule", sample_text=..., source="${source}"${sender ? `, sender="${sender}"` : ''}, save=false) hoặc tự viết Regex tuyến tính an toàn ReDoS rồi kiểm thử lại qua parse_bank_message với draft_rule.\n4. Khi đã khớp chính xác số tiền, ngân hàng, mã đơn và mã tham chiếu, lưu quy tắc bằng manage_regex_rules (action="create") hoặc generate_regex_rule (save=true) và lưu mẫu test hồi quy (action="save_sample").`,
+            },
+          },
+        ],
+      };
+    }
     default:
       return null;
   }
@@ -2666,6 +3428,7 @@ async function dispatchSingleRpc(
   effectiveAllowWrite: boolean,
   negotiatedVersion: string,
   waitUntil?: (p: Promise<unknown>) => void,
+  clientIp = 'local',
 ): Promise<{ response: Record<string, unknown> | null; negotiated?: string }> {
   const hasId = req.id !== undefined;
   const id = hasId ? (req.id as string | number | null) : null;
@@ -2737,6 +3500,7 @@ async function dispatchSingleRpc(
         settings,
         effectiveAllowWrite,
         waitUntil,
+        clientIp,
       );
       if ('unknownTool' in outcome) {
         return { response: rpcErr(id, -32602, `Unknown tool: ${toolName}`) };
@@ -2957,6 +3721,7 @@ export async function handleMcpRequest(
   if (!caller.ok) {
     return caller.response;
   }
+  const clientIp = request.headers.get('cf-connecting-ip')?.trim() || 'local';
   const { settings, isOauthToken, tokenAllowsWrite } = caller;
   const effectiveAllowWrite = settings.mcp_allow_write && (isOauthToken ? tokenAllowsWrite : true);
 
@@ -3017,6 +3782,7 @@ export async function handleMcpRequest(
         itemAllowWrite,
         negotiatedVersion,
         waitUntil,
+        clientIp,
       );
       if (out.negotiated) negotiatedVersion = out.negotiated;
       if (out.response) responses.push(out.response);
@@ -3051,6 +3817,7 @@ export async function handleMcpRequest(
     effectiveAllowWrite,
     negotiatedVersion,
     waitUntil,
+    clientIp,
   );
   if (out.negotiated) negotiatedVersion = out.negotiated;
 

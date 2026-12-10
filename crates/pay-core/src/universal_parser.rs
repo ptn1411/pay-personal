@@ -27,6 +27,7 @@ pub struct AdaptedSourceEnvelope {
     pub subject: String,
     pub raw_message: String,
     pub normalized_text: String,
+    pub stripped_ios_noise: bool,
     pub html: String,
     pub external_event_id: String,
     pub occurred_at_hint: Option<String>,
@@ -55,6 +56,37 @@ pub fn sanitize_owner_id(raw: Option<&str>) -> String {
     }
 }
 
+fn is_generic_ios_device_title(raw: &str) -> bool {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?i)^(?:i\s*phone|ios(?:\s+shortcut)?|ph[ií]m\s+t[aắ]t|shortcuts?)$").unwrap()
+    })
+    .is_match(raw.trim())
+}
+
+pub fn strip_ios_notification_artifacts(raw: &str) -> String {
+    if raw.is_empty() {
+        return String::new();
+    }
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{2069}'
+            | '\u{FEFF}' => {}
+            '\u{00A0}' | '\u{202F}' => out.push(' '),
+            '\u{2018}' | '\u{2019}' => out.push('\''),
+            '\u{201C}' | '\u{201D}' => out.push('"'),
+            _ => out.push(ch),
+        }
+    }
+    // Normalize Unicode en-dash / em-dash used around numbers (e.g., "— 50,000" -> "- 50,000")
+    static DASH_RE: OnceLock<Regex> = OnceLock::new();
+    let dash_re = DASH_RE.get_or_init(|| Regex::new(r"(\d|\s)[\u{2013}\u{2014}](\s*\d)").unwrap());
+    dash_re.replace_all(&out, "$1-$2").into_owned()
+}
+
 pub fn sanitize_source_name(raw: Option<&str>) -> String {
     let raw_s = raw.unwrap_or("").trim().to_ascii_lowercase();
     let mut mapped = String::with_capacity(raw_s.len());
@@ -76,10 +108,22 @@ pub fn sanitize_source_name(raw: Option<&str>) -> String {
         return "webhook".to_string();
     }
     match mapped.as_str() {
-        "android" | "macrodroid" | "iphone" | "ios" => "android_notification".to_string(),
+        "iphone" | "ios" | "ios_shortcut" | "iphone_shortcut" | "shortcuts" => {
+            "ios_shortcut".to_string()
+        }
+        "android" | "macrodroid" => "android_notification".to_string(),
         "mail" | "gmail" => "email".to_string(),
         "tg" => "telegram".to_string(),
         other => other.chars().take(40).collect(),
+    }
+}
+
+pub fn sanitize_rule_source_pattern(raw: Option<&str>) -> String {
+    let trimmed = raw.unwrap_or("").trim().to_ascii_lowercase();
+    if trimmed == "*" || trimmed == "all" {
+        "*".to_string()
+    } else {
+        sanitize_source_name(raw)
     }
 }
 
@@ -147,9 +191,75 @@ pub fn validate_safe_regex(raw_pattern: &str) -> SafeRegexCheckResult {
     let bytes = pattern.as_bytes();
     let mut frames: Vec<(bool, bool)> = vec![(false, false)];
     let mut in_class = false;
+    let mut class_start = 0usize;
     let mut just_opened_group = false;
     let mut i = 0usize;
     let mut wildcard_runs = 0usize;
+    let mut variable_quant_count = 0usize;
+    let mut last_atom_broad = false;
+    let mut last_atom_whitespace = false;
+    let mut prev_atom_var_quant = false;
+    let mut consecutive_var_quant_atoms = 0usize;
+
+    let is_dual_complement_class = |inner: &str| -> bool {
+        (inner.contains(r"\s") && inner.contains(r"\S"))
+            || (inner.contains(r"\d") && inner.contains(r"\D"))
+            || (inner.contains(r"\w") && inner.contains(r"\W"))
+    };
+
+    let begin_atom = |is_broad: bool,
+                      is_ws: bool,
+                      prev_vq: &mut bool,
+                      consec_vq: &mut usize,
+                      atom_broad: &mut bool,
+                      atom_ws: &mut bool| {
+        if !*prev_vq {
+            *consec_vq = 0;
+        }
+        *prev_vq = false;
+        *atom_broad = is_broad;
+        *atom_ws = is_ws;
+    };
+
+    let record_variable_quant = |is_plus: bool,
+                                 is_wide_range: bool,
+                                 var_count: &mut usize,
+                                 w_runs: &mut usize,
+                                 atom_broad: &mut bool,
+                                 atom_ws: &mut bool,
+                                 prev_vq: &mut bool,
+                                 consec_vq: &mut usize|
+     -> Option<String> {
+        *var_count += 1;
+        if *var_count > 32 {
+            return Some("Regex chứa quá nhiều quantifier biến thiên (tối đa 32)".to_string());
+        }
+        if *atom_broad && is_wide_range {
+            *w_runs += 1;
+            if *w_runs > 4 {
+                return Some(
+                    "Quá nhiều wildcard rộng (.*, .+, [^...]+, [\\s\\S]+) trong cùng một Regex (nguy cơ ReDoS)"
+                        .to_string(),
+                );
+            }
+        }
+        if *atom_ws && is_plus {
+            *consec_vq = 0;
+            *prev_vq = false;
+        } else {
+            *consec_vq += 1;
+            *prev_vq = true;
+            if *consec_vq >= 3 {
+                return Some(
+                    "Phát hiện chuỗi 3+ quantifier biến thiên liên tiếp không có ký tự phân cách (nguy cơ ReDoS đa thức)"
+                        .to_string(),
+                );
+            }
+        }
+        *atom_broad = false;
+        *atom_ws = false;
+        None
+    };
 
     while i < bytes.len() {
         let ch = bytes[i];
@@ -162,13 +272,27 @@ pub fn validate_safe_regex(raw_pattern: &str) -> SafeRegexCheckResult {
                     error: Some("Ký tự escape \\ ở cuối Regex không hợp lệ".to_string()),
                 };
             }
+            if !in_class {
+                begin_atom(
+                    false,
+                    bytes[i + 1] == b's',
+                    &mut prev_atom_var_quant,
+                    &mut consecutive_var_quant_atoms,
+                    &mut last_atom_broad,
+                    &mut last_atom_whitespace,
+                );
+            }
             let step = pattern[i + 1..].chars().next().map_or(1, char::len_utf8);
             i += 1 + step;
             continue;
         }
         if in_class {
             if ch == b']' {
+                let inner_class = &pattern[class_start + 1..i];
+                let broad = inner_class.starts_with('^') || is_dual_complement_class(inner_class);
                 in_class = false;
+                last_atom_broad = broad;
+                last_atom_whitespace = false;
             }
             let step = pattern[i..].chars().next().map_or(1, char::len_utf8);
             i += step;
@@ -177,30 +301,42 @@ pub fn validate_safe_regex(raw_pattern: &str) -> SafeRegexCheckResult {
         let was_open_group = just_opened_group;
         just_opened_group = false;
         if ch == b'[' {
+            begin_atom(
+                false,
+                false,
+                &mut prev_atom_var_quant,
+                &mut consecutive_var_quant_atoms,
+                &mut last_atom_broad,
+                &mut last_atom_whitespace,
+            );
             in_class = true;
+            class_start = i;
             i += 1;
             continue;
         }
-        if ch == b'.' && matches!(bytes.get(i + 1), Some(b'*' | b'+')) {
-            wildcard_runs += 1;
-            if wildcard_runs > 4 {
-                return SafeRegexCheckResult {
-                    safe: false,
-                    normalized_pattern: String::new(),
-                    error: Some(
-                        "Quá nhiều .* hoặc .+ không giới hạn trong cùng một Regex (nguy cơ ReDoS)"
-                            .to_string(),
-                    ),
-                };
-            }
-        }
         if ch == b'(' {
+            begin_atom(
+                false,
+                false,
+                &mut prev_atom_var_quant,
+                &mut consecutive_var_quant_atoms,
+                &mut last_atom_broad,
+                &mut last_atom_whitespace,
+            );
             frames.push((false, false));
             just_opened_group = true;
             i += 1;
             continue;
         }
         if ch == b'|' {
+            begin_atom(
+                false,
+                false,
+                &mut prev_atom_var_quant,
+                &mut consecutive_var_quant_atoms,
+                &mut last_atom_broad,
+                &mut last_atom_whitespace,
+            );
             if let Some(last) = frames.last_mut() {
                 last.1 = true;
             }
@@ -220,6 +356,8 @@ pub fn validate_safe_regex(raw_pattern: &str) -> SafeRegexCheckResult {
                     last.0 = true;
                 }
             }
+            last_atom_broad = false;
+            last_atom_whitespace = false;
             i += 1;
             continue;
         }
@@ -231,6 +369,14 @@ pub fn validate_safe_regex(raw_pattern: &str) -> SafeRegexCheckResult {
                     error: Some("Dấu ngoặc đóng ) không khớp trong Regex".to_string()),
                 };
             }
+            begin_atom(
+                false,
+                false,
+                &mut prev_atom_var_quant,
+                &mut consecutive_var_quant_atoms,
+                &mut last_atom_broad,
+                &mut last_atom_whitespace,
+            );
             let (group_had_quant, group_had_alt) = frames.pop().unwrap_or((false, false));
             if let Some(last) = frames.last_mut() {
                 if group_had_quant {
@@ -268,6 +414,22 @@ pub fn validate_safe_regex(raw_pattern: &str) -> SafeRegexCheckResult {
                     safe: false,
                     normalized_pattern: String::new(),
                     error: Some("Phát hiện quantifier lặp liên tiếp không hợp lệ".to_string()),
+                };
+            }
+            if let Some(err) = record_variable_quant(
+                ch == b'+',
+                true,
+                &mut variable_quant_count,
+                &mut wildcard_runs,
+                &mut last_atom_broad,
+                &mut last_atom_whitespace,
+                &mut prev_atom_var_quant,
+                &mut consecutive_var_quant_atoms,
+            ) {
+                return SafeRegexCheckResult {
+                    safe: false,
+                    normalized_pattern: String::new(),
+                    error: Some(err),
                 };
             }
             if let Some(last) = frames.last_mut() {
@@ -322,15 +484,43 @@ pub fn validate_safe_regex(raw_pattern: &str) -> SafeRegexCheckResult {
                         };
                     }
                     if comma_idx.is_some() && max_rep != Some(min_rep) {
+                        let is_wide_range = max_rep.is_none_or(|mx| mx - min_rep > 40);
+                        if let Some(err) = record_variable_quant(
+                            min_rep >= 1,
+                            is_wide_range,
+                            &mut variable_quant_count,
+                            &mut wildcard_runs,
+                            &mut last_atom_broad,
+                            &mut last_atom_whitespace,
+                            &mut prev_atom_var_quant,
+                            &mut consecutive_var_quant_atoms,
+                        ) {
+                            return SafeRegexCheckResult {
+                                safe: false,
+                                normalized_pattern: String::new(),
+                                error: Some(err),
+                            };
+                        }
                         if let Some(last) = frames.last_mut() {
                             last.0 = true;
                         }
+                    } else {
+                        last_atom_broad = false;
+                        last_atom_whitespace = false;
                     }
                     i = close_idx + 1;
                     continue;
                 }
             }
         }
+        begin_atom(
+            ch == b'.',
+            false,
+            &mut prev_atom_var_quant,
+            &mut consecutive_var_quant_atoms,
+            &mut last_atom_broad,
+            &mut last_atom_whitespace,
+        );
         let step = pattern[i..].chars().next().map_or(1, char::len_utf8);
         i += step;
     }
@@ -540,7 +730,8 @@ pub fn normalize_notification_input(raw_message: &str, html: &str) -> String {
     } else {
         html_to_clean_text(html)
     };
-    let nfc = to_nfc(Some(&src))
+    let ios_cleaned = strip_ios_notification_artifacts(&src);
+    let nfc = to_nfc(Some(&ios_cleaned))
         .replace('\u{00a0}', " ")
         .replace("\r\n", "\n")
         .replace('\r', "\n");
@@ -560,9 +751,18 @@ pub fn adapt_input_source(
     explicit_source: Option<&str>,
     explicit_sender: Option<&str>,
 ) -> AdaptedSourceEnvelope {
+    adapt_input_source_full(raw_payload, explicit_source, explicit_sender, None)
+}
+
+pub fn adapt_input_source_full(
+    raw_payload: &Value,
+    explicit_source: Option<&str>,
+    explicit_sender: Option<&str>,
+    explicit_subject: Option<&str>,
+) -> AdaptedSourceEnvelope {
     let mut detected_source = explicit_source.map(|s| sanitize_source_name(Some(s))).unwrap_or_default();
     let mut sender = explicit_sender.unwrap_or("").trim().to_string();
-    let mut subject = String::new();
+    let mut subject = explicit_subject.unwrap_or("").trim().to_string();
     let mut html = String::new();
     let mut raw_message = String::new();
     let mut external_event_id = String::new();
@@ -671,7 +871,9 @@ pub fn adapt_input_source(
                         "Android".to_string()
                     };
                 }
-                subject = title.clone();
+                if subject.is_empty() {
+                    subject = title.clone();
+                }
                 raw_message = if !title.is_empty()
                     && !primary.is_empty()
                     && !primary.to_lowercase().starts_with(&title.to_lowercase())
@@ -694,7 +896,9 @@ pub fn adapt_input_source(
                     let s = value_str(obj, &["from", "sender"]);
                     sender = if s.is_empty() { "Email".to_string() } else { s };
                 }
-                subject = value_str(obj, &["subject"]);
+                if subject.is_empty() {
+                    subject = value_str(obj, &["subject"]);
+                }
                 html = value_str(obj, &["html"]);
                 raw_message = value_str(obj, &["rawMessage", "text", "body", "message"]);
                 if raw_message.is_empty() && !html.is_empty() {
@@ -702,13 +906,41 @@ pub fn adapt_input_source(
                 }
                 external_event_id = value_str(obj, &["message_id"]);
             } else {
+                let raw_title = value_str(obj, &["title"]).trim().to_string();
+                let raw_platform = value_str(obj, &["platform", "device"]).trim().to_ascii_lowercase();
+                let is_generic_ios = is_generic_ios_device_title(&raw_title);
+                let is_ios_payload = detected_source == "ios_shortcut"
+                    || is_generic_ios
+                    || raw_platform == "ios"
+                    || raw_platform == "iphone";
                 if detected_source.is_empty() {
-                    detected_source = "webhook".to_string();
+                    detected_source = if is_ios_payload {
+                        "ios_shortcut".to_string()
+                    } else {
+                        "webhook".to_string()
+                    };
                 }
                 if sender.is_empty() {
-                    sender = value_str(obj, &["sender", "from", "title", "bank"]);
+                    let explicit_obj_sender =
+                        value_str(obj, &["sender", "from", "bank", "appName", "app_name"]);
+                    sender = if !explicit_obj_sender.is_empty() {
+                        explicit_obj_sender
+                    } else if is_generic_ios {
+                        "iOS Shortcut".to_string()
+                    } else {
+                        raw_title.clone()
+                    };
                 }
-                subject = value_str(obj, &["subject", "title"]);
+                if subject.is_empty() {
+                    let sub_val = value_str(obj, &["subject"]);
+                    subject = if !sub_val.is_empty() {
+                        sub_val
+                    } else if is_generic_ios {
+                        String::new()
+                    } else {
+                        raw_title
+                    };
+                }
                 raw_message = value_str(
                     obj,
                     &["rawMessage", "message", "text", "body", "content", "description"],
@@ -776,6 +1008,18 @@ pub fn adapt_input_source(
     }
 
     let normalized_text = normalize_notification_input(&raw_message, &html);
+    let cleaned_html = if raw_message.trim().is_empty() {
+        html_to_clean_text(&html)
+    } else {
+        String::new()
+    };
+    let pre_strip_source = if raw_message.trim().is_empty() {
+        cleaned_html.as_str()
+    } else {
+        raw_message.as_str()
+    };
+    let stripped_ios_noise = strip_ios_notification_artifacts(pre_strip_source) != pre_strip_source;
+
     AdaptedSourceEnvelope {
         source: if detected_source.is_empty() {
             "webhook".to_string()
@@ -790,6 +1034,7 @@ pub fn adapt_input_source(
         subject,
         raw_message,
         normalized_text,
+        stripped_ios_noise,
         html,
         external_event_id,
         occurred_at_hint,
@@ -1120,13 +1365,14 @@ pub fn rule_matches_conditions(
     if !rule.enabled {
         return Err("disabled".to_string());
     }
-    if !rule.sources.is_empty()
-        && !rule
-            .sources
-            .iter()
-            .any(|s| sanitize_source_name(Some(s)) == envelope.source)
-    {
-        return Err(format!("source_mismatch:{}", envelope.source));
+    if !rule.sources.is_empty() && !rule.sources.iter().any(|s| s == "*") {
+        let matched_source = rule.sources.iter().any(|s| {
+            let norm = sanitize_rule_source_pattern(Some(s));
+            norm == "*" || norm == envelope.source
+        });
+        if !matched_source {
+            return Err(format!("source_mismatch:{}", envelope.source));
+        }
     }
     if !rule.sender_filter.trim().is_empty() {
         let sf = rule.sender_filter.trim().to_lowercase();
@@ -1618,7 +1864,7 @@ pub fn sanitize_universal_parser_rule_input(
             let mut seen = HashSet::new();
             arr.iter()
                 .filter_map(|v| v.as_str())
-                .map(|s| sanitize_source_name(Some(s)))
+                .map(|s| sanitize_rule_source_pattern(Some(s)))
                 .filter(|s| !s.is_empty() && seen.insert(s.clone()))
                 .collect()
         }
@@ -1927,3 +2173,204 @@ pub fn filter_config_for_owner(
 
 #[allow(dead_code)]
 fn _keep_sample_type(_: UniversalParserSample) {}
+
+pub fn build_ai_rule_generator_prompt(
+    sample_text: Option<&str>,
+    source: Option<&str>,
+    sender: Option<&str>,
+) -> String {
+    let source_clean = sanitize_source_name(Some(source.unwrap_or("android_notification")));
+    let sender_clean = sender.unwrap_or("").trim();
+    let sample_clean = sample_text.unwrap_or("").trim();
+    let sample_block = if sample_clean.is_empty() {
+        "[DÁN 1–3 THÔNG BÁO GIAO DỊCH MẪU CỦA BẠN VÀO ĐÂY]"
+    } else {
+        sample_clean
+    };
+    let sender_line = if sender_clean.is_empty() {
+        "- Người gửi / Ứng dụng / Bot (sender): (không cố định)".to_string()
+    } else {
+        format!("- Người gửi / Ứng dụng / Bot (sender): {sender_clean}")
+    };
+    let escaped_sender = sender_clean.replace('"', "\\\"");
+    let sender_json_line = if sender_clean.is_empty() {
+        "      \"sender_filter\": \"\",".to_string()
+    } else {
+        format!("      \"sender_filter\": \"{escaped_sender}\",")
+    };
+
+    [
+        "Bạn là chuyên gia phân tích thông báo ngân hàng & Regex tuyến tính cho hệ thống Pay Personal (Universal Notification Parser).",
+        "Hãy phân tích thông báo mẫu bên dưới và trả về ĐÚNG 1 khối JSON theo schema quy tắc để tôi dán trực tiếp vào trang Universal Parser và bấm Áp dụng ngay.",
+        "",
+        "1) Thông tin đầu vào:",
+        &format!("- Nguồn thông báo (source): {source_clean}"),
+        &sender_line,
+        "- Nội dung mẫu:",
+        "```text",
+        sample_block,
+        "```",
+        "",
+        "2) Ràng buộc kỹ thuật BẮT BUỘC (tương thích cả JavaScript RegExp & Rust regex-lite, chống ReDoS):",
+        "- KHÔNG dùng lookaround (`(?=...)`, `(?!...)`, `(?<=...)`, `(?<!...)`).",
+        "- KHÔNG dùng backreference (`\\1`, `\\k<...>`).",
+        "- KHÔNG dùng quantifier lồng nhau như `(a+)+`, tối đa 3 lần `.*` và độ dài `regex_pattern` <= 1024 ký tự.",
+        "- Với `mode: \"regex\"`, đặt tên Named Capture Groups chuẩn trong danh sách sau:",
+        "  `amount`, `currency`, `direction`, `transactionId`, `account`, `description`, `balance`, `occurredAt`, `senderName`, `orderId`.",
+        "- Hoặc dùng `mode: \"template\"` với biến `{amount}`, `{currency}`, `{direction}`, `{transactionId}`, `{account}`, `{balance}`, `{occurredAt}`, `{description}`, `{orderId}`, `{*}`.",
+        "- Giá trị `direction_mode`: `\"auto\"` (tự nhận diện dấu `+`/`-`), `\"in\"` (tiền vào), hoặc `\"out\"` (tiền ra).",
+        "",
+        "3) Định dạng JSON đầu ra (chỉ trả về 1 code block ```json ... ``` hợp lệ):",
+        "```json",
+        "{",
+        "  \"rules\": [",
+        "    {",
+        "      \"name\": \"Tên quy tắc ngắn gọn (VD: ACB Push Biến động)\",",
+        "      \"mode\": \"regex\",",
+        "      \"regex_pattern\": \"TK\\\\s*(?<account>\\\\d+)[^+-]*(?<amount>[+-]?\\\\s*[\\\\d.,]+)\",",
+        &format!("      \"sources\": [\"{source_clean}\"],"),
+        &sender_json_line,
+        "      \"include_keywords\": [],",
+        "      \"exclude_keywords\": [\"OTP\", \"quang cao\"],",
+        "      \"direction_mode\": \"auto\",",
+        "      \"currency\": \"VND\",",
+        "      \"bank_code\": \"\",",
+        "      \"bank_name\": \"\",",
+        "      \"priority\": 200,",
+        "      \"case_insensitive\": true,",
+        "      \"required_fields\": [\"amount\"]",
+        "    }",
+        "  ]",
+        "}",
+        "```",
+    ]
+    .join("\n")
+}
+
+fn try_extract_json_candidates(raw_text: &str) -> Vec<Value> {
+    let mut out = Vec::new();
+    let trimmed = raw_text.trim();
+    if trimmed.is_empty() {
+        return out;
+    }
+
+    static FENCE_RE: OnceLock<Regex> = OnceLock::new();
+    let fence_re =
+        FENCE_RE.get_or_init(|| Regex::new(r"(?is)```(?:json|jsonc)?\s*(.*?)\s*```").unwrap());
+    for caps in fence_re.captures_iter(trimmed) {
+        if let Some(m) = caps.get(1) {
+            if let Ok(v) = serde_json::from_str::<Value>(m.as_str().trim()) {
+                out.push(v);
+            }
+        }
+    }
+    if !out.is_empty() {
+        return out;
+    }
+
+    if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
+        out.push(v);
+        return out;
+    }
+
+    if let (Some(first_obj), Some(last_obj)) = (trimmed.find('{'), trimmed.rfind('}')) {
+        if last_obj > first_obj {
+            if let Ok(v) = serde_json::from_str::<Value>(&trimmed[first_obj..=last_obj]) {
+                out.push(v);
+                return out;
+            }
+        }
+    }
+
+    if let (Some(first_arr), Some(last_arr)) = (trimmed.find('['), trimmed.rfind(']')) {
+        if last_arr > first_arr {
+            if let Ok(v) = serde_json::from_str::<Value>(&trimmed[first_arr..=last_arr]) {
+                out.push(v);
+            }
+        }
+    }
+
+    out
+}
+
+pub fn parse_ai_generated_parser_payload(
+    raw_text: &str,
+    owner_id: &str,
+    now_iso: &str,
+) -> Result<Vec<UniversalParserRule>, String> {
+    let trimmed = raw_text.trim();
+    if trimmed.is_empty() {
+        return Err("Chưa có nội dung kết quả từ AI".to_string());
+    }
+
+    let mut raw_rule_objects: Vec<serde_json::Map<String, Value>> = Vec::new();
+    for cand in try_extract_json_candidates(trimmed) {
+        match cand {
+            Value::Array(arr) => {
+                for item in arr {
+                    if let Value::Object(map) = item {
+                        raw_rule_objects.push(map);
+                    }
+                }
+            }
+            Value::Object(obj) => {
+                if let Some(Value::Array(arr)) = obj.get("rules") {
+                    for item in arr {
+                        if let Value::Object(map) = item {
+                            raw_rule_objects.push(map.clone());
+                        }
+                    }
+                } else if let Some(Value::Object(rule_obj)) = obj.get("rule") {
+                    raw_rule_objects.push(rule_obj.clone());
+                } else if obj.get("regex_pattern").is_some_and(Value::is_string)
+                    || obj.get("template_pattern").is_some_and(Value::is_string)
+                    || obj.get("builder_fields").is_some_and(Value::is_array)
+                {
+                    raw_rule_objects.push(obj);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    static AMOUNT_GROUP_RE: OnceLock<Regex> = OnceLock::new();
+    let has_amount_grp = AMOUNT_GROUP_RE
+        .get_or_init(|| Regex::new(r"\(\?P?<amount>").unwrap())
+        .is_match(trimmed);
+    if raw_rule_objects.is_empty() && has_amount_grp {
+        let clean_pattern = trimmed.trim_matches('`').trim();
+        let mut fallback_map = serde_json::Map::new();
+        fallback_map.insert("name".into(), Value::String("Quy tắc từ AI".into()));
+        fallback_map.insert("mode".into(), Value::String("regex".into()));
+        fallback_map.insert(
+            "regex_pattern".into(),
+            Value::String(clean_pattern.to_string()),
+        );
+        fallback_map.insert("sources".into(), serde_json::json!(["*"]));
+        fallback_map.insert("required_fields".into(), serde_json::json!(["amount"]));
+        raw_rule_objects.push(fallback_map);
+    }
+
+    if raw_rule_objects.is_empty() {
+        return Err(
+            "Không tìm thấy JSON quy tắc hợp lệ (hoặc Regex chứa `(?<amount>...)`) trong phản hồi của AI."
+                .to_string(),
+        );
+    }
+
+    let mut sanitized = Vec::new();
+    for raw_rule in raw_rule_objects.iter().take(20) {
+        let rule_name = raw_rule
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or("(không tên)");
+        match sanitize_universal_parser_rule_input(raw_rule, None, owner_id, now_iso) {
+            Ok(rule) => sanitized.push(rule),
+            Err(err) => {
+                return Err(format!("Quy tắc \"{rule_name}\" không hợp lệ: {err}"));
+            }
+        }
+    }
+
+    Ok(sanitized)
+}

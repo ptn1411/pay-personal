@@ -1,7 +1,9 @@
-import { beforeEach, describe, expect, it } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 import worker from '../src/worker/index';
 import type { Env } from '../src/worker/env';
 import { createMemoryD1 } from './helpers/d1-sqlite';
+import { generateRegexRuleWithWorkersAi } from '../src/worker/ai-classifier';
+import { evaluateNotificationPipeline, ingestUniversalPayload } from '../src/worker/pipeline';
 import {
   adaptInputSource,
   buildAiRuleGeneratorPrompt,
@@ -682,5 +684,413 @@ describe('Universal Notification Parser HTTP API & Pipeline Integration', () => 
       expect(res.normalized.account).toBe('26420041');
       expect(res.order_id).toBe('AUTO8B3A8C4886');
     }
+  });
+
+  it('preprocesses iPhone/iOS Shortcut notifications, strips bidi/zero-width artifacts, and preserves wildcard * rules', () => {
+    const iosShortcutEnv = adaptInputSource({
+      title: 'Iphone',
+      message: 'TPBank\u200b: 10/12/26;14:00TK: xxxx4567890PS:\u202f+150.000VNDSD: 2.150.000VNDND: DH2026\u2066 thanh toan\u2069SO GD: 667ITC1260000099',
+    });
+    expect(iosShortcutEnv.source).toBe('ios_shortcut');
+    expect(iosShortcutEnv.sender).not.toBe('Iphone');
+    expect(iosShortcutEnv.subject).toBe('');
+    expect(iosShortcutEnv.normalizedText).not.toMatch(/[\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff\u202f]/);
+    expect(iosShortcutEnv.normalizedText).toContain('+150.000VND');
+
+    const wildcardRule = sanitizeUniversalParserRuleInput(
+      {
+        name: 'Wildcard Rule',
+        mode: 'regex',
+        regex_pattern: String.raw`PS:\s*(?<amount>[+-]?\s*[\d.,]+)\s*(?<currency>VND)`,
+        sources: ['*'],
+        priority: 300,
+      },
+      null,
+      'owner_ios',
+    ).rule!;
+    expect(wildcardRule.sources).toEqual(['*']);
+
+    const iosParsed = runUniversalParserEngine({
+      payload: {
+        title: 'Iphone',
+        message: 'TPBank\u200b: PS:\u202f+150.000VND ND: DH2026',
+      },
+      ownerId: 'owner_ios',
+      config: {
+        ...DEFAULT_UNIVERSAL_PARSER_CONFIG,
+        builtin_fallback_enabled: false,
+        rules: [wildcardRule],
+      },
+    });
+    expect(iosParsed.matched).toBe(true);
+    expect(iosParsed.normalized.source).toBe('ios_shortcut');
+    expect(iosParsed.normalized.amount).toBe(150000);
+    expect(iosParsed.normalized.direction).toBe('IN');
+  });
+
+  it('runs 5-stage pipeline with Workers AI fallback, exposes prompts & raw output, generates regex rules, and deduplicates by reference_code across channels', async () => {
+    const env: Env = {
+      DB: createMemoryD1(),
+      ADMIN_PASSWORD: 'test-admin-password-2026',
+      SESSION_SECRET: 'test-session-secret-2026',
+      INGEST_SECRET: 'pp_live_test_ingest_key',
+      ALLOW_LOCAL_WEBHOOKS: 'false',
+    };
+
+    const aiMock = vi.fn().mockImplementation(async (_model: string, input: { messages?: Array<{ content?: string }> }) => {
+      const userText = String(input?.messages?.[1]?.content || '');
+      if (userText.includes('ShopPay')) {
+        return {
+          response: JSON.stringify({
+            is_transaction: true,
+            transaction_type: 'credit',
+            amount: 185000,
+            bank_code: 'OTHER',
+            bank_name: 'ShopPay',
+            account_number: null,
+            order_id: 'DH8899',
+            reference_code: 'SP2026121099',
+            sender_name: 'LE THI B',
+            description: 'Khach LE THI B thanh toan DH8899',
+            reason: 'Vi dien tu nhan tien hoan thanh giao dich',
+          }),
+        };
+      }
+      if (userText.includes('Hoàn tiền lên đến')) {
+        return {
+          response: JSON.stringify({
+            is_transaction: false,
+            transaction_type: 'credit',
+            amount: 0,
+            bank_code: null,
+            bank_name: null,
+            account_number: null,
+            order_id: null,
+            reference_code: null,
+            sender_name: null,
+            description: null,
+            reason: 'Thong bao quang cao khuyen mai mo the, khong phai bien dong so du',
+          }),
+        };
+      }
+      return {
+        response: [
+          '```json',
+          JSON.stringify({
+            rules: [
+              {
+                name: 'ShopPay iOS Push',
+                mode: 'regex',
+                regex_pattern: String.raw`ShopPay\s+v[uừ]a\s+c[oộ]ng\s+(?<amount>[\d.,]+)\s*[đd].*?(?<orderId>DH\d+).*?tham\s+chi[eế]u\s+(?<transactionId>[A-Z0-9]+)`,
+                sources: ['ios_shortcut'],
+                direction_mode: 'in',
+                currency: 'VND',
+                priority: 220,
+                required_fields: ['amount'],
+              },
+            ],
+          }),
+          '```',
+        ].join('\n'),
+      };
+    });
+    env.AI = { run: aiMock } as unknown as Env['AI'];
+
+    // 1. Workers AI Fallback rescues novel iPhone push notification through /api/ingest/universal
+    const rescueRes = await worker.fetch(
+      new Request('http://localhost/api/ingest/universal?source=iphone', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Api-Key': 'pp_live_test_ingest_key',
+        },
+        body: JSON.stringify({
+          title: 'Iphone',
+          message: 'Thông báo từ iPhone\u200b: Ví ShopPay vừa cộng 185.000đ từ khách LE THI B cho đơn DH8899 (Mã tham chiếu SP2026121099)',
+        }),
+      }),
+      env,
+    );
+    expect(rescueRes.status).toBe(200);
+    const rescueJson = (await rescueRes.json()) as {
+      status: string;
+      transaction?: { amount: number; order_id: string | null; reference_code: string | null; source: string };
+    };
+    expect(rescueJson.status).toBe('processed');
+    expect(rescueJson.transaction?.amount).toBe(185000);
+    expect(rescueJson.transaction?.order_id).toBe('DH8899');
+    expect(rescueJson.transaction?.reference_code).toBe('SP2026121099');
+    expect(rescueJson.transaction?.source).toBe('ios_shortcut');
+
+    // 2. Cross-channel deduplication by reference_code (different source: email vs ios_shortcut, same bank/amount/ref)
+    const dupPreview = await evaluateNotificationPipeline({
+      db: env.DB,
+      env,
+      payload: {
+        message: 'Ví ShopPay vừa cộng 185.000đ cho đơn DH8899 (Mã tham chiếu SP2026121099)',
+      },
+      source: 'email',
+      sender: 'ShopPay',
+      aiMode: 'force',
+    });
+    expect(dupPreview.stages.workers_ai.invoked).toBe(true);
+    expect(dupPreview.stages.workers_ai.used_ai).toBe(true);
+    expect(dupPreview.stages.workers_ai.prompt.system).toContain('Vietnamese banking');
+    expect(dupPreview.stages.workers_ai.prompt.user).toContain('ShopPay');
+    expect(dupPreview.stages.workers_ai.raw_output).toContain('SP2026121099');
+    expect(dupPreview.stages.validation_and_dedupe.duplicate_check.would_be_duplicate).toBe(true);
+    expect(dupPreview.stages.validation_and_dedupe.duplicate_check.reason).toBe('reference_code');
+
+    const crossChannelDup = await worker.fetch(
+      new Request('http://localhost/api/ingest/universal?source=email', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Api-Key': 'pp_live_test_ingest_key',
+        },
+        body: JSON.stringify({
+          sender: 'ShopPay',
+          message: 'Ví ShopPay vừa cộng 185.000đ cho đơn DH8899 (Mã tham chiếu SP2026121099)',
+        }),
+      }),
+      env,
+    );
+    expect(crossChannelDup.status).toBe(200);
+    expect(((await crossChannelDup.json()) as { status: string; duplicate: boolean }).status).toBe('duplicate');
+
+    // 3. Workers AI rejects bank promo/ad message
+    const adEval = await evaluateNotificationPipeline({
+      db: env.DB,
+      env,
+      payload: 'Hoàn tiền lên đến 500.000đ/tháng khi mở thẻ Visa Debit và chi tiêu từ 2.000.000đ. Khám phá ngay!',
+      source: 'ios_shortcut',
+      sender: 'VPBank',
+      aiMode: 'force',
+    });
+    expect(adEval.finalParsed.is_transaction).toBe(false);
+    expect(adEval.stages.validation_and_dedupe.valid).toBe(false);
+
+    // 4. generateRegexRuleWithWorkersAi builds prompt, calls Workers AI, validates ReDoS, and dry-runs
+    const gen = await generateRegexRuleWithWorkersAi({
+      ai: env.AI,
+      settings: {
+        ai_provider: 'workers_ai',
+        ai_model: '@cf/meta/llama-3.1-8b-instruct-fp8',
+        ai_custom_base_url: '',
+        ai_custom_api_key: '',
+        ai_custom_text_model: '',
+        ai_custom_vision_model: '',
+        ai_workers_fallback: true,
+      } as never,
+      sampleText: 'Ví ZaloPay vừa cộng 185.000đ cho đơn DH8899 tham chiếu ZP2026121099',
+      source: 'ios_shortcut',
+      sender: 'ZaloPay',
+    });
+    expect(gen.prompt_used).toContain('ReDoS');
+    expect(gen.ok).toBe(true);
+    expect(gen.rules).toHaveLength(1);
+    expect(gen.rules[0].sources).toEqual(['ios_shortcut']);
+  });
+
+  it('exposes ai_status on GET /api/parser/config, runs 5-stage AI trace & prompts on POST /api/parser/test, and generates/saves rules via POST /api/parser/ai-generate', async () => {
+    const env: Env = {
+      DB: createMemoryD1(),
+      ADMIN_PASSWORD: 'test-admin-password-2026',
+      SESSION_SECRET: 'test-session-secret-2026',
+      INGEST_SECRET: 'pp_live_test_ingest_key',
+      ALLOW_LOCAL_WEBHOOKS: 'false',
+    };
+
+    const aiMock = vi.fn().mockImplementation(async (_model: string, input: { messages?: Array<{ content?: string }> }) => {
+      const userText = String(input?.messages?.[1]?.content || '');
+      if (userText.includes('Ràng buộc kỹ thuật BẮT BUỘC')) {
+        return {
+          response: [
+            '```json',
+            JSON.stringify({
+              rules: [
+                {
+                  name: 'AI Generated iPhone MomoPay',
+                  mode: 'regex',
+                  regex_pattern: String.raw`MomoPay\s+nhan\s+(?<amount>[\d.,]+)\s*[đd].*?(?<orderId>DH\d+).*?Ma:\s*(?<transactionId>[A-Z0-9]+)`,
+                  sources: ['ios_shortcut'],
+                  direction_mode: 'in',
+                  currency: 'VND',
+                  priority: 260,
+                },
+              ],
+            }),
+            '```',
+          ].join('\n'),
+        };
+      }
+      return {
+        response: JSON.stringify({
+          is_transaction: true,
+          transaction_type: 'credit',
+          amount: 320000,
+          bank_code: 'MOMO',
+          bank_name: 'MoMo',
+          account_number: null,
+          order_id: 'DH320',
+          reference_code: 'MM32099',
+          sender_name: 'NGUYEN THI D',
+          description: 'MomoPay nhan 320.000d don DH320 Ma: MM32099',
+          reason: 'Nhan tien qua MomoPay hoan tat',
+        }),
+      };
+    });
+    env.AI = { run: aiMock } as unknown as Env['AI'];
+
+    const loginRes = await worker.fetch(
+      new Request('http://localhost/api/auth/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ password: env.ADMIN_PASSWORD }),
+      }),
+      env,
+    );
+    const cookie = (loginRes.headers.get('set-cookie') || '').split(';')[0];
+
+    const adminPost = (path: string, body: unknown) =>
+      worker.fetch(
+        new Request(`http://localhost${path}`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Cookie: cookie },
+          body: JSON.stringify(body),
+        }),
+        env,
+      );
+
+    // 1. GET /api/parser/config includes ai_status
+    const cfgRes = await worker.fetch(
+      new Request('http://localhost/api/parser/config', { headers: { Cookie: cookie } }),
+      env,
+    );
+    expect(cfgRes.status).toBe(200);
+    const cfgJson = (await cfgRes.json()) as {
+      ai_status?: { ai_bound: boolean; ai_runtime_available: boolean; ai_fallback_enabled: boolean };
+    };
+    expect(cfgJson.ai_status?.ai_bound).toBe(true);
+    expect(cfgJson.ai_status?.ai_runtime_available).toBe(true);
+
+    // 2. POST /api/parser/test with ai_mode='force' runs Workers AI and returns 5-stage trace + prompts
+    const testRes = await adminPost('/api/parser/test', {
+      raw_message: 'MomoPay\u200b nhan 320.000d don DH320 Ma: MM32099',
+      source: 'ios_shortcut',
+      sender: 'MoMo',
+      ai_mode: 'force',
+      commit: false,
+    });
+    expect(testRes.status).toBe(200);
+    const testJson = (await testRes.json()) as {
+      data: {
+        status: string;
+        normalized?: { amount: number | null; transactionId: string | null; source: string };
+        stages?: {
+          preprocessing: { stripped_ios_noise: boolean; source: string };
+          workers_ai: { invoked: boolean; used_ai: boolean; raw_output?: string; prompt: { system: string; user: string } };
+          validation_and_dedupe: { valid: boolean; duplicate_check: { would_be_duplicate: boolean } };
+        };
+        ai_prompts?: { classifier_system: string; classifier_user: string; rule_generator: string };
+      };
+    };
+    expect(testJson.data.status).toBe('dry_run');
+    expect(testJson.data.normalized?.amount).toBe(320000);
+    expect(testJson.data.normalized?.transactionId).toBe('MM32099');
+    expect(testJson.data.stages?.preprocessing.source).toBe('ios_shortcut');
+    expect(testJson.data.stages?.preprocessing.stripped_ios_noise).toBe(true);
+    expect(testJson.data.stages?.workers_ai.invoked).toBe(true);
+    expect(testJson.data.stages?.workers_ai.used_ai).toBe(true);
+    expect(testJson.data.stages?.workers_ai.raw_output).toContain('MM32099');
+    expect(testJson.data.ai_prompts?.classifier_system).toContain('Vietnamese banking');
+    expect(testJson.data.ai_prompts?.rule_generator).toContain('ReDoS');
+
+    // 3. POST /api/parser/ai-generate creates & saves rule cleanly
+    const genRes = await adminPost('/api/parser/ai-generate', {
+      sample_text: 'MomoPay nhan 320.000d don DH320 Ma: MM32099',
+      source: 'ios_shortcut',
+      sender: 'MoMo',
+      save: true,
+    });
+    expect(genRes.status).toBe(200);
+    const genJson = (await genRes.json()) as {
+      data: {
+        ok: boolean;
+        saved: boolean;
+        rules: Array<{ name: string }>;
+        dry_run: { matched: boolean; normalized: { amount: number } } | null;
+        prompt_used: string;
+      };
+    };
+    expect(genJson.data.ok).toBe(true);
+    expect(genJson.data.saved).toBe(true);
+    expect(genJson.data.rules[0].name).toBe('AI Generated iPhone MomoPay');
+    expect(genJson.data.dry_run?.matched).toBe(true);
+    expect(genJson.data.dry_run?.normalized.amount).toBe(320000);
+    expect(genJson.data.prompt_used).toContain('ReDoS');
+  });
+
+  it('hardens validateSafeRegex against polynomial ReDoS and isolates reference_code dedupe across different accounts (F-001, F-004)', async () => {
+    // 1. F-001: Polynomial ReDoS via broad classes, wide ranges, and consecutive variable quantifiers must be rejected
+    expect(validateSafeRegex('(?<amount>[\\s\\S]+[\\s\\S]+[\\s\\S]+[\\s\\S]+[\\s\\S]+\\d+)').safe).toBe(false);
+    expect(validateSafeRegex('(?<amount>[^a]+[^a]+[^a]+[^a]+[^a]+\\d+)').safe).toBe(false);
+    expect(validateSafeRegex('(?<amount>.{0,400}.{0,400}.{0,400}.{0,400}.{0,400}\\d+)').safe).toBe(false);
+    expect(validateSafeRegex('(?<amount>\\w+\\w+\\w+\\d+)').safe).toBe(false);
+
+    // Legitimate presets and compiled templates remain allowed
+    for (const preset of UNIVERSAL_PARSER_PRESETS) {
+      if (preset.mode === 'regex') {
+        expect(validateSafeRegex(preset.regex_pattern).safe).toBe(true);
+      } else if (preset.mode === 'template') {
+        const compiled = compileTemplateToRegex(preset.template_pattern);
+        expect(compiled.ok).toBe(true);
+        expect(validateSafeRegex(compiled.pattern).safe).toBe(true);
+      }
+    }
+
+    // 2. F-004: Same bank + amount + reference_code across two DISTINCT owned accounts must NOT false-collide
+    const db = createMemoryD1();
+    const env: Env = {
+      DB: db,
+      ADMIN_PASSWORD: 'audit-f004-password',
+      SESSION_SECRET: 'audit-f004-session-secret',
+      INGEST_SECRET: 'audit-f004-ingest-secret',
+      APP_TITLE: 'Pay Personal Audit',
+      ALLOW_LOCAL_WEBHOOKS: 'true',
+    };
+
+    const acc1Res = await ingestUniversalPayload({
+      db,
+      env,
+      source: 'ios_shortcut',
+      sender: 'TPBank',
+      rawBody: 'TPBank TK 69238681111 +150.000VND So du 1.000.000VND Ma GD: FT998877 ND: DH101',
+      payload: 'TPBank TK 69238681111 +150.000VND So du 1.000.000VND Ma GD: FT998877 ND: DH101',
+    });
+    expect(acc1Res.status).toBe('processed');
+
+    const acc2Res = await ingestUniversalPayload({
+      db,
+      env,
+      source: 'ios_shortcut',
+      sender: 'TPBank',
+      rawBody: 'TPBank TK 69238682222 +150.000VND So du 2.500.000VND Ma GD: FT998877 ND: DH102',
+      payload: 'TPBank TK 69238682222 +150.000VND So du 2.500.000VND Ma GD: FT998877 ND: DH102',
+    });
+    expect(acc2Res.status).toBe('processed');
+    expect(acc2Res.duplicate).toBe(false);
+
+    // Same account (masked tail *1111) across another channel MUST still deduplicate cleanly
+    const sameAccCrossChannel = await ingestUniversalPayload({
+      db,
+      env,
+      source: 'email',
+      sender: 'TPBank',
+      rawBody: 'TPBank TK ****1111 +150.000VND So du 1.000.000VND Ma GD: FT998877 ND: DH101',
+      payload: 'TPBank TK ****1111 +150.000VND So du 1.000.000VND Ma GD: FT998877 ND: DH101',
+    });
+    expect(sameAccCrossChannel.status).toBe('duplicate');
+    expect(sameAccCrossChannel.duplicate).toBe(true);
   });
 });

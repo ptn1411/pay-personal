@@ -1,10 +1,11 @@
+use crate::ai_classifier::{build_parser_ai_status, RECOMMENDED_WORKERS_AI_MODELS};
 use crate::banks::{find_bank, VIETQR_BANKS};
 use crate::catalog::{
     catalog_mapping_preset, inspect_catalog_payload, normalize_catalog_payload,
     parse_quick_menu_lines, sanitize_catalog_mapping, sanitize_receipt_style, RECEIPT_TEMPLATE_IDS,
 };
 use crate::crypto::{generate_random_secret, sha256_bytes_hex};
-use crate::db::auth::epoch_ms_to_iso;
+use crate::db::auth::{consume_action_rate_limit, epoch_ms_to_iso};
 use crate::db::executor::{row_i64, row_str_or_empty, DbExecutor, DbValue};
 use crate::db::inbound::{list_inbound_events, InboundEventFilters};
 use crate::db::links_accounts::{
@@ -15,8 +16,8 @@ use crate::db::links_accounts::{
 use crate::db::push::delete_staff_push_subscriptions;
 use crate::db::schema::ensure_schema;
 use crate::db::settings::{
-    get_settings, list_bank_accounts, resolve_origin_bound_secret, update_settings,
-    RuntimeEnvConfig,
+    get_settings, get_universal_parser_config, list_bank_accounts, resolve_origin_bound_secret,
+    save_universal_parser_config, update_settings, RuntimeEnvConfig,
 };
 use crate::db::transactions::{
     get_dashboard_summary, get_transaction_detail, list_transactions, map_transaction_row,
@@ -33,16 +34,28 @@ use crate::halftone::{
 };
 use crate::mail::parse_stored_mail;
 use crate::mcp_widgets::{get_mcp_widget_html, MCP_APP_MIME};
-use crate::parser::parse_bank_email;
+use crate::openai_compat::{resolve_open_ai_endpoints, resolve_submitted_ai_api_key};
+use crate::parser::split_notification_batch;
+use crate::pipeline::{
+    evaluate_notification_pipeline, ingest_universal_payload_full, ingest_webhook_json,
+    AiRefineHook, IngestBatchResult, NoopAiRefineHook, UniversalIngestBatchResult,
+};
 use crate::qr_png::{render_vietqr_png, RenderVietQrPngOptions};
 use crate::ssrf::{assert_allowed_webhook_url, normalize_webhook_method};
 use crate::types::{
-    AppSettings, BankAccountRecord, BillSeqMode, CatalogItem, CatalogMappingPreset,
-    DashboardSummary, HalftoneColorMode,
-    HalftoneDitherMethod, HalftonePreset, McpToolGroupId, OrderLineItem, ParsedTransactionResult,
-    PaymentLinkRecord, PaymentLinkStatus, QrStudioTemplate, ReceiptDividerSetting,
-    ReceiptFontStyle, ReceiptHeaderAlign, ReceiptLogoShape, ReceiptTemplateId, TransactionRecord,
-    WebhookRule,
+    AiGeneratedRuleOutcome, AiProviderMode, AiTestMode, AppSettings, BankAccountRecord,
+    BillSeqMode, CatalogItem, CatalogMappingPreset, DashboardSummary, HalftoneColorMode,
+    HalftoneDitherMethod, HalftonePreset, IngestOutcome, McpToolGroupId, OrderLineItem,
+    ParsedTransactionResult, PaymentLinkRecord, PaymentLinkStatus, QrStudioTemplate,
+    ReceiptDividerSetting, ReceiptFontStyle, ReceiptHeaderAlign, ReceiptLogoShape,
+    ReceiptTemplateId, TransactionRecord, UniversalParserRule, UniversalParserRuleVersion,
+    UniversalParserSample, WebhookRule,
+};
+use crate::universal_parser::{
+    build_ai_rule_generator_prompt, compile_template_to_regex, filter_config_for_owner,
+    parse_ai_generated_parser_payload, sanitize_owner_id, sanitize_source_name,
+    sanitize_universal_parser_rule_input, universal_parser_presets_json, validate_safe_regex,
+    MAX_PREVIOUS_RULE_VERSIONS,
 };
 use crate::vietqr::{
     build_vietqr_image_url, format_vnd, generate_vietqr_payload, normalize_account_number,
@@ -202,6 +215,15 @@ pub trait McpServices {
         args: &Map<String, Value>,
     ) -> Result<Value, String>;
     fn is_ai_available(&self, settings: &AppSettings) -> bool;
+    fn ai_bound(&self) -> bool {
+        false
+    }
+    fn client_ip(&self) -> &str {
+        "unknown"
+    }
+    fn ai_refine_hook(&self) -> &dyn AiRefineHook {
+        &NoopAiRefineHook
+    }
     async fn classify_with_ai(
         &self,
         settings: &AppSettings,
@@ -210,6 +232,52 @@ pub trait McpServices {
         text: &str,
         fallback: &ParsedTransactionResult,
     ) -> Result<Value, String>;
+    async fn generate_regex_rule_ai(
+        &self,
+        settings: &AppSettings,
+        sample_text: &str,
+        source: Option<&str>,
+        sender: Option<&str>,
+        _owner_id: &str,
+    ) -> AiGeneratedRuleOutcome {
+        let model_used = if settings.ai_provider == AiProviderMode::OpenaiCompatible
+            && !settings.ai_custom_text_model.trim().is_empty()
+        {
+            settings.ai_custom_text_model.trim().to_string()
+        } else if !settings.ai_model.trim().is_empty() {
+            settings.ai_model.trim().to_string()
+        } else {
+            crate::ai_classifier::DEFAULT_AI_MODEL.to_string()
+        };
+        AiGeneratedRuleOutcome {
+            ok: false,
+            rules: Vec::new(),
+            dry_run: None,
+            saved: false,
+            provider_used: "none".to_string(),
+            model_used,
+            latency_ms: 0,
+            prompt_used: build_ai_rule_generator_prompt(Some(sample_text), source, sender),
+            raw_reply: String::new(),
+            error: Some("Workers AI binding chưa khả dụng ở môi trường hiện tại".to_string()),
+        }
+    }
+    async fn fetch_openai_compatible_models(
+        &self,
+        _base_url: &str,
+        _api_key: &str,
+    ) -> Result<(Vec<String>, String), String> {
+        Err("fetch_openai_compatible_models chưa khả dụng ở môi trường này".to_string())
+    }
+    async fn dispatch_ingest_side_effects(&self, batch: IngestBatchResult) -> IngestOutcome {
+        batch.outcome
+    }
+    async fn dispatch_universal_ingest_side_effects(
+        &self,
+        batch: UniversalIngestBatchResult,
+    ) -> IngestOutcome {
+        batch.outcome
+    }
     async fn ingest_manual_tx(&self, payload: &Value, raw_body: &str) -> Result<Value, String>;
     async fn send_test_webhook(&self, rule: &WebhookRule) -> Result<Value, String>;
     async fn retry_transaction_deliveries(
@@ -717,6 +785,31 @@ fn value_is_truthy(v: &Value) -> bool {
     }
 }
 
+fn mcp_random_hex(services: &dyn McpServices, n_bytes: usize) -> String {
+    let mut buf = vec![0u8; n_bytes];
+    services.fill_random(&mut buf);
+    buf.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+async fn enforce_mcp_ai_rate_limit(
+    db: &dyn DbExecutor,
+    services: &dyn McpServices,
+) -> Result<(), String> {
+    let now_ms = services.now_ms();
+    let now_iso = epoch_ms_to_iso(now_ms);
+    let key = format!("mcp_ai:{}", services.client_ip());
+    let (allowed, retry_after_sec) =
+        consume_action_rate_limit(db, &key, 20, 60, now_ms / 1000, &now_iso)
+            .await
+            .map_err(|e| e.0)?;
+    if !allowed {
+        return Err(format!(
+            "Quá nhiều lượt gọi AI từ MCP. Vui lòng thử lại sau {retry_after_sec} giây."
+        ));
+    }
+    Ok(())
+}
+
 pub enum McpToolOutcome {
     UnknownTool,
     Result(Value),
@@ -1216,33 +1309,227 @@ pub async fn execute_mcp_tool(
             }
 
             "parse_bank_message" => {
+                let has_payload_obj = args
+                    .get("payload")
+                    .is_some_and(Value::is_object);
                 let text = arg_str(args, "text").map(str::trim).unwrap_or("");
-                if text.is_empty() {
-                    return Ok(tool_err("Thiếu nội dung text để phân tích"));
+                if text.is_empty() && !has_payload_obj {
+                    return Ok(tool_err("Cần truyền text hoặc payload thông báo để kiểm thử"));
                 }
-                let sender = arg_str(args, "sender").unwrap_or("Webhook");
-                let subject = arg_str(args, "subject").unwrap_or("");
-                let regex_parsed = parse_bank_email(
+                let sender = arg_str(args, "sender")
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let subject = arg_str(args, "subject")
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let source = arg_str(args, "source")
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let owner_id = sanitize_owner_id(arg_str(args, "owner_id"));
+                let ai_mode = AiTestMode::from_args(
+                    arg_str(args, "ai_mode"),
+                    args.get("use_ai").and_then(Value::as_bool),
+                );
+
+                if (ai_mode == AiTestMode::Force
+                    || (ai_mode == AiTestMode::Auto && settings.ai_fallback_enabled))
+                    && services.is_ai_available(settings)
+                {
+                    enforce_mcp_ai_rate_limit(db, services).await?;
+                }
+
+                let draft_rule = if let Some(dr_val) = args.get("draft_rule").filter(|v| !v.is_null())
+                {
+                    let Some(dr_map) = dr_val.as_object() else {
+                        return Ok(tool_err("draft_rule không hợp lệ"));
+                    };
+                    let mut copy = dr_map.clone();
+                    if !copy.contains_key("id") {
+                        copy.insert(
+                            "id".to_string(),
+                            Value::String("draft_mcp_preview".to_string()),
+                        );
+                    }
+                    Some(sanitize_universal_parser_rule_input(
+                        &copy,
+                        None,
+                        &owner_id,
+                        &now_iso,
+                    )?)
+                } else {
+                    None
+                };
+
+                let payload_val = if has_payload_obj {
+                    args.get("payload").cloned().unwrap_or(Value::Null)
+                } else {
+                    Value::String(text.to_string())
+                };
+
+                let wall_clock = || db.current_epoch_ms().unwrap_or(now_ms) as f64;
+                let env_cfg = services.env_cfg();
+                let mut rng = |buf: &mut [u8]| services.fill_random(buf);
+                let eval_res = evaluate_notification_pipeline(
+                    db,
+                    &env_cfg,
+                    services.ai_refine_hook(),
+                    &payload_val,
+                    source,
                     sender,
                     subject,
-                    Some(text),
+                    Some(&owner_id),
+                    draft_rule.as_ref(),
                     None,
-                    Some(&settings.order_prefixes),
-                );
-                let use_ai = args.get("use_ai").is_some_and(value_is_truthy);
-                if use_ai && services.is_ai_available(settings) {
-                    let ai_val = services
-                        .classify_with_ai(settings, sender, subject, text, &regex_parsed)
-                        .await?;
-                    return Ok(tool_ok(ai_val));
-                }
+                    Some(settings),
+                    None,
+                    ai_mode,
+                    now_ms,
+                    &wall_clock,
+                    &mut rng,
+                )
+                .await
+                .map_err(|e| e.0)?;
+
                 Ok(tool_ok(json!({
-                    "used_ai": false,
-                    "parsed": regex_parsed,
+                    "used_ai": eval_res.ai_meta.used_ai,
+                    "provider": eval_res.ai_meta.provider_used,
+                    "model": eval_res.ai_meta.model_used,
+                    "ai_reason": eval_res.ai_meta.ai_reason,
+                    "ai_error": eval_res.ai_meta.ai_error,
+                    "parsed": eval_res.final_parsed,
+                    "engine": eval_res.engine,
+                    "normalized": eval_res.final_normalized,
+                    "stages": eval_res.stages,
+                    "duplicate_check": eval_res.stages.validation_and_dedupe.duplicate_check,
+                    "ai_prompts": eval_res.ai_prompts,
                 })))
             }
 
+            "ingest_notification" => {
+                let has_payload_obj = args
+                    .get("payload")
+                    .is_some_and(Value::is_object);
+                let text = arg_str(args, "text").map(str::trim).unwrap_or("");
+                if text.is_empty() && !has_payload_obj {
+                    return Ok(tool_err("Thiếu nội dung text hoặc payload thông báo"));
+                }
+                let sender = arg_str(args, "sender")
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let subject = arg_str(args, "subject")
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let source = arg_str(args, "source")
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let external_event_id = arg_str(args, "external_event_id")
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let raw_owner = arg_str(args, "owner_id")
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let ai_mode = AiTestMode::from_args(arg_str(args, "ai_mode"), None);
+
+                if ai_mode == AiTestMode::Force && services.is_ai_available(settings) {
+                    enforce_mcp_ai_rate_limit(db, services).await?;
+                }
+
+                let mut payload_map = if has_payload_obj {
+                    args.get("payload")
+                        .and_then(Value::as_object)
+                        .cloned()
+                        .unwrap_or_default()
+                } else {
+                    let mut m = Map::new();
+                    m.insert("message".to_string(), Value::String(text.to_string()));
+                    if let Some(s) = sender {
+                        m.insert("sender".to_string(), Value::String(s.to_string()));
+                    }
+                    if let Some(sub) = subject {
+                        m.insert("title".to_string(), Value::String(sub.to_string()));
+                        m.insert("subject".to_string(), Value::String(sub.to_string()));
+                    }
+                    if let Some(src) = source {
+                        m.insert("source".to_string(), Value::String(src.to_string()));
+                    }
+                    if let Some(eid) = external_event_id {
+                        m.insert("event_id".to_string(), Value::String(eid.to_string()));
+                    }
+                    m
+                };
+
+                let env_cfg = services.env_cfg();
+                let mut rng = |buf: &mut [u8]| services.fill_random(buf);
+                if !text.is_empty() && raw_owner.is_none() && split_notification_batch(text).len() > 1
+                {
+                    if let Some(s) = sender {
+                        payload_map
+                            .entry("sender".to_string())
+                            .or_insert_with(|| Value::String(s.to_string()));
+                    }
+                    let raw_body =
+                        serde_json::to_string(&payload_map).unwrap_or_else(|_| "{}".to_string());
+                    let batch = ingest_webhook_json(
+                        db,
+                        &env_cfg,
+                        &raw_body,
+                        &payload_map,
+                        services.ai_refine_hook(),
+                        now_ms,
+                        &mut rng,
+                    )
+                    .await
+                    .map_err(|e| e.0)?;
+                    let outcome = services.dispatch_ingest_side_effects(batch).await;
+                    return Ok(tool_ok(
+                        serde_json::to_value(&outcome).unwrap_or_else(|_| json!({})),
+                    ));
+                }
+
+                let payload_val = Value::Object(payload_map);
+                let raw_body =
+                    serde_json::to_string(&payload_val).unwrap_or_else(|_| "{}".to_string());
+                let wall_clock = || db.current_epoch_ms().unwrap_or(now_ms) as f64;
+                let batch = ingest_universal_payload_full(
+                    db,
+                    &env_cfg,
+                    services.ai_refine_hook(),
+                    &raw_body,
+                    &payload_val,
+                    source,
+                    sender,
+                    subject,
+                    external_event_id,
+                    raw_owner,
+                    None,
+                    None,
+                    ai_mode,
+                    now_ms,
+                    &wall_clock,
+                    &mut rng,
+                )
+                .await
+                .map_err(|e| e.0)?;
+                let universal = batch.universal.clone();
+                let stages = batch.stages.clone();
+                let outcome = services.dispatch_universal_ingest_side_effects(batch).await;
+                let mut out_val =
+                    serde_json::to_value(&outcome).unwrap_or_else(|_| json!({}));
+                if let Some(obj) = out_val.as_object_mut() {
+                    obj.insert(
+                        "universal".to_string(),
+                        serde_json::to_value(&universal).unwrap_or(Value::Null),
+                    );
+                    obj.insert(
+                        "stages".to_string(),
+                        serde_json::to_value(&stages).unwrap_or(Value::Null),
+                    );
+                }
+                Ok(tool_ok(out_val))
+            }
+
             "verify_transfer_receipt" => {
+                enforce_mcp_ai_rate_limit(db, services).await?;
                 let result = services.verify_transfer_receipt(settings, args).await?;
                 Ok(tool_ok(result))
             }
@@ -2498,6 +2785,631 @@ pub async fn execute_mcp_tool(
                 })))
             }
 
+            "get_regex_and_ai_config" => {
+                let owner_id = sanitize_owner_id(arg_str(args, "owner_id"));
+                let cfg = get_universal_parser_config(db, &now_iso, now_ms)
+                    .await
+                    .map_err(|e| e.0)?;
+                let ai_status = build_parser_ai_status(
+                    services.ai_bound(),
+                    services.is_ai_available(settings),
+                    settings,
+                );
+                let mut out = Map::new();
+                out.insert("owner_id".into(), json!(owner_id));
+                out.insert(
+                    "parser_config".into(),
+                    serde_json::to_value(filter_config_for_owner(&cfg, &owner_id))
+                        .unwrap_or(Value::Null),
+                );
+                out.insert("presets".into(), universal_parser_presets_json());
+                out.insert(
+                    "ai_status".into(),
+                    serde_json::to_value(ai_status).unwrap_or(Value::Null),
+                );
+                if let Some(pat) = arg_str(args, "validate_pattern")
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let chk = validate_safe_regex(pat);
+                    out.insert(
+                        "regex_validation".into(),
+                        json!({
+                            "safe": chk.safe,
+                            "normalized_pattern": chk.normalized_pattern,
+                            "error": chk.error,
+                        }),
+                    );
+                }
+                if let Some(tpl) = arg_str(args, "template_pattern")
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let compiled = match compile_template_to_regex(tpl) {
+                        Ok(regex) => json!({ "regex": regex }),
+                        Err(err) => json!({ "error": err }),
+                    };
+                    out.insert("template_compilation".into(), compiled);
+                }
+                if let Some(sample_text) = arg_str(args, "sample_text")
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let prompt = build_ai_rule_generator_prompt(
+                        Some(sample_text),
+                        Some(
+                            arg_str(args, "sample_source")
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or("ios_shortcut"),
+                        ),
+                        arg_str(args, "sample_sender")
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty()),
+                    );
+                    out.insert(
+                        "ai_prompts".into(),
+                        json!({ "rule_generator": prompt }),
+                    );
+                }
+                Ok(tool_ok(Value::Object(out)))
+            }
+
+            "manage_regex_rules" => {
+                let action = arg_str(args, "action").map(str::trim).unwrap_or("");
+                let owner_id = sanitize_owner_id(arg_str(args, "owner_id"));
+                let mut cfg = get_universal_parser_config(db, &now_iso, now_ms)
+                    .await
+                    .map_err(|e| e.0)?;
+
+                match action {
+                    "set_builtin_fallback" => {
+                        if owner_id != "default" {
+                            return Err("Chỉ owner_id=\"default\" mới được phép thay đổi cấu hình builtin_fallback_enabled toàn cục".to_string());
+                        }
+                        let Some(fb) = args.get("builtin_fallback_enabled").and_then(Value::as_bool) else {
+                            return Err("Cần truyền builtin_fallback_enabled (boolean)".to_string());
+                        };
+                        cfg.builtin_fallback_enabled = fb;
+                        let saved = save_universal_parser_config(db, &cfg, &now_iso, now_ms)
+                            .await
+                            .map_err(|e| e.0)?;
+                        Ok(tool_ok(json!({
+                            "action": action,
+                            "builtin_fallback_enabled": saved.builtin_fallback_enabled,
+                        })))
+                    }
+                    "create" => {
+                        let Some(raw_rule) = args.get("rule").and_then(Value::as_object) else {
+                            return Err("Tạo quy tắc cần truyền object rule".to_string());
+                        };
+                        let owner_count = cfg
+                            .rules
+                            .iter()
+                            .filter(|r| sanitize_owner_id(Some(&r.owner_id)) == owner_id)
+                            .count();
+                        if owner_count >= 100 {
+                            return Err("Đã đạt tối đa 100 quy tắc cho mỗi người dùng".to_string());
+                        }
+                        let mut rule_map = raw_rule.clone();
+                        if !rule_map.contains_key("id") {
+                            rule_map.insert(
+                                "id".to_string(),
+                                Value::String(format!("upr_{now_ms}_{}", mcp_random_hex(services, 3))),
+                            );
+                        }
+                        let mut rule = sanitize_universal_parser_rule_input(
+                            &rule_map,
+                            None,
+                            &owner_id,
+                            &now_iso,
+                        )?;
+                        if cfg
+                            .rules
+                            .iter()
+                            .any(|r| sanitize_owner_id(Some(&r.owner_id)) == owner_id && r.id == rule.id)
+                        {
+                            return Err("ID quy tắc đã tồn tại".to_string());
+                        }
+                        if cfg.rules.iter().any(|r| r.id == rule.id) {
+                            rule.id = format!("upr_{now_ms}_{}", mcp_random_hex(services, 4));
+                        }
+                        cfg.rules.push(rule.clone());
+                        save_universal_parser_config(db, &cfg, &now_iso, now_ms)
+                            .await
+                            .map_err(|e| e.0)?;
+                        Ok(tool_ok(json!({ "action": action, "rule": rule })))
+                    }
+                    "update" => {
+                        let rule_id = arg_str(args, "rule_id").map(str::trim).unwrap_or("");
+                        let Some(raw_rule) = args.get("rule").and_then(Value::as_object) else {
+                            return Err("Cập nhật quy tắc cần rule_id và rule".to_string());
+                        };
+                        if rule_id.is_empty() {
+                            return Err("Cập nhật quy tắc cần rule_id và rule".to_string());
+                        }
+                        let Some(idx) = cfg.rules.iter().position(|r| {
+                            r.id == rule_id && sanitize_owner_id(Some(&r.owner_id)) == owner_id
+                        }) else {
+                            return Err(format!("Không tìm thấy quy tắc \"{rule_id}\""));
+                        };
+                        let updated = sanitize_universal_parser_rule_input(
+                            raw_rule,
+                            Some(&cfg.rules[idx]),
+                            &owner_id,
+                            &now_iso,
+                        )?;
+                        cfg.rules[idx] = updated.clone();
+                        save_universal_parser_config(db, &cfg, &now_iso, now_ms)
+                            .await
+                            .map_err(|e| e.0)?;
+                        Ok(tool_ok(json!({ "action": action, "rule": updated })))
+                    }
+                    "toggle" => {
+                        let rule_id = arg_str(args, "rule_id").map(str::trim).unwrap_or("");
+                        if rule_id.is_empty() {
+                            return Err("Cần truyền rule_id".to_string());
+                        }
+                        let Some(idx) = cfg.rules.iter().position(|r| {
+                            r.id == rule_id && sanitize_owner_id(Some(&r.owner_id)) == owner_id
+                        }) else {
+                            return Err(format!("Không tìm thấy quy tắc \"{rule_id}\""));
+                        };
+                        cfg.rules[idx].enabled = args
+                            .get("enabled")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(!cfg.rules[idx].enabled);
+                        cfg.rules[idx].updated_at = now_iso.clone();
+                        let updated = cfg.rules[idx].clone();
+                        save_universal_parser_config(db, &cfg, &now_iso, now_ms)
+                            .await
+                            .map_err(|e| e.0)?;
+                        Ok(tool_ok(json!({ "action": action, "rule": updated })))
+                    }
+                    "delete" => {
+                        let rule_id = arg_str(args, "rule_id").map(str::trim).unwrap_or("");
+                        if rule_id.is_empty() {
+                            return Err("Cần truyền rule_id muốn xoá".to_string());
+                        }
+                        let before = cfg.rules.len();
+                        cfg.rules.retain(|r| {
+                            !(r.id == rule_id && sanitize_owner_id(Some(&r.owner_id)) == owner_id)
+                        });
+                        if cfg.rules.len() == before {
+                            return Err(format!("Không tìm thấy quy tắc \"{rule_id}\""));
+                        }
+                        save_universal_parser_config(db, &cfg, &now_iso, now_ms)
+                            .await
+                            .map_err(|e| e.0)?;
+                        Ok(tool_ok(json!({ "action": action, "deleted_rule_id": rule_id })))
+                    }
+                    "restore_version" => {
+                        let rule_id = arg_str(args, "rule_id").map(str::trim).unwrap_or("");
+                        let Some(target_ver) = arg_i64(args, "version") else {
+                            return Err("Khôi phục phiên bản cần rule_id và version".to_string());
+                        };
+                        if rule_id.is_empty() {
+                            return Err("Khôi phục phiên bản cần rule_id và version".to_string());
+                        }
+                        let Some(idx) = cfg.rules.iter().position(|r| {
+                            r.id == rule_id && sanitize_owner_id(Some(&r.owner_id)) == owner_id
+                        }) else {
+                            return Err(format!("Không tìm thấy quy tắc \"{rule_id}\""));
+                        };
+                        let existing = &cfg.rules[idx];
+                        let Some(snap) = existing
+                            .previous_versions
+                            .iter()
+                            .find(|v| v.version == target_ver)
+                            .cloned()
+                        else {
+                            return Err(format!("Không tìm thấy phiên bản v{target_ver}"));
+                        };
+                        let current_snapshot = UniversalParserRuleVersion {
+                            version: existing.version,
+                            updated_at: now_iso.clone(),
+                            name: existing.name.clone(),
+                            mode: existing.mode,
+                            regex_pattern: existing.regex_pattern.clone(),
+                            template_pattern: existing.template_pattern.clone(),
+                            builder_fields: existing.builder_fields.clone(),
+                            field_mappings: existing.field_mappings.clone(),
+                            sources: existing.sources.clone(),
+                            sender_filter: existing.sender_filter.clone(),
+                            include_keywords: existing.include_keywords.clone(),
+                            exclude_keywords: existing.exclude_keywords.clone(),
+                            direction_mode: existing.direction_mode,
+                            currency: existing.currency.clone(),
+                            bank_code: existing.bank_code.clone(),
+                            bank_name: existing.bank_name.clone(),
+                            priority: existing.priority,
+                            case_insensitive: existing.case_insensitive,
+                            required_fields: existing.required_fields.clone(),
+                        };
+                        let mut prevs = vec![current_snapshot];
+                        prevs.extend(existing.previous_versions.clone());
+                        prevs.truncate(MAX_PREVIOUS_RULE_VERSIONS);
+                        let restored = UniversalParserRule {
+                            id: existing.id.clone(),
+                            owner_id: existing.owner_id.clone(),
+                            enabled: existing.enabled,
+                            version: existing.version + 1,
+                            updated_at: now_iso.clone(),
+                            created_at: existing.created_at.clone(),
+                            name: snap.name,
+                            mode: snap.mode,
+                            regex_pattern: snap.regex_pattern,
+                            template_pattern: snap.template_pattern,
+                            builder_fields: snap.builder_fields,
+                            field_mappings: snap.field_mappings,
+                            sources: snap.sources,
+                            sender_filter: snap.sender_filter,
+                            include_keywords: snap.include_keywords,
+                            exclude_keywords: snap.exclude_keywords,
+                            direction_mode: snap.direction_mode,
+                            currency: snap.currency,
+                            bank_code: snap.bank_code,
+                            bank_name: snap.bank_name,
+                            priority: snap.priority,
+                            case_insensitive: snap.case_insensitive,
+                            required_fields: snap.required_fields,
+                            previous_versions: prevs,
+                        };
+                        cfg.rules[idx] = restored.clone();
+                        save_universal_parser_config(db, &cfg, &now_iso, now_ms)
+                            .await
+                            .map_err(|e| e.0)?;
+                        Ok(tool_ok(json!({ "action": action, "rule": restored })))
+                    }
+                    "save_sample" => {
+                        let Some(raw_sample) = args.get("sample").and_then(Value::as_object) else {
+                            return Err("Lưu mẫu cần sample.raw_message không trống".to_string());
+                        };
+                        let raw_msg = raw_sample
+                            .get("raw_message")
+                            .or_else(|| raw_sample.get("rawMessage"))
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .unwrap_or("");
+                        if raw_msg.is_empty() {
+                            return Err("Lưu mẫu cần sample.raw_message không trống".to_string());
+                        }
+                        let owner_count = cfg
+                            .saved_samples
+                            .iter()
+                            .filter(|s| sanitize_owner_id(Some(&s.owner_id)) == owner_id)
+                            .count();
+                        if owner_count >= 100 {
+                            return Err("Đã đạt tối đa 100 mẫu kiểm thử cho mỗi người dùng".to_string());
+                        }
+                        let expected_amount = raw_sample
+                            .get("expected_amount")
+                            .or_else(|| raw_sample.get("expectedAmount"))
+                            .and_then(|v| match v {
+                                Value::Number(n) => n.as_f64(),
+                                Value::String(s) => s.trim().parse::<f64>().ok(),
+                                _ => None,
+                            })
+                            .filter(|f| f.is_finite() && *f >= 0.0);
+                        let sample_name: String = raw_sample
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or("Mẫu MCP")
+                            .chars()
+                            .take(100)
+                            .collect();
+                        let sample = UniversalParserSample {
+                            id: format!("ups_{now_ms}_{}", mcp_random_hex(services, 3)),
+                            owner_id: owner_id.clone(),
+                            name: sample_name,
+                            source: sanitize_source_name(Some(
+                                raw_sample
+                                    .get("source")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("ios_shortcut"),
+                            )),
+                            sender: raw_sample
+                                .get("sender")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .unwrap_or("")
+                                .chars()
+                                .take(100)
+                                .collect(),
+                            raw_message: raw_msg.chars().take(4096).collect(),
+                            expected_amount,
+                            created_at: now_iso.clone(),
+                        };
+                        cfg.saved_samples.insert(0, sample.clone());
+                        save_universal_parser_config(db, &cfg, &now_iso, now_ms)
+                            .await
+                            .map_err(|e| e.0)?;
+                        Ok(tool_ok(json!({ "action": action, "sample": sample })))
+                    }
+                    "delete_sample" => {
+                        let sample_id = arg_str(args, "sample_id").map(str::trim).unwrap_or("");
+                        if sample_id.is_empty() {
+                            return Err("Cần truyền sample_id muốn xoá".to_string());
+                        }
+                        let before = cfg.saved_samples.len();
+                        cfg.saved_samples.retain(|s| {
+                            !(s.id == sample_id && sanitize_owner_id(Some(&s.owner_id)) == owner_id)
+                        });
+                        if cfg.saved_samples.len() == before {
+                            return Err(format!("Không tìm thấy mẫu \"{sample_id}\""));
+                        }
+                        save_universal_parser_config(db, &cfg, &now_iso, now_ms)
+                            .await
+                            .map_err(|e| e.0)?;
+                        Ok(tool_ok(json!({ "action": action, "deleted_sample_id": sample_id })))
+                    }
+                    "import_ai_payload" => {
+                        let reply_text = arg_str(args, "ai_reply_text").map(str::trim).unwrap_or("");
+                        if reply_text.is_empty() {
+                            return Err("Cần truyền ai_reply_text từ phản hồi của AI".to_string());
+                        }
+                        let rules =
+                            parse_ai_generated_parser_payload(reply_text, &owner_id, &now_iso)?;
+                        if rules.is_empty() {
+                            return Err("Không tìm thấy quy tắc hợp lệ trong phản hồi AI".to_string());
+                        }
+                        let owner_count = cfg
+                            .rules
+                            .iter()
+                            .filter(|r| sanitize_owner_id(Some(&r.owner_id)) == owner_id)
+                            .count();
+                        if owner_count + rules.len() > 100 {
+                            return Err("Số quy tắc sau khi nhập vượt quá giới hạn 100 quy tắc/người dùng".to_string());
+                        }
+                        let mut used_ids: HashSet<String> =
+                            cfg.rules.iter().map(|r| r.id.clone()).collect();
+                        let mut created_rules = Vec::new();
+                        for mut r in rules {
+                            if !used_ids.insert(r.id.clone()) {
+                                r.id = format!("upr_{now_ms}_{}", mcp_random_hex(services, 4));
+                                used_ids.insert(r.id.clone());
+                            }
+                            cfg.rules.push(r.clone());
+                            created_rules.push(r);
+                        }
+                        save_universal_parser_config(db, &cfg, &now_iso, now_ms)
+                            .await
+                            .map_err(|e| e.0)?;
+                        Ok(tool_ok(json!({
+                            "action": action,
+                            "imported_count": created_rules.len(),
+                            "rules": created_rules,
+                        })))
+                    }
+                    _ => Err("action phải là create, update, toggle, delete, restore_version, set_builtin_fallback, save_sample, delete_sample hoặc import_ai_payload".to_string()),
+                }
+            }
+
+            "manage_workers_ai" => {
+                let action = arg_str(args, "action").map(str::trim).unwrap_or("");
+                match action {
+                    "list_models" => {
+                        let ai_status = build_parser_ai_status(
+                            services.ai_bound(),
+                            services.is_ai_available(settings),
+                            settings,
+                        );
+                        let mut out = Map::new();
+                        out.insert("action".into(), json!(action));
+                        out.insert(
+                            "ai_status".into(),
+                            serde_json::to_value(ai_status).unwrap_or(Value::Null),
+                        );
+                        out.insert("workers_ai_models".into(), json!(RECOMMENDED_WORKERS_AI_MODELS));
+
+                        let target_base_url = arg_str(args, "base_url")
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or(settings.ai_custom_base_url.trim());
+                        if !target_base_url.is_empty() {
+                            enforce_mcp_ai_rate_limit(db, services).await?;
+                            resolve_open_ai_endpoints(target_base_url, allow_local)?;
+                            let (_, resolved_key) = resolve_submitted_ai_api_key(
+                                &settings.ai_custom_base_url,
+                                &settings.ai_custom_api_key,
+                                target_base_url,
+                                arg_str(args, "api_key"),
+                                allow_local,
+                            )?;
+                            let (models, models_url) = services
+                                .fetch_openai_compatible_models(target_base_url, &resolved_key)
+                                .await?;
+                            out.insert("openai_compatible_models".into(), json!(models));
+                            out.insert("models_url".into(), json!(models_url));
+                        }
+                        Ok(tool_ok(Value::Object(out)))
+                    }
+                    "configure" => {
+                        let mut patch = Map::new();
+                        if let Some(v) = args.get("ai_fallback_enabled").and_then(Value::as_bool) {
+                            patch.insert("ai_fallback_enabled".into(), json!(v));
+                        }
+                        if let Some(v) = arg_str(args, "ai_provider") {
+                            if v != "workers_ai" && v != "openai_compatible" {
+                                return Err("ai_provider phải là workers_ai hoặc openai_compatible".to_string());
+                            }
+                            patch.insert("ai_provider".into(), json!(v));
+                        }
+                        if let Some(v) = arg_str(args, "ai_model") {
+                            let s: String = v.trim().chars().take(160).collect();
+                            patch.insert("ai_model".into(), json!(s));
+                        }
+                        if let Some(v) = arg_str(args, "ai_custom_text_model") {
+                            let s: String = v.trim().chars().take(160).collect();
+                            patch.insert("ai_custom_text_model".into(), json!(s));
+                        }
+                        if let Some(v) = arg_str(args, "ai_custom_vision_model") {
+                            let s: String = v.trim().chars().take(160).collect();
+                            patch.insert("ai_custom_vision_model".into(), json!(s));
+                        }
+                        if let Some(v) = args.get("ai_workers_fallback").and_then(Value::as_bool) {
+                            patch.insert("ai_workers_fallback".into(), json!(v));
+                        }
+                        if let Some(v) = arg_str(args, "ai_custom_base_url") {
+                            let next_base: String = v.trim().chars().take(400).collect();
+                            if !next_base.is_empty() {
+                                resolve_open_ai_endpoints(&next_base, allow_local)?;
+                            }
+                            patch.insert("ai_custom_base_url".into(), json!(next_base));
+                        }
+                        if let Some(v) = arg_str(args, "ai_custom_api_key") {
+                            let target_base = patch
+                                .get("ai_custom_base_url")
+                                .and_then(Value::as_str)
+                                .unwrap_or(&settings.ai_custom_base_url);
+                            let (should_update, resolved_key) = resolve_submitted_ai_api_key(
+                                &settings.ai_custom_base_url,
+                                &settings.ai_custom_api_key,
+                                target_base,
+                                Some(v),
+                                allow_local,
+                            )?;
+                            if should_update {
+                                patch.insert("ai_custom_api_key".into(), json!(resolved_key));
+                            }
+                        } else if let Some(target_base) =
+                            patch.get("ai_custom_base_url").and_then(Value::as_str)
+                        {
+                            let (should_update, resolved_key) = resolve_submitted_ai_api_key(
+                                &settings.ai_custom_base_url,
+                                &settings.ai_custom_api_key,
+                                target_base,
+                                None,
+                                allow_local,
+                            )?;
+                            if should_update {
+                                patch.insert("ai_custom_api_key".into(), json!(resolved_key));
+                            }
+                        }
+                        let env_cfg = services.env_cfg();
+                        let mut rng = |buf: &mut [u8]| services.fill_random(buf);
+                        let updated = update_settings(db, &patch, &env_cfg, &now_iso, &mut rng)
+                            .await?;
+                        Ok(tool_ok(to_public_mcp_settings(&updated, effective_allow_write)))
+                    }
+                    "test_classify" => {
+                        let text = arg_str(args, "text")
+                            .or_else(|| arg_str(args, "sample_text"))
+                            .map(str::trim)
+                            .unwrap_or("");
+                        if text.is_empty() {
+                            return Err("test_classify cần truyền text hoặc sample_text".to_string());
+                        }
+                        enforce_mcp_ai_rate_limit(db, services).await?;
+                        let wall_clock = || db.current_epoch_ms().unwrap_or(now_ms) as f64;
+                        let env_cfg = services.env_cfg();
+                        let mut rng = |buf: &mut [u8]| services.fill_random(buf);
+                        let eval_res = evaluate_notification_pipeline(
+                            db,
+                            &env_cfg,
+                            services.ai_refine_hook(),
+                            &Value::String(text.to_string()),
+                            Some(
+                                arg_str(args, "source")
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .unwrap_or("ios_shortcut"),
+                            ),
+                            arg_str(args, "sender")
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty()),
+                            arg_str(args, "subject")
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty()),
+                            Some(&sanitize_owner_id(arg_str(args, "owner_id"))),
+                            None,
+                            None,
+                            Some(settings),
+                            None,
+                            AiTestMode::Force,
+                            now_ms,
+                            &wall_clock,
+                            &mut rng,
+                        )
+                        .await
+                        .map_err(|e| e.0)?;
+                        Ok(tool_ok(json!({
+                            "action": action,
+                            "used_ai": eval_res.ai_meta.used_ai,
+                            "provider": eval_res.ai_meta.provider_used,
+                            "model": eval_res.ai_meta.model_used,
+                            "ai_reason": eval_res.ai_meta.ai_reason,
+                            "ai_error": eval_res.ai_meta.ai_error,
+                            "parsed": eval_res.final_parsed,
+                            "normalized": eval_res.final_normalized,
+                            "stages": eval_res.stages,
+                            "ai_prompts": eval_res.ai_prompts,
+                        })))
+                    }
+                    "generate_regex_rule" => {
+                        let sample_text = arg_str(args, "sample_text")
+                            .or_else(|| arg_str(args, "text"))
+                            .map(str::trim)
+                            .unwrap_or("");
+                        if sample_text.is_empty() {
+                            return Err("generate_regex_rule cần truyền sample_text".to_string());
+                        }
+                        enforce_mcp_ai_rate_limit(db, services).await?;
+                        let owner_id = sanitize_owner_id(arg_str(args, "owner_id"));
+                        let source = arg_str(args, "source")
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or("ios_shortcut");
+                        let sender = arg_str(args, "sender")
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty());
+                        let mut gen = services
+                            .generate_regex_rule_ai(settings, sample_text, Some(source), sender, &owner_id)
+                            .await;
+                        let mut saved = false;
+                        if args.get("save").and_then(Value::as_bool) == Some(true)
+                            && gen.ok
+                            && !gen.rules.is_empty()
+                        {
+                            let mut cfg = get_universal_parser_config(db, &now_iso, now_ms)
+                                .await
+                                .map_err(|e| e.0)?;
+                            let owner_count = cfg
+                                .rules
+                                .iter()
+                                .filter(|r| sanitize_owner_id(Some(&r.owner_id)) == owner_id)
+                                .count();
+                            if owner_count + gen.rules.len() > 100 {
+                                return Err("Số quy tắc sau khi lưu vượt quá giới hạn 100 quy tắc/người dùng".to_string());
+                            }
+                            let mut used_ids: HashSet<String> =
+                                cfg.rules.iter().map(|r| r.id.clone()).collect();
+                            for r in &mut gen.rules {
+                                if !used_ids.insert(r.id.clone()) {
+                                    r.id = format!("upr_{now_ms}_{}", mcp_random_hex(services, 4));
+                                    used_ids.insert(r.id.clone());
+                                }
+                            }
+                            cfg.rules.extend(gen.rules.clone());
+                            save_universal_parser_config(db, &cfg, &now_iso, now_ms)
+                                .await
+                                .map_err(|e| e.0)?;
+                            gen.saved = true;
+                            saved = true;
+                        }
+                        let mut out_val = serde_json::to_value(&gen).unwrap_or_else(|_| json!({}));
+                        if let Some(obj) = out_val.as_object_mut() {
+                            obj.insert("action".into(), json!(action));
+                            obj.insert("saved".into(), json!(saved));
+                        }
+                        Ok(tool_ok(out_val))
+                    }
+                    _ => Err("action phải là configure, test_classify, generate_regex_rule hoặc list_models".to_string()),
+                }
+            }
+
             _ => unreachable!(),
         }
     }
@@ -2593,6 +3505,23 @@ pub async fn read_mcp_resource(
                     "halftone_dither_methods": ["floyd", "atkinson", "bayer", "threshold"],
                     "halftone_color_modes": ["custom", "bank", "photo"],
                 }
+            });
+            Some(serde_json::to_string_pretty(&val).unwrap_or_else(|_| "{}".into()))
+        }
+        "pay://parser/rules" => {
+            let cfg = get_universal_parser_config(db, &now_iso, now_ms)
+                .await
+                .map_err(|e| e.0)?;
+            let ai_status = build_parser_ai_status(
+                services.ai_bound(),
+                services.is_ai_available(settings),
+                settings,
+            );
+            let val = json!({
+                "owner_id": "default",
+                "parser_config": filter_config_for_owner(&cfg, "default"),
+                "presets": universal_parser_presets_json(),
+                "ai_status": ai_status,
             });
             Some(serde_json::to_string_pretty(&val).unwrap_or_else(|_| "{}".into()))
         }
@@ -2693,6 +3622,31 @@ pub fn build_mcp_prompt(name: &str, args: &Map<String, Value>) -> Option<Value> 
                     "content": {
                         "type": "text",
                         "text": format!("Hãy kiểm tra và cấu hình trọn gói cửa hàng Pay Personal giúp tôi{hint} theo 5 bước:\n1. Đọc hiện trạng bằng get_shop_settings, list_bank_accounts, get_product_catalog, list_inbound_events và tài nguyên pay://receipt/templates.\n2. Báo ngắn gọn những gì đã có và hỏi hoặc cập nhật ngay thông tin cửa hàng (update_shop_settings) + tài khoản ngân hàng mặc định (upsert_bank_account).\n3. Đề xuất & lưu mẫu hoá đơn phù hợp (configure_receipt_style), kèm mẫu QR quầy hoặc Halftone nghệ thuật (manage_halftone_presets + generate_vietqr).\n4. Nhập hoặc chuẩn hoá bảng giá món/dịch vụ (manage_product_catalog / configure_catalog_api) nếu tôi cung cấp.\n5. Rà soát cảnh báo Telegram, Workers AI, whitelist email & quyền thu ngân (configure_alerts_and_security) và kiểm tra xem có email xác nhận chuyển tiếp Gmail (forward_confirmation) hay email lỗi nào trong list_inbound_events không.")
+                    }
+                }]
+            }))
+        }
+        "tao-regex-thong-bao-iphone" => {
+            let sample_text = arg_str(args, "sample_text").unwrap_or("");
+            let sender = arg_str(args, "sender").map(str::trim).unwrap_or("");
+            let source = arg_str(args, "source")
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("ios_shortcut");
+            let sender_part = if sender.is_empty() {
+                String::new()
+            } else {
+                format!(", sender=\"{sender}\"")
+            };
+            let quoted_sample =
+                serde_json::to_string(sample_text).unwrap_or_else(|_| "\"\"".to_string());
+            Some(json!({
+                "description": "Kiểm thử luồng 5 bước iPhone (Regex Engine + Workers AI) và tạo quy tắc mới",
+                "messages": [{
+                    "role": "user",
+                    "content": {
+                        "type": "text",
+                        "text": format!("Hãy phân tích mẫu thông báo iPhone sau qua Pay Personal MCP theo 4 bước:\n1. Gọi parse_bank_message với source=\"{source}\"{sender_part}, ai_mode=\"force\" và text={quoted_sample} để xem kết quả Tiền xử lý -> Regex Engine -> Workers AI -> Kiểm tra trùng (reference_code).\n2. Đọc pay://parser/rules hoặc gọi get_regex_and_ai_config để xem quy tắc hiện có và trạng thái Workers AI.\n3. Nếu Regex chưa khớp chuẩn, gọi manage_workers_ai (action=\"generate_regex_rule\", sample_text=..., source=\"{source}\"{sender_part}, save=false) hoặc tự viết Regex tuyến tính an toàn ReDoS rồi kiểm thử lại qua parse_bank_message với draft_rule.\n4. Khi đã khớp chính xác số tiền, ngân hàng, mã đơn và mã tham chiếu, lưu quy tắc bằng manage_regex_rules (action=\"create\") hoặc generate_regex_rule (save=true) và lưu mẫu test hồi quy (action=\"save_sample\").")
                     }
                 }]
             }))

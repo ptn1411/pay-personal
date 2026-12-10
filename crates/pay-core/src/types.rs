@@ -1281,3 +1281,143 @@ pub struct UniversalParserEngineResult {
     pub sender_name: Option<String>,
     pub rule_traces: Vec<UniversalRuleTrace>,
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AiTestMode {
+    Auto,
+    Force,
+    Off,
+}
+
+impl AiTestMode {
+    pub fn from_args(ai_mode: Option<&str>, use_ai: Option<bool>) -> Self {
+        if let Some(raw) = ai_mode.map(str::trim) {
+            if raw.eq_ignore_ascii_case("force") {
+                return Self::Force;
+            }
+            if raw.eq_ignore_ascii_case("off") {
+                return Self::Off;
+            }
+            if raw.eq_ignore_ascii_case("auto") {
+                return Self::Auto;
+            }
+        }
+        match use_ai {
+            Some(true) => Self::Force,
+            Some(false) => Self::Off,
+            None => Self::Auto,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ParserAiStatus {
+    pub ai_bound: bool,
+    pub ai_runtime_available: bool,
+    pub ai_fallback_enabled: bool,
+    pub ai_provider: AiProviderMode,
+    pub ai_model: String,
+    pub ai_custom_text_model: String,
+    pub ai_workers_fallback: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DuplicateCheckPreview {
+    pub would_be_duplicate: bool,
+    pub reason: Option<String>,
+    pub matched_transaction_id: Option<i64>,
+    pub derived_event_key: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PipelinePreprocessingReport {
+    pub source: String,
+    pub sender: String,
+    pub subject: String,
+    pub raw_length: usize,
+    pub normalized_text: String,
+    pub stripped_ios_noise: bool,
+    pub batch_segments: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PipelineRegexStageReport {
+    pub matched: bool,
+    pub matched_rule_name: Option<String>,
+    pub used_builtin_fallback: bool,
+    pub rule_traces_count: usize,
+    pub regex_amount: i64,
+    pub regex_bank_code: String,
+    pub regex_direction: TransactionDirection,
+    pub regex_reference_code: Option<String>,
+    pub regex_order_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PipelineAiPromptPair {
+    pub system: String,
+    pub user: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PipelineAiStageReport {
+    pub ai_bound: bool,
+    pub ai_runtime_available: bool,
+    pub ai_fallback_enabled: bool,
+    pub ai_mode: AiTestMode,
+    pub should_invoke_fallback: bool,
+    pub invoked: bool,
+    pub used_ai: bool,
+    pub provider: String,
+    pub model: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub latency_ms: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub endpoint_used: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ai_reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ai_error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub raw_output: Option<String>,
+    pub prompt: PipelineAiPromptPair,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PipelineValidationStageReport {
+    pub valid: bool,
+    pub errors: Vec<String>,
+    pub duplicate_check: DuplicateCheckPreview,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NotificationPipelineStages {
+    pub preprocessing: PipelinePreprocessingReport,
+    pub regex_engine: PipelineRegexStageReport,
+    pub workers_ai: PipelineAiStageReport,
+    pub validation_and_dedupe: PipelineValidationStageReport,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AiPromptsBundle {
+    pub classifier_system: String,
+    pub classifier_user: String,
+    pub rule_generator: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AiGeneratedRuleOutcome {
+    pub ok: bool,
+    pub rules: Vec<UniversalParserRule>,
+    pub dry_run: Option<UniversalParserEngineResult>,
+    #[serde(default)]
+    pub saved: bool,
+    pub provider_used: String,
+    pub model_used: String,
+    pub latency_ms: i64,
+    pub prompt_used: String,
+    pub raw_reply: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}

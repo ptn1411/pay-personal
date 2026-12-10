@@ -3,7 +3,9 @@ import type {
   AdminAuthMethod,
   AdminPasswordSource,
   AdminSessionRecord,
+  AiGeneratedRuleOutcome,
   AiProviderMode,
+  AiTestMode,
   AppSettings,
   BankAccountRecord,
   CatalogFieldMapping,
@@ -15,8 +17,10 @@ import type {
   McpOauthClientRecord,
   McpOauthSessionRecord,
   McpToolGroupId,
+  NotificationPipelineStages,
   OrderLineItem,
   ParsedTransactionResult,
+  ParserAiStatus,
   PaymentLinkRecord,
   PublicLegalInfo,
   PublicPaymentCheckout,
@@ -25,6 +29,7 @@ import type {
   SystemVersionStatus,
   TransactionRecord,
   UpdateTransactionInput,
+  UniversalParsedTransaction,
   UniversalParserConfig,
   UniversalParserEngineResult,
   UniversalParserRule,
@@ -618,6 +623,7 @@ export const api = {
       data: UniversalParserConfig;
       presets: Array<Partial<UniversalParserRule>>;
       owner_id: string;
+      ai_status?: ParserAiStatus;
     }>('/api/parser/config'),
 
   saveParserConfig: (payload: Partial<UniversalParserConfig>) =>
@@ -683,6 +689,9 @@ export const api = {
     raw_message?: string;
     source?: string;
     sender?: string;
+    subject?: string;
+    ai_mode?: AiTestMode;
+    use_ai?: boolean;
     draft_rule?: Record<string, unknown> | null;
     commit?: boolean;
   }) =>
@@ -693,9 +702,27 @@ export const api = {
         duplicate?: boolean;
         transaction?: TransactionRecord | null;
         engine: UniversalParserEngineResult;
+        normalized?: UniversalParsedTransaction;
         legacy_parsed: ParsedTransactionResult;
+        stages?: NotificationPipelineStages;
+        ai_prompts?: {
+          classifier_system: string;
+          classifier_user: string;
+          rule_generator: string;
+        };
       };
     }>('/api/parser/test', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  generateParserRuleWithAi: (payload: {
+    sample_text: string;
+    source?: string;
+    sender?: string;
+    save?: boolean;
+  }) =>
+    requestJson<{ data: AiGeneratedRuleOutcome }>('/api/parser/ai-generate', {
       method: 'POST',
       body: JSON.stringify(payload),
     }),

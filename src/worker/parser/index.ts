@@ -8,7 +8,12 @@ const VIETNAMESE_STOP_WORDS =
   /^(giao|dich|chuyen|tien|nhan|khoan|thanh|toan|dong|ung|phi|stk|tai|cho|vay|tra|mua|ban|nap|shop|acc|nhanh|qua|lai|le|nguyen|tran|pham|hoang|vu|vo|dang|bui|do|ho|ngo|duong|ly|huynh|phan|trinh|ta|dinh|mai|dao|luong|truong|chau|ha|thai|doan|cao|trieu|phung|lam|van|thi|huu|duc|ngoc|minh|quang|xuan|anh|hai|ba|gia|kim|nhat|bao|tan|duy|quoc|chi|cafe|com|nuoc|cake|acb|vcb|tcb|tpb|vpb|bidv|mbb|ctg|timo)$/i;
 
 function toNfc(str: string | null | undefined): string {
-  return str ? str.normalize('NFC') : '';
+  return str
+    ? str
+        .replace(/[\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]/g, '')
+        .replace(/[\u00a0\u202f]/g, ' ')
+        .normalize('NFC')
+    : '';
 }
 
 export function decodeHtmlEntities(str: string): string {

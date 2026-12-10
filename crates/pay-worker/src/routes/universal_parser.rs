@@ -2,29 +2,35 @@ use axum::body::Body;
 use axum::extract::{Path, Query};
 use axum::response::Response;
 use http::{header, HeaderMap, Method, StatusCode, Uri};
+use pay_core::ai_classifier::build_parser_ai_status;
 use pay_core::db::{
-    get_universal_parser_config, list_inbound_events, save_universal_parser_config,
-    InboundEventFilters,
+    consume_action_rate_limit, get_settings, get_universal_parser_config, list_inbound_events,
+    save_universal_parser_config, InboundEventFilters,
 };
 use pay_core::pipeline::{
-    ingest_universal_payload, parse_inbound_webhook_body, resolve_merged_order_prefixes,
+    evaluate_notification_pipeline, ingest_universal_payload_full, parse_inbound_webhook_body,
+    resolve_merged_order_prefixes,
 };
 use pay_core::types::{
-    AdminAuthMethod, UniversalParserConfig, UniversalParserRule, UniversalParserSample,
+    AdminAuthMethod, AiTestMode, UniversalParserConfig, UniversalParserRule, UniversalParserSample,
 };
 use pay_core::universal_parser::{
-    filter_config_for_owner, parse_universal_parser_config_json, run_universal_parser_engine,
-    sanitize_owner_id, sanitize_source_name, sanitize_universal_parser_rule_input,
-    universal_parser_presets_json, universal_to_legacy_parsed,
+    filter_config_for_owner, parse_universal_parser_config_json, sanitize_owner_id,
+    sanitize_source_name, sanitize_universal_parser_rule_input, universal_parser_presets_json,
+    universal_to_legacy_parsed,
 };
 use serde::Deserialize;
 use serde_json::{Map, Value};
 use std::collections::{HashMap, HashSet};
 
+use crate::ai::{
+    generate_regex_rule_with_workers_ai, is_ai_runtime_available, WorkerAiRefineHook,
+};
 use crate::d1::D1Executor;
-use crate::js_shims::{fill_random_bytes, now_iso, now_ms};
+use crate::js_shims::{fill_random_bytes, now_iso, now_ms, now_sec};
 use crate::middleware::{
-    error_json, is_same_origin_mutation, json_response, read_bounded_json_body, request_origin,
+    error_json, error_json_with_headers, get_client_ip, is_same_origin_mutation, json_response,
+    read_bounded_json_body, request_origin,
 };
 use crate::router::{AppState, State};
 use crate::routes::ingest::{read_bounded_bytes, verify_ingest_auth};
@@ -32,6 +38,7 @@ use crate::routes::ledger_admin::require_admin;
 
 const MAX_PARSER_BODY_BYTES: usize = 512 * 1024;
 const MAX_INGEST_UNIVERSAL_BYTES: usize = 256 * 1024;
+const MAX_AI_GENERATE_BODY_BYTES: usize = 64 * 1024;
 
 fn random_hex(n_bytes: usize) -> String {
     let mut buf = vec![0u8; n_bytes];
@@ -122,20 +129,26 @@ pub async fn post_ingest_universal(
 
     let q_source = query_param(&uri, "source");
     let q_sender = query_param(&uri, "sender");
+    let q_subject = query_param(&uri, "subject");
     let q_owner = query_param(&uri, "owner");
 
     let env_cfg = state.env.runtime_env_config();
+    let ai_hook = WorkerAiRefineHook::new(state.env.clone());
     let wall_clock = || now_ms() as f64;
-    match ingest_universal_payload(
+    match ingest_universal_payload_full(
         &db,
         &env_cfg,
+        &ai_hook,
         raw_body,
         &payload,
         q_source.as_deref(),
         q_sender.as_deref(),
+        q_subject.as_deref(),
+        None,
         q_owner.as_deref(),
         None,
         None,
+        AiTestMode::Auto,
         now_ms(),
         &wall_clock,
         &mut fill_random_bytes,
@@ -151,6 +164,10 @@ pub async fn post_ingest_universal(
                 obj.insert(
                     "universal".to_string(),
                     serde_json::to_value(&res.universal).unwrap_or(Value::Null),
+                );
+                obj.insert(
+                    "stages".to_string(),
+                    serde_json::to_value(&res.stages).unwrap_or(Value::Null),
                 );
             }
             json_response(&val, StatusCode::OK, &[])
@@ -171,15 +188,28 @@ pub async fn get_parser_config(
         Err(r) => return r,
     };
     let owner_id = resolve_parser_owner(&ctx.auth, &uri, None);
-    let cfg = match get_universal_parser_config(&ctx.db, &now_iso(), now_ms()).await {
+    let iso = now_iso();
+    let ts = now_ms();
+    let cfg = match get_universal_parser_config(&ctx.db, &iso, ts).await {
         Ok(c) => c,
         Err(e) => return error_json(StatusCode::INTERNAL_SERVER_ERROR, &e.0),
     };
+    let env_cfg = state.env.runtime_env_config();
+    let settings = match get_settings(&ctx.db, &env_cfg, &iso, &mut fill_random_bytes).await {
+        Ok(s) => s,
+        Err(e) => return error_json(StatusCode::INTERNAL_SERVER_ERROR, &e.0),
+    };
+    let ai_status = build_parser_ai_status(
+        state.env.ai_bound(),
+        is_ai_runtime_available(&state.env, &settings),
+        &settings,
+    );
     json_response(
         &serde_json::json!({
             "data": filter_config_for_owner(&cfg, &owner_id),
             "presets": universal_parser_presets_json(),
             "owner_id": owner_id,
+            "ai_status": ai_status,
         }),
         StatusCode::OK,
         &[],
@@ -772,14 +802,44 @@ pub async fn post_parser_test(
 
     let payload_val = if let Some(p) = obj.get("payload") {
         p.clone()
-    } else if let Some(raw_msg) = obj.get("raw_message").or_else(|| obj.get("rawMessage")).and_then(|v| v.as_str()) {
+    } else if let Some(raw_msg) = obj
+        .get("raw_message")
+        .or_else(|| obj.get("rawMessage"))
+        .and_then(|v| v.as_str())
+    {
         Value::String(raw_msg.to_string())
     } else {
         Value::String(String::new())
     };
     let source = obj.get("source").and_then(|v| v.as_str());
     let sender = obj.get("sender").and_then(|v| v.as_str());
+    let subject = obj.get("subject").and_then(|v| v.as_str());
+    let ai_mode = AiTestMode::from_args(
+        obj.get("ai_mode").and_then(|v| v.as_str()),
+        obj.get("use_ai").and_then(|v| v.as_bool()),
+    );
     let commit = obj.get("commit").and_then(|v| v.as_bool()).unwrap_or(false);
+
+    if (ai_mode == AiTestMode::Force
+        || (ai_mode == AiTestMode::Auto && settings.ai_fallback_enabled))
+        && is_ai_runtime_available(&state.env, &settings)
+    {
+        let rate_key = format!("parser_ai_test:{}", get_client_ip(&headers));
+        if let Ok((allowed, retry_after)) =
+            consume_action_rate_limit(&ctx.db, &rate_key, 20, 60, now_sec(), &iso).await
+        {
+            if !allowed {
+                let retry_str = retry_after.to_string();
+                return error_json_with_headers(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    &format!("Kiểm thử AI quá nhanh. Vui lòng thử lại sau {retry_after} giây."),
+                    &[("Retry-After", &retry_str)],
+                );
+            }
+        }
+    }
+
+    let ai_hook = WorkerAiRefineHook::new(state.env.clone());
     let wall_clock = || now_ms() as f64;
 
     if commit {
@@ -790,16 +850,20 @@ pub async fn post_parser_test(
             rules: vec![dr.clone()],
             saved_samples: Vec::new(),
         });
-        match ingest_universal_payload(
+        match ingest_universal_payload_full(
             &ctx.db,
             &env_cfg,
+            &ai_hook,
             &raw_str,
             &payload_val,
             source,
             sender,
+            subject,
+            None,
             Some(&owner_id),
             draft_rule.as_ref(),
             override_cfg.as_ref(),
+            ai_mode,
             ts,
             &wall_clock,
             &mut fill_random_bytes,
@@ -808,7 +872,12 @@ pub async fn post_parser_test(
         {
             Ok(res) => {
                 state.spawn_pending_dispatches(res.pending_dispatches);
-                let legacy_parsed = universal_to_legacy_parsed(&res.universal, &effective_prefixes);
+                let legacy_parsed = res
+                    .outcome
+                    .parsed
+                    .clone()
+                    .unwrap_or_else(|| universal_to_legacy_parsed(&res.universal, &effective_prefixes));
+                let normalized = res.universal.normalized.clone();
                 let mut out_val =
                     serde_json::to_value(&res.outcome).unwrap_or_else(|_| serde_json::json!({}));
                 if let Some(m) = out_val.as_object_mut() {
@@ -817,8 +886,16 @@ pub async fn post_parser_test(
                         serde_json::to_value(&res.universal).unwrap_or(Value::Null),
                     );
                     m.insert(
+                        "normalized".to_string(),
+                        serde_json::to_value(&normalized).unwrap_or(Value::Null),
+                    );
+                    m.insert(
                         "legacy_parsed".to_string(),
                         serde_json::to_value(&legacy_parsed).unwrap_or(Value::Null),
+                    );
+                    m.insert(
+                        "stages".to_string(),
+                        serde_json::to_value(&res.stages).unwrap_or(Value::Null),
                     );
                 }
                 json_response(&serde_json::json!({ "data": out_val }), StatusCode::OK, &[])
@@ -826,29 +903,158 @@ pub async fn post_parser_test(
             Err(e) => error_json(StatusCode::INTERNAL_SERVER_ERROR, &e.0),
         }
     } else {
-        let engine = run_universal_parser_engine(
+        match evaluate_notification_pipeline(
+            &ctx.db,
+            &env_cfg,
+            &ai_hook,
             &payload_val,
             source,
             sender,
+            subject,
             Some(&owner_id),
-            &cfg,
             draft_rule.as_ref(),
-            &effective_prefixes,
+            Some(&cfg),
+            Some(&settings),
+            Some(&effective_prefixes),
+            ai_mode,
+            ts,
             &wall_clock,
-        );
-        let legacy_parsed = universal_to_legacy_parsed(&engine, &effective_prefixes);
-        json_response(
-            &serde_json::json!({
-                "data": {
-                    "status": "dry_run",
-                    "engine": engine,
-                    "legacy_parsed": legacy_parsed,
-                }
-            }),
-            StatusCode::OK,
-            &[],
+            &mut fill_random_bytes,
         )
+        .await
+        {
+            Ok(eval_res) => json_response(
+                &serde_json::json!({
+                    "data": {
+                        "status": "dry_run",
+                        "engine": eval_res.engine,
+                        "normalized": eval_res.final_normalized,
+                        "legacy_parsed": eval_res.final_parsed,
+                        "stages": eval_res.stages,
+                        "ai_prompts": eval_res.ai_prompts,
+                    }
+                }),
+                StatusCode::OK,
+                &[],
+            ),
+            Err(e) => error_json(StatusCode::INTERNAL_SERVER_ERROR, &e.0),
+        }
     }
+}
+
+#[worker::send]
+pub async fn post_parser_ai_generate(
+    State(state): State<AppState>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Body,
+) -> Response<Body> {
+    if let Err(r) = require_csrf(&method, &uri, &headers) {
+        return r;
+    }
+    let ctx = match require_admin(&state, &method, &uri, &headers).await {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    let iso = now_iso();
+    let ts = now_ms();
+    let rate_key = format!("parser_ai_gen:{}", get_client_ip(&headers));
+    if let Ok((allowed, retry_after)) =
+        consume_action_rate_limit(&ctx.db, &rate_key, 12, 60, now_sec(), &iso).await
+    {
+        if !allowed {
+            let retry_str = retry_after.to_string();
+            return error_json_with_headers(
+                StatusCode::TOO_MANY_REQUESTS,
+                &format!("Tạo Regex bằng AI quá nhanh. Vui lòng thử lại sau {retry_after} giây."),
+                &[("Retry-After", &retry_str)],
+            );
+        }
+    }
+    let val = match read_bounded_json_body::<Value>(&headers, body, MAX_AI_GENERATE_BODY_BYTES).await
+    {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let Some(obj) = val.as_object() else {
+        return error_json(StatusCode::BAD_REQUEST, "Payload không hợp lệ");
+    };
+    let sample_text = obj
+        .get("sample_text")
+        .or_else(|| obj.get("raw_message"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    if sample_text.is_empty() {
+        return error_json(
+            StatusCode::BAD_REQUEST,
+            "Vui lòng nhập nội dung thông báo mẫu (sample_text)",
+        );
+    }
+    let owner_id = resolve_parser_owner(
+        &ctx.auth,
+        &uri,
+        obj.get("owner_id").and_then(Value::as_str),
+    );
+    let source = obj
+        .get("source")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let sender = obj
+        .get("sender")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let env_cfg = state.env.runtime_env_config();
+    let settings = match get_settings(&ctx.db, &env_cfg, &iso, &mut fill_random_bytes).await {
+        Ok(s) => s,
+        Err(e) => return error_json(StatusCode::INTERNAL_SERVER_ERROR, &e.0),
+    };
+    let mut gen = generate_regex_rule_with_workers_ai(
+        &state.env,
+        &settings,
+        sample_text,
+        source,
+        sender,
+        &owner_id,
+        &iso,
+    )
+    .await;
+
+    let save_flag = obj.get("save").and_then(Value::as_bool) == Some(true);
+    if save_flag && gen.ok && !gen.rules.is_empty() {
+        let mut cfg = match get_universal_parser_config(&ctx.db, &iso, ts).await {
+            Ok(c) => c,
+            Err(e) => return error_json(StatusCode::INTERNAL_SERVER_ERROR, &e.0),
+        };
+        let owner_count = cfg
+            .rules
+            .iter()
+            .filter(|r| sanitize_owner_id(Some(&r.owner_id)) == owner_id)
+            .count();
+        if owner_count + gen.rules.len() > 100 {
+            return error_json(
+                StatusCode::BAD_REQUEST,
+                "Đã đạt tối đa 100 quy tắc cho mỗi người dùng",
+            );
+        }
+        let mut used_ids: HashSet<String> = cfg.rules.iter().map(|r| r.id.clone()).collect();
+        for r in &mut gen.rules {
+            if !used_ids.insert(r.id.clone()) {
+                r.id = format!("upr_{ts}_{}", random_hex(4));
+                used_ids.insert(r.id.clone());
+            }
+        }
+        cfg.rules.extend(gen.rules.clone());
+        if let Err(e) = save_universal_parser_config(&ctx.db, &cfg, &iso, ts).await {
+            return error_json(StatusCode::INTERNAL_SERVER_ERROR, &e.0);
+        }
+        gen.saved = true;
+    }
+
+    json_response(&serde_json::json!({ "data": gen }), StatusCode::OK, &[])
 }
 
 #[derive(Deserialize, Default)]

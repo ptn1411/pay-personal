@@ -1,25 +1,33 @@
 use async_trait::async_trait;
 use pay_core::ai_classifier::{
-    apply_classified_payload, build_classifier_prompts, should_invoke_ai_fallback,
-    AiClassifierProviderUsed, DEFAULT_AI_MODEL,
+    apply_classified_payload, build_classifier_prompts, format_raw_ai_output,
+    should_invoke_ai_fallback, AiClassifierProviderUsed, DEFAULT_AI_MODEL,
 };
 use pay_core::openai_compat::{
     build_upstream_http_error_message, extract_open_ai_text_and_json,
     parse_openai_models_response, redact_key_from_text, resolve_open_ai_endpoints,
 };
-use pay_core::pipeline::AiRefineHook;
-use pay_core::types::{AiProviderMode, AppSettings, ParsedTransactionResult};
+use pay_core::pipeline::{AiClassifyDetail, AiRefineHook};
+use pay_core::types::{
+    AiGeneratedRuleOutcome, AiProviderMode, AppSettings, ParsedTransactionResult,
+    UniversalParserConfig,
+};
+use pay_core::universal_parser::{
+    build_ai_rule_generator_prompt, parse_ai_generated_parser_payload, run_universal_parser_engine,
+    sanitize_owner_id,
+};
 use serde_json::{json, Map, Value};
 use wasm_bindgen::JsValue;
 use worker::{Headers, Method, Request, RequestInit, RequestRedirect};
 
 use crate::env::AppEnv;
-use crate::js_shims::{fetch_with_timeout, read_response_bytes_bounded, run_workers_ai_json};
+use crate::js_shims::{fetch_with_timeout, now_ms, read_response_bytes_bounded, run_workers_ai_json};
 
 const MAX_OPENAI_RESPONSE_BYTES: usize = 256 * 1024;
 const DEFAULT_CHAT_TIMEOUT_MS: u64 = 6500;
 const DEFAULT_MODELS_TIMEOUT_MS: u64 = 5000;
 const WORKERS_AI_TIMEOUT_MS: u64 = 4500;
+const RULE_GEN_TIMEOUT_MS: u64 = 9000;
 
 pub fn is_ai_runtime_available(env: &AppEnv, settings: &AppSettings) -> bool {
     let has_custom = settings.ai_provider == AiProviderMode::OpenaiCompatible
@@ -227,6 +235,8 @@ pub struct ClassifyAiOutput {
     pub provider_used: AiClassifierProviderUsed,
     pub model_used: String,
     pub endpoint_used: Option<String>,
+    pub latency_ms: Option<i64>,
+    pub raw_output: Option<String>,
 }
 
 pub async fn classify_with_workers_ai(
@@ -238,6 +248,7 @@ pub async fn classify_with_workers_ai(
     custom_prefixes: &[String],
     fallback: ParsedTransactionResult,
 ) -> ClassifyAiOutput {
+    let started_at = now_ms();
     let selected_model = if settings.ai_model.trim().is_empty() {
         DEFAULT_AI_MODEL.to_string()
     } else {
@@ -271,6 +282,11 @@ pub async fn classify_with_workers_ai(
         .await
         {
             Ok(chat_res) => {
+                let raw_out = format_raw_ai_output(
+                    &chat_res.raw_text,
+                    Some(&settings.ai_custom_api_key),
+                    2400,
+                );
                 let parsed_map = chat_res.parsed_json.or_else(|| {
                     extract_open_ai_text_and_json(&Value::String(chat_res.raw_text.clone())).1
                 });
@@ -286,6 +302,8 @@ pub async fn classify_with_workers_ai(
                             provider_used: AiClassifierProviderUsed::OpenaiCompatible,
                             model_used: chat_res.model_used,
                             endpoint_used: Some(chat_res.endpoint_used),
+                            latency_ms: Some((now_ms() - started_at).max(1)),
+                            raw_output: Some(raw_out),
                         };
                     }
                 }
@@ -308,6 +326,8 @@ pub async fn classify_with_workers_ai(
                 provider_used: AiClassifierProviderUsed::None,
                 model_used: custom_model,
                 endpoint_used: None,
+                latency_ms: Some((now_ms() - started_at).max(1)),
+                raw_output: None,
             };
         }
     }
@@ -324,6 +344,8 @@ pub async fn classify_with_workers_ai(
             provider_used: AiClassifierProviderUsed::None,
             model_used: selected_model,
             endpoint_used: None,
+            latency_ms: Some((now_ms() - started_at).max(1)),
+            raw_output: None,
         };
     }
 
@@ -338,8 +360,10 @@ pub async fn classify_with_workers_ai(
     });
 
     match run_workers_ai_json(&env.raw, &selected_model, &ai_input, WORKERS_AI_TIMEOUT_MS).await {
-        Ok(raw_output) => {
-            let (_, parsed_map) = extract_open_ai_text_and_json(&raw_output);
+        Ok(raw_val) => {
+            let raw_str = serde_json::to_string_pretty(&raw_val).unwrap_or_default();
+            let raw_out = format_raw_ai_output(&raw_str, Some(&settings.ai_custom_api_key), 2400);
+            let (_, parsed_map) = extract_open_ai_text_and_json(&raw_val);
             if let Some(ref data) = parsed_map {
                 if let Some(applied) =
                     apply_classified_payload(data, text, custom_prefixes, &fallback)
@@ -357,6 +381,8 @@ pub async fn classify_with_workers_ai(
                         provider_used,
                         model_used: selected_model,
                         endpoint_used: None,
+                        latency_ms: Some((now_ms() - started_at).max(1)),
+                        raw_output: Some(raw_out),
                     };
                 }
             }
@@ -368,6 +394,8 @@ pub async fn classify_with_workers_ai(
                 provider_used: AiClassifierProviderUsed::None,
                 model_used: selected_model,
                 endpoint_used: None,
+                latency_ms: Some((now_ms() - started_at).max(1)),
+                raw_output: Some(raw_out),
             }
         }
         Err(msg) => {
@@ -384,8 +412,239 @@ pub async fn classify_with_workers_ai(
                 provider_used: AiClassifierProviderUsed::None,
                 model_used: selected_model,
                 endpoint_used: None,
+                latency_ms: Some((now_ms() - started_at).max(1)),
+                raw_output: None,
             }
         }
+    }
+}
+
+pub async fn generate_regex_rule_with_workers_ai(
+    env: &AppEnv,
+    settings: &AppSettings,
+    sample_text: &str,
+    source: Option<&str>,
+    sender: Option<&str>,
+    owner_id: &str,
+    now_iso: &str,
+) -> AiGeneratedRuleOutcome {
+    let started_at = now_ms();
+    let owner = sanitize_owner_id(Some(owner_id));
+    let selected_model = if settings.ai_model.trim().is_empty() {
+        DEFAULT_AI_MODEL.to_string()
+    } else {
+        settings.ai_model.trim().to_string()
+    };
+    let prompt_used = build_ai_rule_generator_prompt(Some(sample_text), source, sender);
+    let clean_sample = sample_text.trim();
+    if clean_sample.is_empty() {
+        return AiGeneratedRuleOutcome {
+            ok: false,
+            rules: Vec::new(),
+            dry_run: None,
+            saved: false,
+            provider_used: "none".to_string(),
+            model_used: selected_model,
+            latency_ms: 1,
+            prompt_used,
+            raw_reply: String::new(),
+            error: Some("Thiếu nội dung thông báo mẫu (sample_text) để AI phân tích".to_string()),
+        };
+    }
+
+    let rule_gen_system = "Return ONLY one valid JSON block matching {\"rules\":[...]} with ReDoS-safe linear regex (no lookarounds, no backreferences, named group (?<amount>...)).";
+    let allow_local = env.allow_local_webhooks();
+    let mut raw_reply = String::new();
+    let mut provider_used = "none".to_string();
+    let mut model_used = selected_model.clone();
+    let mut custom_error: Option<String> = None;
+
+    let can_use_custom = settings.ai_provider == AiProviderMode::OpenaiCompatible
+        && !settings.ai_custom_base_url.trim().is_empty()
+        && !settings.ai_custom_text_model.trim().is_empty();
+
+    if can_use_custom {
+        let custom_model = settings.ai_custom_text_model.trim().to_string();
+        model_used = custom_model.clone();
+        let messages = [
+            json!({ "role": "system", "content": rule_gen_system }),
+            json!({ "role": "user", "content": prompt_used }),
+        ];
+        match call_openai_compatible_chat(
+            &settings.ai_custom_base_url,
+            Some(&settings.ai_custom_api_key),
+            &custom_model,
+            &messages,
+            900,
+            0.1,
+            false,
+            Some(RULE_GEN_TIMEOUT_MS),
+            allow_local,
+        )
+        .await
+        {
+            Ok(chat_res) => {
+                let raw_src = if !chat_res.raw_text.is_empty() {
+                    chat_res.raw_text
+                } else if let Some(ref j) = chat_res.parsed_json {
+                    serde_json::to_string_pretty(j).unwrap_or_default()
+                } else {
+                    String::new()
+                };
+                raw_reply =
+                    format_raw_ai_output(&raw_src, Some(&settings.ai_custom_api_key), 4000);
+                provider_used = AiClassifierProviderUsed::OpenaiCompatible.as_str().to_string();
+                model_used = chat_res.model_used;
+            }
+            Err(e) => {
+                custom_error = Some(e);
+                if !settings.ai_workers_fallback || !env.ai_bound() {
+                    return AiGeneratedRuleOutcome {
+                        ok: false,
+                        rules: Vec::new(),
+                        dry_run: None,
+                        saved: false,
+                        provider_used: "none".to_string(),
+                        model_used: custom_model,
+                        latency_ms: (now_ms() - started_at).max(1),
+                        prompt_used,
+                        raw_reply: String::new(),
+                        error: custom_error,
+                    };
+                }
+            }
+        }
+    }
+
+    if raw_reply.is_empty() {
+        if !env.ai_bound() {
+            return AiGeneratedRuleOutcome {
+                ok: false,
+                rules: Vec::new(),
+                dry_run: None,
+                saved: false,
+                provider_used: "none".to_string(),
+                model_used: selected_model,
+                latency_ms: (now_ms() - started_at).max(1),
+                prompt_used,
+                raw_reply: String::new(),
+                error: Some(
+                    custom_error
+                        .unwrap_or_else(|| "Workers AI binding chưa khả dụng ở môi trường hiện tại".to_string()),
+                ),
+            };
+        }
+
+        let ai_input = json!({
+            "messages": [
+                { "role": "system", "content": rule_gen_system },
+                { "role": "user", "content": prompt_used },
+            ],
+            "temperature": 0.1,
+            "max_tokens": 900,
+        });
+        match run_workers_ai_json(&env.raw, &selected_model, &ai_input, RULE_GEN_TIMEOUT_MS).await {
+            Ok(raw_val) => {
+                let (extracted_text, extracted_json) = extract_open_ai_text_and_json(&raw_val);
+                let raw_src = if !extracted_text.is_empty() {
+                    extracted_text
+                } else if let Some(ref j) = extracted_json {
+                    serde_json::to_string_pretty(j).unwrap_or_default()
+                } else {
+                    serde_json::to_string_pretty(&raw_val).unwrap_or_default()
+                };
+                raw_reply =
+                    format_raw_ai_output(&raw_src, Some(&settings.ai_custom_api_key), 4000);
+                provider_used = if custom_error.is_some() {
+                    AiClassifierProviderUsed::WorkersAiFallback
+                        .as_str()
+                        .to_string()
+                } else {
+                    AiClassifierProviderUsed::WorkersAi.as_str().to_string()
+                };
+                model_used = selected_model.clone();
+            }
+            Err(msg) => {
+                let combined = match custom_error {
+                    Some(ce) => format!("{ce} | Workers AI: {msg}"),
+                    None => msg,
+                };
+                return AiGeneratedRuleOutcome {
+                    ok: false,
+                    rules: Vec::new(),
+                    dry_run: None,
+                    saved: false,
+                    provider_used: "none".to_string(),
+                    model_used: selected_model,
+                    latency_ms: (now_ms() - started_at).max(1),
+                    prompt_used,
+                    raw_reply: String::new(),
+                    error: Some(combined),
+                };
+            }
+        }
+    }
+
+    match parse_ai_generated_parser_payload(&raw_reply, &owner, now_iso) {
+        Ok(rules) if !rules.is_empty() => {
+            let mut enabled_rules = rules.clone();
+            for r in &mut enabled_rules {
+                r.enabled = true;
+            }
+            let dry_cfg = UniversalParserConfig {
+                schema_version: 1,
+                builtin_fallback_enabled: false,
+                rules: enabled_rules,
+                saved_samples: Vec::new(),
+            };
+            let wall_clock = || now_ms() as f64;
+            let dry_run = run_universal_parser_engine(
+                &Value::String(clean_sample.to_string()),
+                source,
+                sender,
+                Some(&owner),
+                &dry_cfg,
+                None,
+                &settings.order_prefixes,
+                &wall_clock,
+            );
+            AiGeneratedRuleOutcome {
+                ok: true,
+                rules,
+                dry_run: Some(dry_run),
+                saved: false,
+                provider_used,
+                model_used,
+                latency_ms: (now_ms() - started_at).max(1),
+                prompt_used,
+                raw_reply: raw_reply.chars().take(4000).collect(),
+                error: None,
+            }
+        }
+        Ok(_) => AiGeneratedRuleOutcome {
+            ok: false,
+            rules: Vec::new(),
+            dry_run: None,
+            saved: false,
+            provider_used,
+            model_used,
+            latency_ms: (now_ms() - started_at).max(1),
+            prompt_used,
+            raw_reply: raw_reply.chars().take(4000).collect(),
+            error: Some("AI không trả về quy tắc Regex hợp lệ".to_string()),
+        },
+        Err(err) => AiGeneratedRuleOutcome {
+            ok: false,
+            rules: Vec::new(),
+            dry_run: None,
+            saved: false,
+            provider_used,
+            model_used,
+            latency_ms: (now_ms() - started_at).max(1),
+            prompt_used,
+            raw_reply: raw_reply.chars().take(4000).collect(),
+            error: Some(err),
+        },
     }
 }
 
@@ -401,6 +660,13 @@ impl WorkerAiRefineHook {
 
 #[async_trait(?Send)]
 impl AiRefineHook for WorkerAiRefineHook {
+    fn runtime_flags(&self, settings: &AppSettings) -> (bool, bool) {
+        (
+            self.env.ai_bound(),
+            is_ai_runtime_available(&self.env, settings),
+        )
+    }
+
     async fn maybe_refine(
         &self,
         settings: &AppSettings,
@@ -427,5 +693,37 @@ impl AiRefineHook for WorkerAiRefineHook {
         )
         .await
         .result
+    }
+
+    async fn classify_detailed(
+        &self,
+        settings: &AppSettings,
+        sender: &str,
+        subject: &str,
+        text: &str,
+        fallback: &ParsedTransactionResult,
+        custom_prefixes: &[String],
+    ) -> AiClassifyDetail {
+        let out = classify_with_workers_ai(
+            &self.env,
+            settings,
+            sender,
+            subject,
+            text,
+            custom_prefixes,
+            fallback.clone(),
+        )
+        .await;
+        AiClassifyDetail {
+            result: out.result,
+            used_ai: out.used_ai,
+            provider_used: out.provider_used.as_str().to_string(),
+            model_used: out.model_used,
+            ai_reason: out.ai_reason,
+            ai_error: out.ai_error,
+            latency_ms: out.latency_ms,
+            endpoint_used: out.endpoint_used,
+            raw_output: out.raw_output,
+        }
     }
 }

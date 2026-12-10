@@ -47,9 +47,9 @@ const MCP_TOOL_GROUP_META: readonly McpToolGroupDef[] = [
   {
     id: 'ledger',
     label: 'Sổ thu chi & Đối soát',
-    desc: 'Tổng quan doanh thu, tra cứu giao dịch, kiểm tra đơn hàng và bóc tách tin nhắn/ảnh biên lai ngân hàng.',
-    toolCount: 8,
-    approxTokens: 1050,
+    desc: 'Tổng quan doanh thu, tra cứu giao dịch, kiểm tra đơn hàng và nhận/bóc tách tin nhắn iPhone 5 bước.',
+    toolCount: 9,
+    approxTokens: 1250,
   },
   {
     id: 'pos_qr',
@@ -67,10 +67,10 @@ const MCP_TOOL_GROUP_META: readonly McpToolGroupDef[] = [
   },
   {
     id: 'ops',
-    label: 'Hộp thư, Webhook & Bảo mật',
-    desc: 'Xem hộp thư đến, quản lý webhook báo đơn, cảnh báo Telegram và bộ lọc AI.',
-    toolCount: 4,
-    approxTokens: 850,
+    label: 'Hộp thư, Regex, Workers AI & Bảo mật',
+    desc: 'Xem hộp thư đến, quản lý webhook, quy tắc Regex Engine, Cloudflare Workers AI và cảnh báo Telegram.',
+    toolCount: 7,
+    approxTokens: 1450,
   },
 ];
 
@@ -187,6 +187,11 @@ const QUICK_AI_PROMPTS = [
     label: 'Soát doanh thu & hộp thư',
     text: 'Hãy tổng hợp doanh thu hôm nay, kiểm tra các đơn đang chờ và rà soát hộp thư đến (list_inbound_events) xem có mail xác nhận Gmail hoặc mail lỗi nào không.',
   },
+  {
+    id: 'iphone-regex-ai',
+    label: 'Tạo Regex & Workers AI cho iPhone',
+    text: 'Hãy kiểm tra cấu hình Regex & Workers AI qua get_regex_and_ai_config, chạy thử parse_bank_message (ai_mode="force") với thông báo iPhone của tôi rồi dùng manage_workers_ai hoặc manage_regex_rules để tạo và lưu quy tắc Regex an toàn ReDoS.',
+  },
 ] as const;
 
 const SAMPLE_ARGS_BY_TOOL: Record<string, Record<string, unknown>> = {
@@ -204,9 +209,40 @@ const SAMPLE_ARGS_BY_TOOL: Record<string, Record<string, unknown>> = {
   list_payment_links: { limit: 20 },
   list_webhooks_and_deliveries: { include_deliveries: true, limit: 10 },
   parse_bank_message: {
+    source: 'ios_shortcut',
     sender: 'TPBank',
-    text: 'TPBank: +150.000 VND vao TK 69238686888. Noi dung: DH1024 thanh toan don hang.',
-    use_ai: false,
+    text: 'TPBank: +150.000 VND vao TK 69238686888. Noi dung: DH1024 thanh toan don hang. SO GD: 667ITC1260000011',
+    ai_mode: 'force',
+  },
+  ingest_notification: {
+    source: 'ios_shortcut',
+    sender: 'TPBank',
+    text: 'TPBank: +150.000 VND vao TK 69238686888. Noi dung: DH1024 thanh toan don hang. SO GD: 667ITC1260000011',
+    ai_mode: 'auto',
+  },
+  get_regex_and_ai_config: {
+    validate_pattern: 'TK\\s*(?<account>\\d+)[^+-]*(?<amount>[+-]?\\s*[\\d.,]+)',
+    sample_source: 'ios_shortcut',
+    sample_sender: 'TPBank',
+    sample_text: 'TPBank: +150.000 VND vao TK 69238686888. ND: DH1024',
+  },
+  manage_regex_rules: {
+    action: 'create',
+    rule: {
+      name: 'iPhone ShopPay Push',
+      mode: 'regex',
+      regex_pattern: 'ShopPay\\s+v[uừ]a\\s+c[oộ]ng\\s+(?<amount>[\\d.,]+)\\s*[đd].*?(?<orderId>DH\\d+)',
+      sources: ['ios_shortcut'],
+      direction_mode: 'in',
+      currency: 'VND',
+      priority: 220,
+    },
+  },
+  manage_workers_ai: {
+    action: 'test_classify',
+    source: 'ios_shortcut',
+    sender: 'ShopPay',
+    text: 'Ví ShopPay vừa cộng 185.000đ cho đơn DH8899 (Mã tham chiếu SP2026121099)',
   },
   get_shop_settings: {},
   list_inbound_events: { channel: 'email', limit: 10 },

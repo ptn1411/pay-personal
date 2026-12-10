@@ -281,6 +281,10 @@ pub fn build_router_inner() -> Router {
             delete(universal_parser::delete_parser_sample_by_id),
         )
         .route("/api/parser/test", post(universal_parser::post_parser_test))
+        .route(
+            "/api/parser/ai-generate",
+            post(universal_parser::post_parser_ai_generate),
+        )
         .route("/api/parser/logs", get(universal_parser::get_parser_logs))
         // M4: AI, Vision, TTS, Catalog, Updater & Settings AI/Logo endpoints
         .route("/api/system/version", get(ai_vision_catalog::get_system_version))

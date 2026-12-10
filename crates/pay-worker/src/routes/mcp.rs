@@ -17,14 +17,20 @@ use pay_core::mcp_widgets::{
     get_mcp_widget_html, MCP_WIDGET_URI_DASHBOARD, MCP_WIDGET_URI_QR_CHECKOUT,
     MCP_WIDGET_URI_SHOP_STUDIO,
 };
-use pay_core::pipeline::ingest_webhook_json;
+use pay_core::pipeline::{
+    ingest_webhook_json, AiRefineHook, IngestBatchResult, UniversalIngestBatchResult,
+};
 use pay_core::types::{
-    AppSettings, ParsedTransactionResult, PaymentLinkRecord, TransactionRecord, WebhookRule,
+    AiGeneratedRuleOutcome, AppSettings, IngestOutcome, ParsedTransactionResult, PaymentLinkRecord,
+    TransactionRecord, WebhookRule,
 };
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
 
-use crate::ai::{classify_with_workers_ai, is_ai_runtime_available, WorkerAiRefineHook};
+use crate::ai::{
+    classify_with_workers_ai, fetch_openai_compatible_models,
+    generate_regex_rule_with_workers_ai, is_ai_runtime_available, WorkerAiRefineHook,
+};
 use crate::catalog_fetcher::{fetch_remote_catalog_payload, load_merged_catalog};
 use crate::d1::D1Executor;
 use crate::env::AppEnv;
@@ -83,6 +89,8 @@ struct WorkerMcpServices {
     env: AppEnv,
     db: D1Executor,
     state: AppState,
+    client_ip: String,
+    ai_hook: WorkerAiRefineHook,
 }
 
 #[async_trait(?Send)]
@@ -155,6 +163,18 @@ impl McpServices for WorkerMcpServices {
         is_ai_runtime_available(&self.env, settings)
     }
 
+    fn ai_bound(&self) -> bool {
+        self.env.ai_bound()
+    }
+
+    fn client_ip(&self) -> &str {
+        &self.client_ip
+    }
+
+    fn ai_refine_hook(&self) -> &dyn AiRefineHook {
+        &self.ai_hook
+    }
+
     async fn classify_with_ai(
         &self,
         settings: &AppSettings,
@@ -181,6 +201,53 @@ impl McpServices for WorkerMcpServices {
             "ai_error": out.ai_error,
             "parsed": out.result,
         }))
+    }
+
+    async fn generate_regex_rule_ai(
+        &self,
+        settings: &AppSettings,
+        sample_text: &str,
+        source: Option<&str>,
+        sender: Option<&str>,
+        owner_id: &str,
+    ) -> AiGeneratedRuleOutcome {
+        generate_regex_rule_with_workers_ai(
+            &self.env,
+            settings,
+            sample_text,
+            source,
+            sender,
+            owner_id,
+            &now_iso(),
+        )
+        .await
+    }
+
+    async fn fetch_openai_compatible_models(
+        &self,
+        base_url: &str,
+        api_key: &str,
+    ) -> Result<(Vec<String>, String), String> {
+        fetch_openai_compatible_models(
+            base_url,
+            Some(api_key),
+            self.env.allow_local_webhooks(),
+            None,
+        )
+        .await
+    }
+
+    async fn dispatch_ingest_side_effects(&self, batch: IngestBatchResult) -> IngestOutcome {
+        self.state.spawn_pending_dispatches(batch.pending_dispatches);
+        batch.outcome
+    }
+
+    async fn dispatch_universal_ingest_side_effects(
+        &self,
+        batch: UniversalIngestBatchResult,
+    ) -> IngestOutcome {
+        self.state.spawn_pending_dispatches(batch.pending_dispatches);
+        batch.outcome
     }
 
     async fn ingest_manual_tx(&self, payload: &Value, raw_body: &str) -> Result<Value, String> {
@@ -572,6 +639,8 @@ pub async fn handle_mcp_endpoint(
         env: state.env.clone(),
         db: D1Executor::new(d1_svc),
         state: state.clone(),
+        client_ip: get_client_ip(&headers),
+        ai_hook: WorkerAiRefineHook::new(state.env.clone()),
     };
 
     match handle_mcp_rpc_payload(
@@ -805,6 +874,8 @@ pub async fn handle_gpt_action(
         env: state.env.clone(),
         db: D1Executor::new(d1_svc),
         state: state.clone(),
+        client_ip: get_client_ip(&headers),
+        ai_hook: WorkerAiRefineHook::new(state.env.clone()),
     };
     let (origin, _) = request_origin(&uri, &headers);
     let effective_allow_write = caller.settings.mcp_allow_write
