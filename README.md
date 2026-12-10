@@ -1,7 +1,7 @@
 # Pay Personal
 
-[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/trunghieuth10/pay-personal)
-[![CI](https://github.com/trunghieuth10/pay-personal/actions/workflows/ci.yml/badge.svg)](https://github.com/trunghieuth10/pay-personal/actions/workflows/ci.yml)
+[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/ptn1411/pay-personal)
+[![CI](https://github.com/ptn1411/pay-personal/actions/workflows/ci.yml/badge.svg)](https://github.com/ptn1411/pay-personal/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
 > Cổng đối soát biến động số dư, tạo mã **VietQR NAPAS 247**, nhận thông báo đa kênh và phát **Webhook chuẩn SePay** chạy trọn gói trên **1 Cloudflare Worker + 1 D1 SQLite + React Admin UI** — không cần VPS, PostgreSQL, Redis hay mail server riêng.
@@ -99,7 +99,7 @@ pnpm test
 
 ### Cách 1: Triển khai 1 chạm (Khuyên dùng)
 
-[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/trunghieuth10/pay-personal)
+[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/ptn1411/pay-personal)
 
 1. Bấm nút **Deploy to Cloudflare** ở trên và đăng nhập tài khoản GitHub + Cloudflare của bạn.
 2. Cloudflare sẽ tự động:

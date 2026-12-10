@@ -1029,7 +1029,7 @@ function WorkspaceShell() {
         open={bugModalOpen}
         initialContext={bugInitialContext}
         activeTab={tab}
-        upstreamRepo="trunghieuth10/pay-personal"
+        upstreamRepo="ptn1411/pay-personal"
         realtimeStatus={realtimeStatus}
         isOnline={pwa.isOnline}
         onClose={() => setBugModalOpen(false)}
