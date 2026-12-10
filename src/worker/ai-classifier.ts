@@ -5,6 +5,7 @@ import {
   parseAiGeneratedParserPayload,
   runUniversalParserEngine,
 } from '../shared/universal-parser';
+import { parseTelegramChatIds, sendTelegramMessage } from './dispatcher';
 import { callOpenAiCompatibleChat, extractOpenAiTextAndJson } from './openai-compat';
 import { extractOrderId, isExplicitNonTransactionNotice, parseNumericVnd } from './parser';
 
@@ -33,6 +34,59 @@ export function buildParserAiStatus(env: { AI?: unknown }, settings: AppSettings
     ai_custom_text_model: settings.ai_custom_text_model,
     ai_workers_fallback: settings.ai_workers_fallback,
   };
+}
+
+const AI_FALLBACK_ALERT_COOLDOWN_MS = 60_000;
+let lastAiFallbackAlertAt = 0;
+
+function escapeTelegramHtml(text: string): string {
+  return text
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+}
+
+function notifyAiFallbackTelegram(params: {
+  settings?: AppSettings;
+  model: string;
+  errorMsg: string;
+  fellBackToWorkersAi: boolean;
+  fallbackModel?: string;
+  contextLabel: string;
+  waitUntil?: (promise: Promise<unknown>) => void;
+}): void {
+  const s = params.settings;
+  if (!s || !s.telegram_enabled || s.ai_fallback_telegram_notify !== true) return;
+  const token = (s.telegram_bot_token || '').trim();
+  const chatIds = parseTelegramChatIds(s.telegram_chat_id || '');
+  if (!token || chatIds.length === 0) return;
+
+  const now = Date.now();
+  if (now - lastAiFallbackAlertAt < AI_FALLBACK_ALERT_COOLDOWN_MS) return;
+  lastAiFallbackAlertAt = now;
+
+  const safeErr = escapeTelegramHtml(
+    (s.ai_custom_api_key ? params.errorMsg.split(s.ai_custom_api_key).join('[REDACTED]') : params.errorMsg).slice(0, 300),
+  );
+  const safeModel = escapeTelegramHtml(params.model || 'custom');
+  const statusLine = params.fellBackToWorkersAi
+    ? `✅ Đã tự động fallback sang <b>Workers AI</b> (<code>${escapeTelegramHtml(params.fallbackModel || s.ai_model || '@cf/meta/llama-3.2-3b-instruct')}</code>)`
+    : '❌ Không thể fallback sang Workers AI (đang tắt hoặc chưa cấu hình binding AI)';
+
+  const html = [
+    `⚠️ <b>Cảnh báo AI cần fallback (${escapeTelegramHtml(params.contextLabel)})</b>`,
+    `• <b>AI chính</b>: <code>${safeModel}</code>`,
+    `• <b>Lỗi</b>: <code>${safeErr}</code>`,
+    `• <b>Xử lý</b>: ${statusLine}`,
+  ].join('\n');
+
+  const task = sendTelegramMessage(token, chatIds[0], html).catch((err) => {
+    console.warn('[pay-personal] Failed to send AI fallback Telegram alert:', err);
+  });
+
+  if (params.waitUntil) {
+    params.waitUntil(task);
+  }
 }
 
 const AI_TIMEOUT_MS = 4500;
@@ -242,6 +296,7 @@ function formatRawAiOutput(raw: unknown, apiKey?: string, maxLen = 2000): string
 }
 
 export async function classifyWithWorkersAi(params: {
+  waitUntil?: (promise: Promise<unknown>) => void;
   ai?: Ai;
   model?: string;
   settings?: AppSettings;
@@ -322,7 +377,19 @@ export async function classifyWithWorkersAi(params: {
       console.warn('[pay-personal] OpenAI-compatible AI classifier failed:', customErrorMsg);
     }
 
-    if (customSettings.ai_workers_fallback === false || !params.ai) {
+    const canFallbackWorkers = customSettings.ai_workers_fallback !== false && Boolean(params.ai);
+    if (customErrorMsg) {
+      notifyAiFallbackTelegram({
+        settings: customSettings,
+        model: customModel,
+        errorMsg: customErrorMsg,
+        fellBackToWorkersAi: canFallbackWorkers,
+        fallbackModel: selectedModel,
+        contextLabel: 'Phân loại giao dịch',
+        waitUntil: params.waitUntil,
+      });
+    }
+    if (!canFallbackWorkers) {
       return {
         result: params.fallback,
         usedAi: false,
@@ -416,6 +483,7 @@ export async function classifyWithWorkersAi(params: {
 }
 
 export async function generateRegexRuleWithWorkersAi(params: {
+  waitUntil?: (promise: Promise<unknown>) => void;
   ai?: Ai;
   settings: AppSettings;
   allowLocal?: boolean;
@@ -488,7 +556,17 @@ export async function generateRegexRuleWithWorkersAi(params: {
       modelUsed = chatRes.modelUsed;
     } catch (err) {
       customErrorMsg = err instanceof Error ? err.message : String(err);
-      if (params.settings.ai_workers_fallback === false || !params.ai) {
+      const canFallbackWorkers = params.settings.ai_workers_fallback !== false && Boolean(params.ai);
+      notifyAiFallbackTelegram({
+        settings: params.settings,
+        model: customModel,
+        errorMsg: customErrorMsg,
+        fellBackToWorkersAi: canFallbackWorkers,
+        fallbackModel: selectedModel,
+        contextLabel: 'Sinh Regex AI',
+        waitUntil: params.waitUntil,
+      });
+      if (!canFallbackWorkers) {
         return {
           ok: false,
           rules: [],

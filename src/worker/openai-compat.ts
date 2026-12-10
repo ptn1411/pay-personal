@@ -247,9 +247,12 @@ async function fetchBoundedJsonOrThrow(params: {
   try {
     const res = await fetch(params.url, {
       ...params.init,
-      redirect: 'error',
+      redirect: 'manual',
       signal: controller.signal,
     });
+    if (res.status >= 300 && res.status < 400) {
+      throw new Error(`API AI trả về chuyển hướng HTTP ${res.status} (từ chối redirect để bảo mật)`);
+    }
     const bytes = await readResponseBytesBounded(
       res,
       MAX_OPENAI_RESPONSE_BYTES,

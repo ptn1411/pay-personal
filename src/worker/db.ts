@@ -1212,6 +1212,7 @@ export async function getSettings(db: D1Database, env: Env): Promise<AppSettings
     ai_workers_fallback: map.has('ai_workers_fallback')
       ? map.get('ai_workers_fallback') === 'true'
       : true,
+    ai_fallback_telegram_notify: map.get('ai_fallback_telegram_notify') === 'true',
     staff_viewer_enabled: map.get('staff_viewer_enabled') === 'true',
     staff_viewer_token: staffToken,
     staff_allowed_banks: staffAllowedBanks,
@@ -1373,7 +1374,8 @@ export async function updateSettings(
     patch.ai_custom_api_key !== undefined ||
     patch.ai_custom_text_model !== undefined ||
     patch.ai_custom_vision_model !== undefined ||
-    patch.ai_workers_fallback !== undefined;
+    patch.ai_workers_fallback !== undefined ||
+    patch.ai_fallback_telegram_notify !== undefined;
   if (hasCustomAiPatch) {
     const allowLocal = env.ALLOW_LOCAL_WEBHOOKS === 'true';
     const currentAiSettings = await getSettings(db, env);
@@ -1438,6 +1440,9 @@ export async function updateSettings(
 
     if (patch.ai_workers_fallback !== undefined) {
       entries.push(['ai_workers_fallback', patch.ai_workers_fallback ? 'true' : 'false']);
+    }
+    if (patch.ai_fallback_telegram_notify !== undefined) {
+      entries.push(['ai_fallback_telegram_notify', patch.ai_fallback_telegram_notify ? 'true' : 'false']);
     }
 
     if (

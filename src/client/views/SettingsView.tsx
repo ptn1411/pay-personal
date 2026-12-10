@@ -379,6 +379,7 @@ export function SettingsView({
   const [aiCustomTextModel, setAiCustomTextModel] = useState('');
   const [aiCustomVisionModel, setAiCustomVisionModel] = useState('');
   const [aiWorkersFallback, setAiWorkersFallback] = useState(true);
+  const [aiFallbackTelegramNotify, setAiFallbackTelegramNotify] = useState(false);
   const [showCustomAiKey, setShowCustomAiKey] = useState(false);
   const [fetchedAiModels, setFetchedAiModels] = useState<string[]>([]);
   const [loadingAiModels, setLoadingAiModels] = useState(false);
@@ -499,6 +500,7 @@ export function SettingsView({
     setAiCustomTextModel(s.ai_custom_text_model || '');
     setAiCustomVisionModel(s.ai_custom_vision_model || '');
     setAiWorkersFallback(s.ai_workers_fallback !== false);
+    setAiFallbackTelegramNotify(Boolean(s.ai_fallback_telegram_notify));
     setShowCustomAiKey(false);
     setStaffViewerEnabled(s.staff_viewer_enabled);
     setStaffAllowedBanks(s.staff_allowed_banks || []);
@@ -635,6 +637,7 @@ export function SettingsView({
       aiCustomTextModel.trim() !== (settings.ai_custom_text_model || '') ||
       aiCustomVisionModel.trim() !== (settings.ai_custom_vision_model || '') ||
       aiWorkersFallback !== (settings.ai_workers_fallback !== false) ||
+      aiFallbackTelegramNotify !== Boolean(settings.ai_fallback_telegram_notify) ||
       staffViewerEnabled !== settings.staff_viewer_enabled ||
       staffAllowedBanks.join(',') !== (settings.staff_allowed_banks || []).join(',') ||
       receiptLogo !== (settings.receipt_logo || '') ||
@@ -1026,6 +1029,7 @@ export function SettingsView({
         ai_custom_text_model: aiCustomTextModel.trim(),
         ai_custom_vision_model: aiCustomVisionModel.trim(),
         ai_workers_fallback: aiWorkersFallback,
+        ai_fallback_telegram_notify: aiFallbackTelegramNotify,
         staff_viewer_enabled: staffViewerEnabled,
         staff_allowed_banks: staffAllowedBanks,
         google_auth_enabled: googleAuthEnabled,
@@ -1246,6 +1250,7 @@ export function SettingsView({
         ai_custom_text_model: aiCustomTextModel.trim(),
         ai_custom_vision_model: aiCustomVisionModel.trim(),
         ai_workers_fallback: aiWorkersFallback,
+        ai_fallback_telegram_notify: aiFallbackTelegramNotify,
       });
       applyLoaded(res.data);
       onSettingsSaved?.();
@@ -1276,6 +1281,7 @@ export function SettingsView({
           ai_custom_text_model: aiCustomTextModel.trim(),
           ai_custom_vision_model: aiCustomVisionModel.trim(),
           ai_workers_fallback: aiWorkersFallback,
+          ai_fallback_telegram_notify: aiFallbackTelegramNotify,
         },
       });
       setAiTestResult(res.data);
@@ -3825,6 +3831,18 @@ export function SettingsView({
                         type="checkbox"
                         checked={aiWorkersFallback}
                         onChange={(e) => setAiWorkersFallback(e.target.checked)}
+                      />
+                    </label>
+
+                    <label className="switch-row" style={{ cursor: 'pointer' }}>
+                      <div className="switch-copy">
+                        <strong>Gửi cảnh báo qua Telegram đã cài khi Gemini / AI riêng lỗi cần fallback</strong>
+                        <span>Mặc định tắt. Khi bật, hệ thống gửi thông báo qua Telegram Bot đã cấu hình (tối đa 1 tin/phút) mỗi lần API riêng gặp lỗi hoặc hết hạn mức.</span>
+                      </div>
+                      <input
+                        type="checkbox"
+                        checked={aiFallbackTelegramNotify}
+                        onChange={(e) => setAiFallbackTelegramNotify(e.target.checked)}
                       />
                     </label>
                   </div>

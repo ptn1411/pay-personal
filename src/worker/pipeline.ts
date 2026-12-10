@@ -2042,6 +2042,7 @@ export async function reparseInboundEventWithAi(params: {
 
   if (aiAvailable && (!regexParsed.is_transaction || shouldInvokeAiFallback(regexParsed, subject, text))) {
     const aiOut = await classifyWithWorkersAi({
+      waitUntil,
       ai: env.AI,
       model: settings.ai_model,
       settings,

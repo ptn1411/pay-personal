@@ -3184,6 +3184,7 @@ async function handleVisionVerifyReceipt(params: {
         ai_custom_text_model?: string;
         ai_custom_vision_model?: string;
         ai_workers_fallback?: boolean;
+        ai_fallback_telegram_notify?: boolean;
       };
     }>(request, 32 * 1024);
 
@@ -3236,6 +3237,10 @@ async function handleVisionVerifyReceipt(params: {
         ai_custom_vision_model: nextVisionModel,
         ai_workers_fallback:
           typeof draft.ai_workers_fallback === 'boolean' ? draft.ai_workers_fallback : settings.ai_workers_fallback,
+        ai_fallback_telegram_notify:
+          typeof draft.ai_fallback_telegram_notify === 'boolean'
+            ? draft.ai_fallback_telegram_notify
+            : settings.ai_fallback_telegram_notify,
       };
     }
 
@@ -3267,6 +3272,7 @@ async function handleVisionVerifyReceipt(params: {
 
     const t0 = Date.now();
     const aiRes = await classifyWithWorkersAi({
+      waitUntil,
       ai: env.AI,
       model: effectiveSettings.ai_model,
       settings: effectiveSettings,
@@ -3922,6 +3928,7 @@ async function handleVisionVerifyReceipt(params: {
     const ownerId = resolveParserOwner(adminAuth, url, body.owner_id);
     const settings = await getSettings(env.DB, env);
     const gen = await generateRegexRuleWithWorkersAi({
+      waitUntil,
       ai: env.AI,
       settings,
       allowLocal,

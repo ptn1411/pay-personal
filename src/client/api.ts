@@ -753,6 +753,7 @@ export const api = {
       ai_custom_text_model?: string;
       ai_custom_vision_model?: string;
       ai_workers_fallback?: boolean;
+      ai_fallback_telegram_notify?: boolean;
     };
   }) =>
     requestJson<{
