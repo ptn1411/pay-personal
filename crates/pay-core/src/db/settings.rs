@@ -834,8 +834,13 @@ async fn get_settings_uncached(
     })
 }
 
+pub(super) const BANK_ACCOUNTS_SQL: &str = "SELECT b.*, (SELECT json_group_array(alias) FROM
+    (SELECT alias FROM bank_account_aliases WHERE account_id = b.id ORDER BY position)
+  ) AS aliases_json FROM bank_accounts b ORDER BY is_default DESC, id ASC";
+
 pub fn map_bank_account_row(r: &DbRow) -> BankAccountRecord {
     BankAccountRecord {
+        aliases: serde_json::from_str(&row_str_or_empty(r, "aliases_json")).unwrap_or_default(),
         id: row_i64(r, "id"),
         bank_code: row_str_or_empty(r, "bank_code"),
         bank_bin: row_str_or_empty(r, "bank_bin"),
@@ -863,13 +868,7 @@ pub async fn list_bank_accounts(
             return Ok(val);
         }
     }
-    let rows = db
-        .query_all(
-            "SELECT * FROM bank_accounts ORDER BY is_default DESC, id ASC",
-            &[],
-        )
-        .await?;
-    let list: Vec<BankAccountRecord> = rows.iter().map(map_bank_account_row).collect();
+    let list = read_bank_accounts(db).await?;
     if let (Some(cache), Some(now_ms)) = (db.isolate_cache(), db.current_epoch_ms()) {
         if let Ok(mut g) = cache.bank_accounts.lock() {
             *g = Some((now_ms + ISOLATE_CACHE_TTL_MS, list.clone()));
@@ -1610,4 +1609,15 @@ pub async fn save_universal_parser_config(
         }
     }
     Ok(normalized)
+}
+
+pub(crate) async fn read_bank_accounts(
+    db: &dyn DbExecutor,
+) -> Result<Vec<BankAccountRecord>, DbError> {
+    Ok(db
+        .query_all(BANK_ACCOUNTS_SQL, &[])
+        .await?
+        .iter()
+        .map(map_bank_account_row)
+        .collect())
 }

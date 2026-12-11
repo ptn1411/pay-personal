@@ -25,6 +25,88 @@ pub async fn add_bank_account(
     is_default: bool,
     now_iso: &str,
 ) -> Result<Vec<BankAccountRecord>, String> {
+    add_bank_account_with_aliases(
+        db,
+        bank_code,
+        account_number,
+        account_holder,
+        default_prefix,
+        is_default,
+        None,
+        now_iso,
+    )
+    .await
+}
+
+// The insert and alias rows run in the same D1 transaction. For a new account,
+// the largest AUTOINCREMENT id is the row just inserted by this batch.
+fn alias_statement(id: Option<i64>, raw: &serde_json::Value) -> Result<DbStatement, String> {
+    let aliases = crate::account_aliases::parse_aliases(raw)?;
+    Ok(DbStatement::new(
+        "INSERT INTO bank_account_aliases (account_id, position, bank_code, alias_key, alias)
+      SELECT b.id, j.key, b.bank_code, json_extract(j.value, '$[0]'), json_extract(j.value, '$[1]')
+      FROM bank_accounts b, json_each(?) j WHERE b.id = COALESCE(?, (SELECT MAX(id) FROM bank_accounts))",
+        vec![DbValue::Text(serde_json::json!(aliases).to_string()), DbValue::from(id)],
+    ))
+}
+
+fn account_error(e: DbError) -> String {
+    if e.0
+        .contains("UNIQUE constraint failed: bank_account_aliases")
+    {
+        "Bí danh đã được dùng cho tài khoản khác trong cùng ngân hàng.".into()
+    } else {
+        e.to_string()
+    }
+}
+
+pub async fn update_account_aliases(
+    db: &dyn DbExecutor,
+    id: i64,
+    aliases: &serde_json::Value,
+    now_iso: &str,
+) -> Result<Option<Vec<BankAccountRecord>>, String> {
+    ensure_schema(db, now_iso).await.map_err(account_error)?;
+    if db
+        .query_one(
+            "SELECT id FROM bank_accounts WHERE id = ?",
+            &[DbValue::Integer(id)],
+        )
+        .await
+        .map_err(account_error)?
+        .is_none()
+    {
+        return Ok(None);
+    }
+    db.batch(&[
+        DbStatement::new(
+            "DELETE FROM bank_account_aliases WHERE account_id = ?",
+            vec![DbValue::Integer(id)],
+        ),
+        alias_statement(Some(id), aliases)?,
+    ])
+    .await
+    .map_err(account_error)?;
+    if let Some(cache) = db.isolate_cache() {
+        cache.clear_bank_accounts();
+    }
+    list_bank_accounts(db, now_iso)
+        .await
+        .map(Some)
+        .map_err(account_error)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn add_bank_account_with_aliases(
+    db: &dyn DbExecutor,
+    bank_code: &str,
+    account_number: &str,
+    account_holder: &str,
+    default_prefix: Option<&str>,
+    is_default: bool,
+    aliases: Option<&serde_json::Value>,
+    now_iso: &str,
+) -> Result<Vec<BankAccountRecord>, String> {
     ensure_schema(db, now_iso)
         .await
         .map_err(|e| e.to_string())?;
@@ -56,18 +138,18 @@ pub async fn add_bank_account(
         ],
     );
 
+    let mut batch = Vec::new();
     if is_default {
-        db.batch(&[
-            DbStatement::new("UPDATE bank_accounts SET is_default = 0", vec![]),
-            insert_stmt,
-        ])
-        .await
-        .map_err(|e| e.to_string())?;
-    } else {
-        db.execute(&insert_stmt.sql, &insert_stmt.params)
-            .await
-            .map_err(|e| e.to_string())?;
+        batch.push(DbStatement::new(
+            "UPDATE bank_accounts SET is_default = 0",
+            vec![],
+        ));
     }
+    batch.push(insert_stmt);
+    if let Some(raw) = aliases {
+        batch.push(alias_statement(None, raw)?);
+    }
+    db.batch(&batch).await.map_err(account_error)?;
     if let Some(cache) = db.isolate_cache() {
         cache.clear_bank_accounts();
     }

@@ -2029,21 +2029,26 @@ pub async fn execute_mcp_tool(
                 } else {
                     "credit"
                 };
+                let raw_arg_acc = normalize_account_number(arg_str(args, "account_number"));
                 let bank_code = arg_str(args, "bank_code")
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .map(str::to_uppercase)
                     .unwrap_or_else(|| {
+                        // Unscoped nicknames must be unique across the whole shop.
+                        if raw_arg_acc.bytes().any(|c| !c.is_ascii_digit()) {
+                            return "OTHER".to_string();
+                        }
                         def_acc
                             .map(|a| a.bank_code.clone())
                             .unwrap_or_else(|| "TPB".to_string())
                     });
                 let bank = find_bank(Some(&bank_code));
-                let raw_arg_acc = normalize_account_number(arg_str(args, "account_number"));
+                let fallback = def_acc.filter(|a| a.bank_code == bank.map(|b| b.code).unwrap_or(&bank_code));
                 let account_number = if !raw_arg_acc.is_empty() {
                     raw_arg_acc
                 } else {
-                    normalize_account_number(def_acc.map(|a| a.account_number.as_str()))
+                    normalize_account_number(fallback.map(|a| a.account_number.as_str()))
                 };
                 let order_code = arg_str(args, "order_code")
                     .map(|s| s.trim().to_uppercase())

@@ -1,4 +1,5 @@
 pub mod ai_classifier;
+pub mod account_aliases;
 pub mod banks;
 pub mod catalog;
 pub mod crypto;

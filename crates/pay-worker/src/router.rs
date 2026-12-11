@@ -211,7 +211,7 @@ pub fn build_router_inner() -> Router {
         )
         .route(
             "/api/bank-accounts/{id}",
-            delete(ledger_admin::delete_bank_account_by_id),
+            delete(ledger_admin::delete_bank_account_by_id).put(ledger_admin::put_bank_account),
         )
         .route(
             "/api/payment-links",

@@ -125,7 +125,10 @@ pub async fn get_staff_feed(
             Ok(t) => t,
             Err(e) => return error_json(StatusCode::INTERNAL_SERVER_ERROR, &e.0),
         };
-    let all_accounts = list_bank_accounts(&db, &iso).await.unwrap_or_default();
+    let mut all_accounts = list_bank_accounts(&db, &iso).await.unwrap_or_default();
+    for account in &mut all_accounts {
+        account.aliases.clear();
+    }
     let allowed_banks: Vec<String> = settings
         .staff_allowed_banks
         .iter()

@@ -4,18 +4,19 @@ use axum::response::Response;
 use http::{header, HeaderMap, Method, StatusCode, Uri};
 use pay_core::crypto::generate_random_secret;
 use pay_core::db::{
-    add_bank_account, bulk_delete_transactions, cancel_payment_link, create_payment_link,
-    create_webhook, delete_bank_account, delete_payment_link, delete_push_subscriptions_for_sessions,
-    delete_staff_push_subscriptions, delete_transaction, delete_webhook,
-    dismiss_inbound_event, epoch_ms_to_iso, export_transactions_csv, get_dashboard_summary,
-    get_delivery_by_id, get_inbound_event, get_settings, get_transaction_detail, get_webhook_by_id,
-    is_masked_secret_placeholder, list_bank_accounts, list_deliveries, list_inbound_events,
-    list_payment_links, list_transactions, list_webhooks, mask_secret_preview,
-    recompute_transaction_webhook_status, redact_settings_for_client,
-    reset_deliveries_for_retry_lease, resolve_allowed_admin_emails, resolve_runtime_secrets,
-    revoke_google_admin_sessions, set_default_bank_account, update_settings, update_transaction,
-    update_webhook, CreatePaymentLinkInput, InboundEventFilters, TransactionQueryFilters,
-    UpdateTransactionError, WebhookInput,
+    bulk_delete_transactions, cancel_payment_link, create_payment_link, create_webhook,
+    delete_bank_account, delete_payment_link, delete_push_subscriptions_for_sessions,
+    delete_staff_push_subscriptions, delete_transaction, delete_webhook, dismiss_inbound_event,
+    epoch_ms_to_iso, export_transactions_csv, get_dashboard_summary, get_delivery_by_id,
+    get_inbound_event, get_settings, get_transaction_detail, get_webhook_by_id,
+    is_masked_secret_placeholder,
+    links_accounts::{add_bank_account_with_aliases, update_account_aliases},
+    list_bank_accounts, list_deliveries, list_inbound_events, list_payment_links,
+    list_transactions, list_webhooks, mask_secret_preview, recompute_transaction_webhook_status,
+    redact_settings_for_client, reset_deliveries_for_retry_lease, resolve_allowed_admin_emails,
+    resolve_runtime_secrets, revoke_google_admin_sessions, set_default_bank_account,
+    update_settings, update_transaction, update_webhook, CreatePaymentLinkInput,
+    InboundEventFilters, TransactionQueryFilters, UpdateTransactionError, WebhookInput,
 };
 use pay_core::dispatcher::{
     dispatch_webhooks_for_transaction, execute_delivery_by_id, retry_transaction_deliveries,
@@ -819,6 +820,7 @@ pub async fn get_bank_accounts(
 
 #[derive(Deserialize)]
 pub struct AddBankAccountBody {
+    aliases: Option<Value>,
     bank_code: String,
     account_number: String,
     account_holder: String,
@@ -843,13 +845,14 @@ pub async fn post_bank_account(
             Ok(p) => p,
             Err(r) => return r,
         };
-    match add_bank_account(
+    match add_bank_account_with_aliases(
         &ctx.db,
         &payload.bank_code,
         &payload.account_number,
         &payload.account_holder,
         payload.default_prefix.as_deref(),
         payload.is_default.unwrap_or(false),
+        payload.aliases.as_ref(),
         &now_iso(),
     )
     .await
@@ -859,6 +862,30 @@ pub async fn post_bank_account(
             StatusCode::CREATED,
             &[],
         ),
+        Err(e) => error_json(StatusCode::BAD_REQUEST, &e),
+    }
+}
+
+#[worker::send]
+pub async fn put_bank_account(
+    State(state): State<AppState>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+    body: Body,
+) -> Response<Body> {
+    let ctx = match require_admin(&state, &method, &uri, &headers).await {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    let payload: Value = match read_bounded_json_body(&headers, body, MAX_ADMIN_JSON_BYTES).await {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    match update_account_aliases(&ctx.db, id, &payload["aliases"], &now_iso()).await {
+        Ok(Some(rows)) => json_response(&serde_json::json!({ "data": rows }), StatusCode::OK, &[]),
+        Ok(None) => error_json(StatusCode::NOT_FOUND, "Không tìm thấy tài khoản"),
         Err(e) => error_json(StatusCode::BAD_REQUEST, &e),
     }
 }

@@ -146,6 +146,85 @@ async function runtime(rust, outboundUrls) {
   );
 }
 
+async function checkAccountAliases(mf, db, rpc) {
+  const origin = 'https://parity.test';
+  let cookie = '';
+  async function api(path, method = 'GET', body, expected = 200) {
+    const res = await mf.dispatchFetch(origin + '/api/' + path, {
+      method,
+      headers: { origin, cookie, 'content-type': 'application/json', 'x-api-key': 'fixture-ingest' },
+      body: JSON.stringify(body),
+    });
+    const text = await res.text();
+    assert.equal(res.status, expected, path + ' ' + text.slice(0, 300));
+    if (path === 'auth/login') cookie = res.headers.get('set-cookie').split(';')[0];
+    return JSON.parse(text);
+  }
+  await api('auth/login', 'POST', { password: 'fixture-admin' });
+  const path = 'bank-accounts';
+  const first = await api(path + '/1', 'PUT', { aliases: 'Quỹ chung; quy-chung, Đi chợ' });
+  assert.deepEqual(first.data[0].aliases, ['Quỹ chung', 'Đi chợ']);
+  const second = { bank_code: 'VCB', account_number: '222226789', account_holder: 'TEST', aliases: ['di cho'], is_default: true };
+  const conflict = await api(path, 'POST', second, 400);
+  assert.match(conflict.error, /Bí danh đã được dùng/);
+  assert.deepEqual(await api(path), first);
+  const next = await api(path, 'POST', { ...second, aliases: ['Học phí'] }, 201);
+  const id = next.data[0].id;
+  await api(path + '/' + id, 'PUT', { aliases: ['quychung'] }, 400);
+  await api(path + '/' + id, 'PUT', { aliases: '123456' }, 400);
+  assert.deepEqual(await api(path), next);
+  const other = await api(path, 'POST', { ...second, bank_code: 'ACB', aliases: 'Quy chung' }, 201);
+  const otherId = other.data[0].id;
+  const manual = await rpc('tools/call', {
+    name: 'record_manual_transaction',
+    arguments: { amount: 82345, account_number: 'Di cho', reference_code: 'ALIAS-MCP' },
+  });
+  assert.equal(manual.structuredContent.transaction.bank_code, 'VCB');
+  assert.equal(manual.structuredContent.transaction.account_number, account);
+  const cake = await api(path, 'POST', {
+    bank_code: 'CAKE', account_number: '456700001', account_holder: 'CAKE TEST', aliases: 'Quy van hanh',
+  }, 201);
+  assert.ok(cake.data.some((a) => a.bank_code === 'CAKE'));
+  const preview = await rpc('tools/call', {
+    name: 'parse_bank_message',
+    arguments: {
+      sender: 'CAKE BANK',
+      text: 'Số dư tài khoản Quỹ vận hành vừa tăng 50.000 đ. Nội dung: nhận tiền từ VPBank. Số dư hiện tại của tài khoản Quỹ vận hành là 2.000.000 đ',
+      ai_mode: 'off',
+    },
+  });
+  assert.equal(preview.structuredContent.parsed.bank_code, 'CAKE');
+  assert.equal(preview.structuredContent.parsed.account_number, '456700001');
+  assert.equal(preview.structuredContent.normalized.account, '456700001');
+  let i = 0;
+  for (const [bank, raw, expectedBank, expectedNumber] of [
+    ['VCB', 'quy-chung', 'VCB', account],
+    ['ACB', 'QuyChung', 'ACB', second.account_number],
+    ['OTHER', 'quychung', 'OTHER', 'quychung'],
+    ['OTHER', 'dicho', 'VCB', account],
+    ['TPB', 'dicho', 'TPB', 'dicho'],
+    ['ACB', 'dicho', 'ACB', 'dicho'],
+    ['VCB', 'xxx6789', 'VCB', 'xxx6789'],
+    ['VCB', '22***789', 'VCB', second.account_number],
+  ]) {
+    const { transaction: tx } = await api('ingest/webhook', 'POST', {
+      bank_code: bank, account_number: raw, amount: 81000 + ++i, reference_code: 'ALIAS-' + i,
+    });
+    assert.equal(tx.bank_code, expectedBank, raw);
+    assert.equal(tx.account_number, expectedNumber, raw);
+    if (bank === 'OTHER' && expectedBank === 'VCB') assert.equal(tx.bank_name, first.data[0].bank_name);
+  }
+  await api('transactions/1', 'PUT', { bank_code: 'VCB', account_number: 'hoc phi' });
+  assert.equal((await api('transactions/1')).data.account_number, second.account_number);
+  const { data: dashboard } = await api('dashboard');
+  assert.ok(dashboard.account_summaries.some((a) => a.bank_code === 'VCB' && a.account_number === 'xxx6789'));
+  await api(path + '/' + otherId, 'DELETE');
+  assert.equal((await db.prepare('SELECT count(*) AS n FROM bank_account_aliases WHERE account_id = ?').bind(otherId).first()).n, 0);
+  await api(path + '/' + id, 'PUT', { aliases: '' });
+  assert.deepEqual((await api(path)).data.find((a) => a.id === id).aliases, []);
+  return (await api(path)).data;
+}
+
 async function run(rust) {
   const outboundUrls = [];
   const mf = await runtime(rust, outboundUrls);
@@ -217,12 +296,14 @@ async function run(rust) {
     assert.equal(redirect.isError, true);
     assert.match(redirect.structuredContent.error, /chuyển hướng HTTP 307/);
     assert.deepEqual(outboundUrls.slice(previousRequests), ['https://ai.example.com/v1/models']);
+    outputs.push({ name: 'account aliases', data: await checkAccountAliases(mf, db, rpc) });
     const state = {};
     for (const table of [
       'transactions',
       'inbound_events',
       'payment_links',
       'bank_accounts',
+      'bank_account_aliases',
       'settings',
       'webhooks',
       'webhook_deliveries',

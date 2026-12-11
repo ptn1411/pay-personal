@@ -32,7 +32,7 @@ import {
 import { inspectCatalogPayload } from '../shared/catalog';
 import { fetchRemoteCatalogPayload, loadMergedCatalog, readResponseBytesBounded } from './catalog-fetcher';
 import { renderVietQrPng } from './qr-png';
-import { generateVietQRPayload, normalizeAccountNumber } from '../shared/vietqr';
+import { foldAccountAlias, generateVietQRPayload, normalizeAccountNumber, parseAccountAliases } from '../shared/vietqr';
 import {
   buildParserAiStatus,
   classifyWithWorkersAi,
@@ -265,6 +265,36 @@ async function readJsonBody<T = Record<string, unknown>>(
     if (err instanceof HttpError) throw err;
     throw new HttpError(400, 'Dữ liệu JSON gửi lên không hợp lệ');
   }
+}
+
+async function saveBankAccount(
+  db: D1Database,
+  statements: D1PreparedStatement[],
+  id: number | null,
+  raw: unknown,
+): Promise<Response> {
+  if (id !== null || raw != null) {
+    let aliases: string[];
+    try {
+      aliases = parseAccountAliases(raw);
+    } catch (err) {
+      return json({ error: (err as Error).message }, 400);
+    }
+    // A new account has the largest AUTOINCREMENT id inside this atomic batch.
+    statements.push(db.prepare(`INSERT INTO bank_account_aliases (account_id, position, bank_code, alias_key, alias)
+      SELECT b.id, j.key, b.bank_code, json_extract(j.value, '$[0]'), json_extract(j.value, '$[1]')
+      FROM bank_accounts b, json_each(?) j WHERE b.id = COALESCE(?, (SELECT MAX(id) FROM bank_accounts))`)
+      .bind(JSON.stringify(aliases.map((a) => [foldAccountAlias(a), a])), id));
+  }
+  try {
+    await db.batch(statements);
+  } catch (err) {
+    if (String(err).includes('UNIQUE constraint failed: bank_account_aliases')) {
+      return json({ error: 'Bí danh đã được dùng cho tài khoản khác trong cùng ngân hàng.' }, 400);
+    }
+    throw err;
+  }
+  return json({ data: await listBankAccounts(db) }, id === null ? 201 : 200);
 }
 
 function isSameOriginMutation(request: Request, expectedOrigin: string): boolean {
@@ -1562,7 +1592,7 @@ async function handleApiRequest(
       data: {
         app_title: staff.appTitle,
         allowed_banks: staff.allowedBanks,
-        bank_accounts: filteredAccounts,
+        bank_accounts: filteredAccounts.map((a) => ({ ...a, aliases: [] })),
         transactions,
       },
     });
@@ -2268,6 +2298,7 @@ async function handleVisionVerifyReceipt(params: {
     }
     if (method === 'POST') {
       const body = await readJsonBody<{
+        aliases?: string | string[];
         bank_code?: string;
         account_number?: string;
         account_holder?: string;
@@ -2296,19 +2327,21 @@ async function handleVisionVerifyReceipt(params: {
           body.is_default ? 1 : 0,
           nowIso,
         );
-      if (body.is_default) {
-        await env.DB.batch([
-          env.DB.prepare('UPDATE bank_accounts SET is_default = 0'),
-          insertStmt,
-        ]);
-      } else {
-        await insertStmt.run();
-      }
-      return json({ data: await listBankAccounts(env.DB) }, 201);
+      const statements = body.is_default ? [env.DB.prepare('UPDATE bank_accounts SET is_default = 0')] : [];
+      statements.push(insertStmt);
+      return saveBankAccount(env.DB, statements, null, body.aliases);
     }
   }
 
   const bankAccMatch = path.match(/^\/api\/bank-accounts\/(\d+)(?:\/(default))?$/);
+  if (bankAccMatch && !bankAccMatch[2] && method === 'PUT') {
+    const id = Number(bankAccMatch[1]);
+    const body = await readJsonBody<{ aliases: string | string[] }>(request);
+    const exists = await env.DB.prepare('SELECT id FROM bank_accounts WHERE id = ?').bind(id).first();
+    if (!exists) return json({ error: 'Không tìm thấy tài khoản' }, 404);
+    const clear = env.DB.prepare('DELETE FROM bank_account_aliases WHERE account_id = ?').bind(id);
+    return saveBankAccount(env.DB, [clear], id, body.aliases);
+  }
   if (bankAccMatch && bankAccMatch[2] === 'default' && method === 'POST') {
     const id = Number(bankAccMatch[1]);
     const exists = await env.DB.prepare('SELECT id FROM bank_accounts WHERE id = ?').bind(id).first<{ id: number }>();

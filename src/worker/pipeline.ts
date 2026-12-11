@@ -24,7 +24,7 @@ import {
   validateUniversalOutput,
 } from '../shared/universal-parser';
 import { findBank } from '../shared/banks';
-import { normalizeAccountNumber } from '../shared/vietqr';
+import { matchSavedBankAccount, normalizeAccountNumber } from '../shared/vietqr';
 import {
   buildAiClassifierPrompts,
   classifyWithWorkersAi,
@@ -34,6 +34,7 @@ import {
 import { sha256Hex } from './crypto';
 import {
   ensureSchema,
+  readBankAccounts,
   getSettings,
   getTransactionDetail,
   getUniversalParserConfig,
@@ -270,6 +271,18 @@ export async function previewDuplicateTransaction(params: {
   };
 }
 
+async function resolveSavedAccount(db: D1Database, parsed: ParsedTransactionResult): Promise<ParsedTransactionResult> {
+  const raw = parsed.account_number;
+  if (!parsed.is_transaction || parsed.amount <= 0 || !raw || /^\d{7,}$/.test(raw)) return parsed;
+  const code = !parsed.bank_code.trim() || parsed.bank_code.toUpperCase() === 'OTHER'
+    ? findBank(parsed.bank_name)?.code || parsed.bank_code
+    : parsed.bank_code;
+  const matched = matchSavedBankAccount(code, raw, await readBankAccounts(db));
+  return matched
+    ? { ...parsed, bank_code: matched.bank_code, bank_name: matched.bank_name, account_number: matched.account_number }
+    : parsed;
+}
+
 async function commitParsedTransaction(params: {
   db: D1Database;
   env: Env;
@@ -284,13 +297,14 @@ async function commitParsedTransaction(params: {
   settings?: AppSettings;
   waitUntil?: (promise: Promise<unknown>) => void;
 }): Promise<IngestOutcome> {
-  const { db, env, channel, sender, recipient, subject, preview, rawData, parsed, waitUntil } = params;
+  const { db, env, channel, sender, recipient, subject, preview, rawData, waitUntil } = params;
   const settings = params.settings ?? (await (async () => {
     await ensureSchema(db);
     return getSettings(db, env);
   })());
   const nowIso = new Date().toISOString();
 
+  const parsed = await resolveSavedAccount(db, params.parsed);
   const eventKey = await computeEventKey(String(channel), params.externalEventId, parsed);
 
   // Layer 1 Idempotency check on (channel, external_event_id): atomic claim via ON CONFLICT DO NOTHING
@@ -1202,7 +1216,7 @@ export function parseWebhookPayload(
   if (body.transaction && typeof body.transaction === 'object') {
     const t = body.transaction as Record<string, unknown>;
     const em = (body.email && typeof body.email === 'object' ? body.email : {}) as Record<string, unknown>;
-    const rawBank = String(t.bank || 'OTHER');
+    const rawBank = String(t.bank_code || t.bank || t.bank_name || body.bank_code || body.bank || 'OTHER');
     const bankInfo = findBank(rawBank);
     const rawNum = Number(t.amount || 0);
     const amount = Number.isFinite(rawNum) ? Math.abs(rawNum) : 0;
@@ -1212,7 +1226,7 @@ export function parseWebhookPayload(
     const orderId = extractOrderId(desc, orderPrefixes);
     const ownerAccRaw =
       direction === 'debit'
-        ? t.sender_account || t.account_number || t.receiver_account
+        ? t.sender_account || t.account_number
         : t.receiver_account || t.account_number;
     const rawBalance = t.balance_after !== null && t.balance_after !== undefined ? Number(t.balance_after) : null;
 
@@ -1225,7 +1239,7 @@ export function parseWebhookPayload(
       order_id: orderId,
       reference_code: t.transaction_id ? String(t.transaction_id) : null,
       account_number: ownerAccRaw
-        ? normalizeAccountNumber(String(ownerAccRaw).replace(/\s*[-–].*$/, '')) || null
+        ? normalizeAccountNumber(String(ownerAccRaw).replace(/^([0-9xX* ]+)[-–]\s*[^0-9\s].*$/, '$1')) || null
         : null,
       sender_name: t.sender_name ? String(t.sender_name) : null,
       sender_account: t.sender_account ? String(t.sender_account) : null,
@@ -1249,7 +1263,7 @@ export function parseWebhookPayload(
 
   // Shape B: SePay / Casso 12-field JSON { gateway, transferAmount, transferType: 'in' | 'out', content, code, accountNumber, referenceCode, ... }
   if (body.transferAmount !== undefined || body.gateway !== undefined) {
-    const rawGateway = String(body.gateway || 'OTHER');
+    const rawGateway = String(body.bank_code || body.gateway || body.bank || 'OTHER');
     const bankInfo = findBank(rawGateway);
     const rawAmt = Number(body.transferAmount || 0);
     const amount = Number.isFinite(rawAmt) ? Math.abs(rawAmt) : 0;
@@ -1783,6 +1797,12 @@ export async function evaluateNotificationPipeline(params: {
     }
   }
 
+  const resolved = await resolveSavedAccount(params.db, finalParsed);
+  const accountMatched = resolved !== finalParsed;
+  if (accountMatched) {
+    finalParsed = resolved;
+    finalNormalized = { ...finalNormalized, account: resolved.account_number };
+  }
   const finalValid = Boolean(finalParsed.is_transaction && finalParsed.amount > 0);
   const channel = sanitizeSourceName(envelope.source);
   const duplicateCheck = await previewDuplicateTransaction({
@@ -1793,7 +1813,7 @@ export async function evaluateNotificationPipeline(params: {
   });
 
   // Sync engine view when AI refined or rejected the transaction
-  const effectiveEngine: UniversalParserEngineResult = usedAi
+  const effectiveEngine: UniversalParserEngineResult = usedAi || accountMatched
     ? {
         ...engine,
         matched: finalValid,

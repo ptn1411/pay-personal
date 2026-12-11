@@ -1,7 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { X, RotateCw, Trash2, Clock, FileCode2, Send, ArrowRight, Printer, Volume2, Pencil, Check } from 'lucide-react';
 import { VIETQR_BANKS } from '../../shared/banks';
-import type { TransactionDirection, TransactionRecord } from '../../shared/types';
+import type { BankAccountRecord, TransactionDirection, TransactionRecord } from '../../shared/types';
 import { formatVND } from '../../shared/vietqr';
 import { buildTransactionTtsPrompt } from '../../shared/vn-speech';
 import { api } from '../api';
@@ -89,6 +89,7 @@ export function TransactionDetailDrawer({
   const [isEditing, setIsEditing] = useState(false);
   const [saving, setSaving] = useState(false);
   const [resendWebhooks, setResendWebhooks] = useState(false);
+  const [savedAccounts, setSavedAccounts] = useState<BankAccountRecord[]>([]);
   const [draft, setDraft] = useState<TransactionEditDraft | null>(null);
   const { notify } = useToast();
 
@@ -134,6 +135,18 @@ export function TransactionDetailDrawer({
       setDraft(null);
     }
   }, [transactionId, refreshTrigger, notify]);
+
+  useEffect(() => {
+    if (!isEditing) return;
+    let active = true;
+    setSavedAccounts([]);
+    void api.listBankAccounts().then(({ data }) => {
+      if (active) setSavedAccounts(data);
+    }).catch(() => {
+      if (active) notify('Không tải được danh sách tài khoản', 'error');
+    });
+    return () => { active = false; };
+  }, [isEditing, notify]);
 
   const beginEdit = (record: TransactionRecord) => {
     setConfirmDelete(false);
@@ -437,7 +450,7 @@ export function TransactionDetailDrawer({
                           id="edit-tx-bank"
                           className="input"
                           value={draft.bank_code}
-                          onChange={(e) => setDraft({ ...draft, bank_code: e.target.value })}
+                          onChange={(e) => setDraft({ ...draft, bank_code: e.target.value, account_number: "" })}
                         >
                           {!VIETQR_BANKS.some((b) => b.code.toUpperCase() === draft.bank_code.toUpperCase()) && (
                             <option value={draft.bank_code}>
@@ -496,15 +509,34 @@ export function TransactionDetailDrawer({
 
                       <div>
                         <label className="field-label" htmlFor="edit-tx-account" style={{ display: 'block', marginBottom: 5 }}>
-                          Số tài khoản
+                          Số tài khoản hoặc bí danh
                         </label>
+                        {savedAccounts.length > 0 && (
+                          <select
+                            aria-label="Chọn tài khoản đã lưu"
+                            className="input"
+                            style={{ marginBottom: 6 }}
+                            value={savedAccounts.find((a) => a.bank_code === draft.bank_code && a.account_number === draft.account_number)?.id ?? ''}
+                            onChange={(e) => {
+                              const selected = savedAccounts.find((a) => a.id === Number(e.target.value));
+                              if (selected) setDraft({ ...draft, bank_code: selected.bank_code, account_number: selected.account_number });
+                            }}
+                          >
+                            <option value="" disabled>Chọn tài khoản đã lưu</option>
+                            {savedAccounts.map((a) => (
+                              <option key={a.id} value={a.id}>
+                                {a.bank_name} · {a.account_number}{a.aliases?.length ? ` · ${a.aliases.join(', ')}` : ''}
+                              </option>
+                            ))}
+                          </select>
+                        )}
                         <input
                           id="edit-tx-account"
                           type="text"
                           className="input mono"
                           value={draft.account_number}
                           onChange={(e) => setDraft({ ...draft, account_number: e.target.value })}
-                          placeholder="Số tài khoản nhận/chi"
+                          placeholder="Nhập số tài khoản hoặc bí danh"
                         />
                       </div>
 

@@ -94,6 +94,7 @@ pub const BOOTSTRAP_STATEMENTS: &[&str] = &[
     is_default INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL
   )"#,
+    include_str!("../../../../migrations/0010_bank_account_aliases.sql"),
     r#"CREATE TABLE IF NOT EXISTS auth_rate_limits (
     ip TEXT PRIMARY KEY,
     fail_count INTEGER NOT NULL DEFAULT 0,

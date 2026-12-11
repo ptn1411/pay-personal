@@ -105,6 +105,8 @@ pub struct TransactionRecord {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BankAccountRecord {
+    #[serde(default)]
+    pub aliases: Vec<String>,
     pub id: i64,
     pub bank_code: String,
     pub bank_bin: String,

@@ -380,6 +380,10 @@ export function SettingsView({
   const [newBankCode, setNewBankCode] = useState('VCB');
   const [newAccNum, setNewAccNum] = useState('');
   const [newHolder, setNewHolder] = useState('');
+  const [newAccAliases, setNewAccAliases] = useState('');
+  const [editingAliasAccId, setEditingAliasAccId] = useState<number | null>(null);
+  const [editingAliasInput, setEditingAliasInput] = useState('');
+  const [savingAliasId, setSavingAliasId] = useState<number | null>(null);
   const [newAccPrefix, setNewAccPrefix] = useState('DH');
   const [newMakeDefault, setNewMakeDefault] = useState(true);
   const [savingAcc, setSavingAcc] = useState(false);
@@ -941,10 +945,12 @@ export function SettingsView({
         account_number: cleanAccNum,
         account_holder: newHolder.trim().toUpperCase(),
         default_prefix: cleanPrefix,
+        aliases: newAccAliases,
         is_default: accounts.length === 0 || newMakeDefault,
       });
       setAccounts(res.data);
       setNewAccNum('');
+      setNewAccAliases('');
       setNewHolder('');
       setNewMakeDefault(false);
       onSettingsSaved?.();
@@ -953,6 +959,21 @@ export function SettingsView({
       notify(err instanceof Error ? err.message : 'Không thể lưu tài khoản ngân hàng', 'error');
     } finally {
       setSavingAcc(false);
+    }
+  };
+
+  const handleSaveAliases = async (id: number) => {
+    setSavingAliasId(id);
+    try {
+      const res = await api.updateBankAccount(id, { aliases: editingAliasInput });
+      setAccounts(res.data);
+      setEditingAliasAccId(null);
+      onSettingsSaved?.();
+      notify('Đã cập nhật bí danh cho tài khoản ngân hàng');
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Cập nhật bí danh thất bại', 'error');
+    } finally {
+      setSavingAliasId(null);
     }
   };
 
@@ -1422,6 +1443,59 @@ export function SettingsView({
                         <div style={{ fontSize: '12.5px', color: 'var(--ink-muted)', marginTop: 3 }}>
                           Chủ TK: <strong>{a.account_holder}</strong>
                         </div>
+                        {editingAliasAccId === a.id ? (
+                          <div style={{ display: 'flex', gap: 6, marginTop: 8, flexWrap: 'wrap', alignItems: 'center' }}>
+                            <input
+                              className="input"
+                              style={{ minWidth: 130, flex: 1, fontSize: '12.5px', padding: '5px 9px' }}
+                              aria-label="Bí danh tài khoản, cách nhau bằng dấu phẩy"
+                              disabled={savingAliasId !== null}
+                              placeholder="Ví chính, Quỹ chung"
+                              value={editingAliasInput}
+                              onChange={(e) => setEditingAliasInput(e.target.value)}
+                            />
+                            <button
+                              type="button"
+                              className="btn btn-sm btn-primary"
+                              disabled={savingAliasId === a.id}
+                              onClick={() => void handleSaveAliases(a.id)}
+                            >
+                              {savingAliasId === a.id ? 'Đang lưu...' : 'Lưu bí danh'}
+                            </button>
+                            <button
+                              type="button"
+                              className="btn btn-sm"
+                              disabled={savingAliasId !== null}
+                              onClick={() => setEditingAliasAccId(null)}
+                            >
+                              Huỷ
+                            </button>
+                          </div>
+                        ) : (
+                          <div style={{ display: 'flex', alignItems: 'center', gap: 6, marginTop: 5, flexWrap: 'wrap' }}>
+                            {a.aliases && a.aliases.length > 0 ? (
+                              a.aliases.map((al) => (
+                                <span key={al} className="badge badge-neutral" style={{ fontSize: '11.5px', whiteSpace: 'normal', overflowWrap: 'anywhere' }}>
+                                  {al}
+                                </span>
+                              ))
+                            ) : (
+                              <span style={{ fontSize: '11.5px', color: 'var(--ink-muted)' }}>Chưa có bí danh</span>
+                            )}
+                            <button
+                              type="button"
+                              className="btn btn-sm btn-ghost"
+                              style={{ padding: '2px 7px', fontSize: '11.5px' }}
+                              disabled={savingAliasId !== null}
+                              onClick={() => {
+                                setEditingAliasAccId(a.id);
+                                setEditingAliasInput((a.aliases || []).join(', '));
+                              }}
+                            >
+                              Sửa bí danh
+                            </button>
+                          </div>
+                        )}
                       </div>
 
                       <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
@@ -1525,6 +1599,19 @@ export function SettingsView({
                   />
                 </label>
               </div>
+
+              <label className="field">
+                <span className="field-label">Bí danh để nhận diện giao dịch (tuỳ chọn)</span>
+                <input
+                  className="input"
+                  placeholder="Ví chính, Quỹ chung"
+                  value={newAccAliases}
+                  onChange={(e) => setNewAccAliases(e.target.value)}
+                />
+                <small style={{ color: 'var(--ink-muted)' }}>
+                  Ngăn cách bằng dấu phẩy. Mỗi bí danh chỉ dùng cho một tài khoản trong cùng ngân hàng và không thay đổi số tài khoản trên mã QR.
+                </small>
+              </label>
 
               <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap' }}>
                 <label style={{ display: 'inline-flex', alignItems: 'center', gap: 8, fontSize: '13px', cursor: 'pointer' }}>

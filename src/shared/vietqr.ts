@@ -40,6 +40,79 @@ export function normalizeAccountNumber(raw: string | number | null | undefined):
   return String(raw ?? '').replace(/[\s\u00A0\-.]+/g, '');
 }
 
+export interface SavedBankAccountCandidate {
+  bank_code: string;
+  bank_name?: string | null;
+  account_number: string;
+  aliases?: string[];
+  is_default?: boolean;
+}
+
+export function foldAccountAlias(raw: string | null | undefined): string {
+  return String(raw ?? '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/đ/g, 'd')
+    .replace(/Đ/g, 'D')
+    .toLowerCase()
+    .replace(/[^a-z0-9]/g, '');
+}
+
+const accountMask = /^(\d*)[xX*]+(\d*)$/;
+
+export function parseAccountAliases(raw: unknown): string[] {
+  const error = 'Mỗi bí danh cần có chữ, từ 2 đến 60 ký tự, tối đa 20 bí danh và không được là số tài khoản bị che.';
+  const out = new Map<string, string>();
+  for (const value of Array.isArray(raw) ? raw : [raw]) {
+    if (typeof value !== 'string') throw new Error(error);
+    for (const part of value.split(/[,;\r\n]+/)) {
+      const alias = part.replace(/\s+/g, ' ').trim();
+      if (!alias) continue;
+      const key = foldAccountAlias(alias);
+      if (key.length < 2 || !/[a-z]/.test(key) || [...alias].length > 60 || accountMask.test(normalizeAccountNumber(alias))) {
+        throw new Error(error);
+      }
+      if (!out.has(key)) out.set(key, alias);
+      if (out.size > 20) throw new Error(error);
+    }
+  }
+  return [...out.values()];
+}
+
+// Never use the default account to break a tie or look outside an explicit bank.
+export function matchSavedBankAccount<T extends SavedBankAccountCandidate>(
+  bankCode: string | null | undefined,
+  rawAccountNumber: string | null | undefined,
+  savedAccounts: T[],
+): T | null {
+  const canonical = (code: string) => findBank(code)?.code || code.trim().toUpperCase();
+  const code = canonical(bankCode || '');
+  const number = normalizeAccountNumber(rawAccountNumber);
+  if (code === 'CASH' || !number || !savedAccounts.length) return null;
+  const unknownBank = !code || code === 'OTHER';
+  const candidates = savedAccounts.filter((a) => unknownBank || a.bank_code === code || canonical(a.bank_code) === code);
+  const unique = (hits: T[]) => hits.length === 1 ? hits[0] : null;
+  const exact = candidates.filter((a) => normalizeAccountNumber(a.account_number) === number);
+  if (exact.length) return unknownBank ? null : unique(exact);
+  const mask = number.match(accountMask);
+  if (mask) {
+    const [, prefix, suffix] = mask;
+    const visible = prefix.length + suffix.length;
+    if (unknownBank || visible < 3) return null;
+    return unique(candidates.filter((a) => {
+      const n = normalizeAccountNumber(a.account_number);
+      return n.length > visible && n.startsWith(prefix) && n.endsWith(suffix);
+    }));
+  }
+  if (/^\d+$/.test(number)) {
+    if (unknownBank || number.length < 3 || number.length > 6) return null;
+    return unique(candidates.filter((a) => normalizeAccountNumber(a.account_number).endsWith(number)));
+  }
+  const key = foldAccountAlias(number);
+  if (key.length < 2 || !/[a-z]/.test(key)) return null;
+  return unique(candidates.filter((a) => a.aliases?.some((alias) => foldAccountAlias(alias) === key)));
+}
+
 /**
  * Generates an EMVCo NAPAS 247 VietQR string for local QR rendering (no third-party API required).
  */

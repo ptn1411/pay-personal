@@ -343,6 +343,7 @@ fn open_api_key_crud_and_queries_end_to_end() {
 
         let bank_dto = to_open_api_bank_account(
             &BankAccountRecord {
+                aliases: vec![],
                 id: 1,
                 bank_code: "MB".into(),
                 bank_bin: "970422".into(),

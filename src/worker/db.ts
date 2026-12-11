@@ -28,7 +28,7 @@ import {
   parseUniversalParserConfigJson,
 } from '../shared/universal-parser';
 import { DEFAULT_AUTHORIZED_EMAIL_SENDERS, findBank } from '../shared/banks';
-import { normalizeAccountNumber } from '../shared/vietqr';
+import { matchSavedBankAccount, normalizeAccountNumber } from '../shared/vietqr';
 import { sanitizeHalftonePreset } from '../shared/halftone';
 import {
   DEFAULT_CATALOG_MAPPING,
@@ -184,6 +184,15 @@ const BOOTSTRAP_STATEMENTS = [
     default_prefix TEXT NOT NULL DEFAULT 'DH',
     is_default INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS bank_account_aliases (
+    account_id INTEGER NOT NULL REFERENCES bank_accounts(id) ON DELETE CASCADE,
+    position INTEGER NOT NULL,
+    bank_code TEXT NOT NULL,
+    alias_key TEXT NOT NULL,
+    alias TEXT NOT NULL,
+    PRIMARY KEY (account_id, position),
+    UNIQUE (bank_code, alias_key)
   )`,
   `CREATE TABLE IF NOT EXISTS auth_rate_limits (
     ip TEXT PRIMARY KEY,
@@ -1784,7 +1793,15 @@ export async function updateTransaction(
     nextBankName = findBank(nextBankCode)?.shortName || nextBankCode;
   }
 
-  const nextAccount = normalizeNullableStringPatch(patch.account_number, existing.account_number, 40);
+  let nextAccount = normalizeNullableStringPatch(patch.account_number, existing.account_number, 60);
+  if (patch.account_number !== undefined && nextAccount) {
+    const matched = matchSavedBankAccount(nextBankCode, nextAccount, await readBankAccounts(db));
+    if (matched) {
+      nextBankCode = matched.bank_code;
+      nextBankName = matched.bank_name;
+      nextAccount = matched.account_number;
+    }
+  }
   const nextOrderId = normalizeNullableStringPatch(patch.order_id, existing.order_id, 64, true);
   const nextRef = normalizeNullableStringPatch(patch.reference_code, existing.reference_code, 80);
   const nextSender = normalizeNullableStringPatch(patch.sender_name, existing.sender_name, 120);
@@ -1996,6 +2013,10 @@ function getVietnamDateString(date: Date): string {
   return vn.toISOString().slice(0, 10);
 }
 
+const BANK_ACCOUNTS_SQL = `SELECT b.*, (SELECT json_group_array(alias) FROM
+    (SELECT alias FROM bank_account_aliases WHERE account_id = b.id ORDER BY position)
+  ) AS aliases_json FROM bank_accounts b ORDER BY is_default DESC, id ASC`;
+
 function mapBankAccountRow(r: Record<string, unknown>): BankAccountRecord {
   return {
     id: Number(r.id),
@@ -2004,6 +2025,7 @@ function mapBankAccountRow(r: Record<string, unknown>): BankAccountRecord {
     bank_name: String(r.bank_name),
     account_number: normalizeAccountNumber(r.account_number as string | null | undefined),
     account_holder: String(r.account_holder),
+    aliases: JSON.parse(String(r.aliases_json || '[]')),
     default_prefix: String(r.default_prefix || 'DH'),
     is_default: Boolean(Number(r.is_default)),
     created_at: String(r.created_at || ''),
@@ -2011,6 +2033,7 @@ function mapBankAccountRow(r: Record<string, unknown>): BankAccountRecord {
 }
 
 function resolveAccountSummaryEntry(
+  saved: BankAccountRecord[],
   accSummaryMap: Map<string, AccountBalanceSummary>,
   rawBankCode: string,
   rawAccountNumber: string | null | undefined,
@@ -2018,40 +2041,23 @@ function resolveAccountSummaryEntry(
 ): { key: string; entry: AccountBalanceSummary } {
   const code = String(rawBankCode || 'OTHER').toUpperCase();
   const rawAcc = normalizeAccountNumber(rawAccountNumber);
-  const maskedSuffix = rawAcc.match(/^[xX*]+(\d{4,})$/)?.[1];
-
-  let targetKey: string | undefined;
-  if (rawAcc) {
-    const exactKey = `${code}::${rawAcc}`;
-    if (accSummaryMap.has(exactKey)) {
-      targetKey = exactKey;
-    } else if (maskedSuffix) {
-      for (const [k, item] of accSummaryMap.entries()) {
-        if (item.bank_code.toUpperCase() === code && normalizeAccountNumber(item.account_number).endsWith(maskedSuffix)) {
-          targetKey = k;
-          break;
-        }
-      }
-    }
+  const match = matchSavedBankAccount(code, rawAcc, saved);
+  const targetKey = match
+    ? `${match.bank_code.toUpperCase()}::${match.account_number}`
+    : `${code}::${rawAcc || 'DEFAULT'}`;
+  if (!accSummaryMap.has(targetKey)) {
+    accSummaryMap.set(targetKey, {
+      bank_code: code,
+      bank_name: fallbackBankName?.trim() || findBank(code)?.shortName || code,
+      account_number: rawAcc || 'Chưa rõ STK',
+      account_holder: null,
+      latest_balance: null,
+      today_credit: 0,
+      today_debit: 0,
+      today_count: 0,
+      last_tx_at: null,
+    });
   }
-
-  if (!targetKey) {
-    targetKey = `${code}::${rawAcc || 'DEFAULT'}`;
-    if (!accSummaryMap.has(targetKey)) {
-      accSummaryMap.set(targetKey, {
-        bank_code: code,
-        bank_name: fallbackBankName?.trim() || findBank(code)?.shortName || code,
-        account_number: rawAcc || 'Chưa rõ STK',
-        account_holder: null,
-        latest_balance: null,
-        today_credit: 0,
-        today_debit: 0,
-        today_count: 0,
-        last_tx_at: null,
-      });
-    }
-  }
-
   return { key: targetKey, entry: accSummaryMap.get(targetKey)! };
 }
 
@@ -2096,7 +2102,7 @@ export async function getDashboardSummary(db: D1Database): Promise<DashboardSumm
        WHERE status = 'forward_confirmation'
        ORDER BY id DESC LIMIT 5`,
     ),
-    db.prepare('SELECT * FROM bank_accounts ORDER BY is_default DESC, id ASC'),
+    db.prepare(BANK_ACCOUNTS_SQL),
     db.prepare(
       'SELECT bank_code, account_number, MAX(transaction_date) AS last_tx_at FROM transactions GROUP BY bank_code, account_number',
     ),
@@ -2155,6 +2161,7 @@ export async function getDashboardSummary(db: D1Database): Promise<DashboardSumm
   for (const r of lastTxRes.results as Array<{ bank_code: string; account_number: string | null; last_tx_at: string }>) {
     const code = String(r.bank_code || 'OTHER').toUpperCase();
     const { entry } = resolveAccountSummaryEntry(
+      savedAccounts,
       accSummaryMap,
       code,
       r.account_number,
@@ -2174,7 +2181,7 @@ export async function getDashboardSummary(db: D1Database): Promise<DashboardSumm
     transaction_date: string;
   }>) {
     if (r.balance_after === null || r.balance_after === undefined) continue;
-    const { key, entry } = resolveAccountSummaryEntry(accSummaryMap, r.bank_code, r.account_number, r.bank_name);
+    const { key, entry } = resolveAccountSummaryEntry(savedAccounts, accSummaryMap, r.bank_code, r.account_number, r.bank_name);
     const prevBalDate = latestBalanceDates.get(key);
     if (!prevBalDate || r.transaction_date > prevBalDate) {
       latestBalanceDates.set(key, r.transaction_date);
@@ -2209,6 +2216,7 @@ export async function getDashboardSummary(db: D1Database): Promise<DashboardSumm
 
       const code = String(r.bank_code || 'OTHER').toUpperCase();
       const { entry } = resolveAccountSummaryEntry(
+        savedAccounts,
         accSummaryMap,
         code,
         r.acc_num,
@@ -2491,12 +2499,14 @@ export async function getInboundEvent(db: D1Database, id: number): Promise<Inbou
   return row ? mapInboundRow(row, true) : null;
 }
 
+export async function readBankAccounts(db: D1Database): Promise<BankAccountRecord[]> {
+  const { results } = await db.prepare(BANK_ACCOUNTS_SQL).all<Record<string, unknown>>();
+  return results.map(mapBankAccountRow);
+}
+
 export async function listBankAccounts(db: D1Database): Promise<BankAccountRecord[]> {
   await ensureSchema(db);
-  const { results } = await db
-    .prepare('SELECT * FROM bank_accounts ORDER BY is_default DESC, id ASC')
-    .all<Record<string, unknown>>();
-  return results.map(mapBankAccountRow);
+  return readBankAccounts(db);
 }
 
 export function mapPaymentLinkRow(row: Record<string, unknown>): PaymentLinkRecord {

@@ -858,8 +858,8 @@ export const MCP_TOOLS: McpToolDef[] = [
       properties: {
         amount: { type: 'number', description: 'Số tiền VND (> 0)' },
         transaction_type: { type: 'string', enum: ['credit', 'debit'], description: 'Mặc định credit (tiền vào)' },
-        bank_code: { type: 'string', description: 'Mã ngân hàng (bỏ trống = dùng TK mặc định)' },
-        account_number: { type: 'string', description: 'Số tài khoản (bỏ trống = dùng TK mặc định)' },
+        bank_code: { type: 'string', description: 'Mã ngân hàng. Cần chỉ rõ nếu bí danh trùng giữa các ngân hàng.' },
+        account_number: { type: 'string', description: 'Số tài khoản hoặc bí danh. Chỉ dùng mặc định nếu cùng ngân hàng.' },
         sender_name: { type: 'string', description: 'Tên người chuyển' },
         order_code: { type: 'string', description: 'Mã đơn hàng liên kết' },
         description: { type: 'string', description: 'Nội dung chuyển khoản' },
@@ -2319,13 +2319,13 @@ async function executeMcpTool(
         const accounts = await listBankAccounts(env.DB);
         const defAcc = getDefaultBankAccount(accounts);
         const txType = args.transaction_type === 'debit' ? 'debit' : 'credit';
-        const bankCode =
-          typeof args.bank_code === 'string' && args.bank_code.trim()
-            ? args.bank_code.trim().toUpperCase()
-            : defAcc?.bank_code || 'TPB';
-        const bank = findBank(bankCode);
         const rawArgAcc = normalizeAccountNumber(typeof args.account_number === 'string' ? args.account_number : '');
-        const accountNumber = rawArgAcc || normalizeAccountNumber(defAcc?.account_number);
+        const explicitBank = typeof args.bank_code === 'string' ? args.bank_code.trim().toUpperCase() : '';
+        // A nickname without a bank must be unique across the whole shop.
+        const bankCode = explicitBank || (/[^\d]/.test(rawArgAcc) ? 'OTHER' : defAcc?.bank_code || 'TPB');
+        const bank = findBank(bankCode);
+        const fallback = defAcc?.bank_code === (bank?.code || bankCode) ? defAcc.account_number : '';
+        const accountNumber = rawArgAcc || normalizeAccountNumber(fallback);
         const orderCode = typeof args.order_code === 'string' ? args.order_code.trim().toUpperCase() : '';
         const refCode =
           typeof args.reference_code === 'string' && args.reference_code.trim()

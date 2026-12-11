@@ -1,3 +1,4 @@
+use crate::account_aliases::match_account;
 use crate::banks::find_bank;
 use crate::db::auth::{epoch_ms_to_iso, parse_iso_to_epoch_ms};
 use crate::db::executor::{
@@ -7,7 +8,7 @@ use crate::db::executor::{
 use crate::db::inbound::map_inbound_row;
 use crate::db::links_accounts::{map_payment_link_row, reconcile_payment_link_for_transaction};
 use crate::db::schema::ensure_schema;
-use crate::db::settings::list_bank_accounts;
+use crate::db::settings::{map_bank_account_row, read_bank_accounts, BANK_ACCOUNTS_SQL};
 use crate::db::webhooks::{map_delivery_row, recompute_transaction_webhook_status};
 use crate::types::{
     AccountBalanceSummary, DailySeriesPoint, DashboardSummary, PaymentLinkRecord, PaymentLinkStatus,
@@ -531,7 +532,7 @@ pub async fn update_transaction(
         existing.transaction_type
     };
 
-    let next_bank_code = if let Some(raw) = patch.get("bank_code") {
+    let mut next_bank_code = if let Some(raw) = patch.get("bank_code") {
         let code = value_to_trimmed_string(raw)
             .map(|s| truncate_chars(&s, 24).to_uppercase())
             .unwrap_or_default();
@@ -545,24 +546,32 @@ pub async fn update_transaction(
         existing.bank_code.clone()
     };
 
-    let next_bank_name = if let Some(name) = patch.get("bank_name").and_then(value_to_trimmed_string)
-    {
-        truncate_chars(&name, 80)
-    } else if next_bank_code != existing.bank_code {
-        find_bank(Some(&next_bank_code))
-            .map(|b| b.short_name.to_string())
-            .unwrap_or_else(|| next_bank_code.clone())
-    } else {
-        existing.bank_name.clone()
-    };
+    let mut next_bank_name =
+        if let Some(name) = patch.get("bank_name").and_then(value_to_trimmed_string) {
+            truncate_chars(&name, 80)
+        } else if next_bank_code != existing.bank_code {
+            find_bank(Some(&next_bank_code))
+                .map(|b| b.short_name.to_string())
+                .unwrap_or_else(|| next_bank_code.clone())
+        } else {
+            existing.bank_name.clone()
+        };
 
-    let next_account = normalize_nullable_string_patch(
+    let mut next_account = normalize_nullable_string_patch(
         patch,
         "account_number",
         existing.account_number.clone(),
-        40,
+        60,
         false,
     );
+    if patch.contains_key("account_number") && next_account.is_some() {
+        let saved = read_bank_accounts(db).await?;
+        if let Some(a) = match_account(&next_bank_code, next_account.as_deref(), &saved) {
+            next_bank_code = a.bank_code.clone();
+            next_bank_name = a.bank_name.clone();
+            next_account = Some(a.account_number.clone());
+        }
+    }
     let next_order_id =
         normalize_nullable_string_patch(patch, "order_id", existing.order_id.clone(), 64, true);
     let next_ref = normalize_nullable_string_patch(
@@ -932,6 +941,7 @@ fn vietnam_date_string(epoch_ms: i64) -> String {
 }
 
 fn resolve_account_summary_entry(
+    saved: &[crate::types::BankAccountRecord],
     acc_map: &mut BTreeMap<String, AccountBalanceSummary>,
     raw_bank_code: &str,
     raw_account_number: Option<&str>,
@@ -943,36 +953,17 @@ fn resolve_account_summary_entry(
         raw_bank_code.trim().to_uppercase()
     };
     let raw_acc = normalize_account_number(raw_account_number);
-    static MASKED_RE: OnceLock<Regex> = OnceLock::new();
-    let masked_re = MASKED_RE.get_or_init(|| Regex::new(r"^[xX*]+(\d{4,})$").unwrap());
-    let masked_suffix = masked_re
-        .captures(&raw_acc)
-        .and_then(|c| c.get(1))
-        .map(|m| m.as_str());
-
-    let mut target_key: Option<String> = None;
-    if !raw_acc.is_empty() {
-        let exact_key = format!("{code}::{raw_acc}");
-        if acc_map.contains_key(&exact_key) {
-            target_key = Some(exact_key);
-        } else if let Some(suf) = masked_suffix {
-            for (k, item) in acc_map.iter() {
-                if item.bank_code.to_uppercase() == code
-                    && normalize_account_number(Some(&item.account_number)).ends_with(suf)
-                {
-                    target_key = Some(k.clone());
-                    break;
-                }
-            }
-        }
+    if let Some(a) = match_account(&code, Some(&raw_acc), saved) {
+        return format!("{}::{}", a.bank_code.to_uppercase(), a.account_number);
     }
-
-    let key = target_key.unwrap_or_else(|| {
-        format!(
-            "{code}::{}",
-            if raw_acc.is_empty() { "DEFAULT" } else { &raw_acc }
-        )
-    });
+    let key = format!(
+        "{code}::{}",
+        if raw_acc.is_empty() {
+            "DEFAULT"
+        } else {
+            &raw_acc
+        }
+    );
     if !acc_map.contains_key(&key) {
         let bank_name = fallback_bank_name
             .map(str::trim)
@@ -1050,7 +1041,7 @@ pub async fn get_dashboard_summary(
                 vec![],
             ),
             DbStatement::new(
-                "SELECT * FROM bank_accounts ORDER BY is_default DESC, id ASC",
+                BANK_ACCOUNTS_SQL,
                 vec![],
             ),
             DbStatement::new(
@@ -1091,7 +1082,7 @@ pub async fn get_dashboard_summary(
         .map(|r| map_inbound_row(r, true))
         .collect();
 
-    let saved_accounts = list_bank_accounts(db, &now_iso).await?;
+    let saved_accounts: Vec<_> = results[5].iter().map(map_bank_account_row).collect();
 
     let mut series_map: BTreeMap<String, DailySeriesPoint> = BTreeMap::new();
     let mut series_order = Vec::with_capacity(7);
@@ -1148,7 +1139,13 @@ pub async fn get_dashboard_summary(
         let acc = row_opt_str(r, "account_number");
         let last_tx = row_opt_str(r, "last_tx_at");
         let fallback_name = recent_bank_names.get(&code).map(String::as_str);
-        let key = resolve_account_summary_entry(&mut acc_map, &code, acc.as_deref(), fallback_name);
+        let key = resolve_account_summary_entry(
+            &saved_accounts,
+            &mut acc_map,
+            &code,
+            acc.as_deref(),
+            fallback_name,
+        );
         if !acc_order.contains(&key) {
             acc_order.push(key.clone());
         }
@@ -1174,8 +1171,13 @@ pub async fn get_dashboard_summary(
         let acc = row_opt_str(r, "account_number");
         let bname = row_opt_str(r, "bank_name");
         let tx_date = row_str_or_empty(r, "transaction_date");
-        let key =
-            resolve_account_summary_entry(&mut acc_map, &code, acc.as_deref(), bname.as_deref());
+        let key = resolve_account_summary_entry(
+            &saved_accounts,
+            &mut acc_map,
+            &code,
+            acc.as_deref(),
+            bname.as_deref(),
+        );
         if !acc_order.contains(&key) {
             acc_order.push(key.clone());
         }
@@ -1225,6 +1227,7 @@ pub async fn get_dashboard_summary(
             };
             let fallback_name = recent_bank_names.get(&code).map(String::as_str);
             let key = resolve_account_summary_entry(
+                &saved_accounts,
                 &mut acc_map,
                 &code,
                 if acc_num.is_empty() {

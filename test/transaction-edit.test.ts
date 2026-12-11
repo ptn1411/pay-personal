@@ -55,6 +55,40 @@ describe('Transaction Edit (PATCH / PUT /api/transactions/:id)', () => {
       env,
     );
 
+  it('keeps aliases unique per bank and never links the counterparty or a different bank', async () => {
+    const path = '/api/bank-accounts';
+    const account = { bank_code: 'ACB', account_number: '11991234', account_holder: 'TEST', aliases: 'Đi chợ, di-cho' };
+    const saved = await adminReq(path, 'POST', account);
+    expect(saved.status).toBe(201);
+    const original = await saved.json();
+    expect(original).toMatchObject({ data: [{ aliases: ['Đi chợ'] }] });
+    const duplicate = await adminReq(path, 'POST', {
+      ...account, bank_code: 'acb', account_number: '22221234', aliases: ['DI CHO'], is_default: true,
+    });
+    expect(duplicate.status).toBe(400);
+    expect(await (await adminReq(path)).json()).toEqual(original);
+
+    const send = async (transaction: object) => {
+      const response = await adminReq('/api/ingest/webhook', 'POST', { event: 'tx', transaction }, {
+        'X-Api-Key': 'pp_live_test_ingest_key',
+      });
+      expect(response.status).toBe(200);
+      return ((await response.json()) as { transaction: TransactionRecord }).transaction;
+    };
+    const incoming = { bank_code: 'ACB', amount: 91001, direction: 'IN', receiver_account: 'di-cho' };
+    expect(await send(incoming)).toMatchObject({ bank_code: 'ACB', account_number: account.account_number });
+    const wrongBank = await send({ ...incoming, bank_code: 'VCB', amount: 91002 });
+    expect(wrongBank).toMatchObject({ bank_code: 'VCB', account_number: 'dicho' });
+    expect(await send({ ...incoming, direction: 'OUT', amount: 91003 })).toMatchObject({ account_number: null });
+
+    expect((await adminReq(path + '/1', 'PUT', { aliases: 'Học phí' })).status).toBe(200);
+    const edited = await adminReq('/api/transactions/' + wrongBank.id, 'PUT', {
+      bank_code: 'ACB', account_number: 'hoc phi',
+    });
+    expect(edited.status).toBe(200);
+    expect(await edited.json()).toMatchObject({ data: { bank_code: 'ACB', account_number: account.account_number } });
+  });
+
   it('enforces auth, same-origin CSRF, validation rules, and 404 on missing transaction', async () => {
     const unauth = await worker.fetch(
       new Request('http://localhost/api/transactions/1', {

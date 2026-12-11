@@ -315,10 +315,22 @@ export const api = {
     account_number: string;
     account_holder: string;
     default_prefix?: string;
+    aliases?: string[] | string;
     is_default?: boolean;
   }) =>
     requestJson<{ data: BankAccountRecord[] }>('/api/bank-accounts', {
       method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  updateBankAccount: (
+    id: number,
+    payload: {
+      aliases: string[] | string;
+    },
+  ) =>
+    requestJson<{ data: BankAccountRecord[] }>(`/api/bank-accounts/${id}`, {
+      method: 'PUT',
       body: JSON.stringify(payload),
     }),
 

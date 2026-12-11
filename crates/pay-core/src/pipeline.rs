@@ -607,7 +607,12 @@ pub fn parse_webhook_payload(
             .and_then(|v| v.as_object())
             .cloned()
             .unwrap_or_default();
-        let raw_bank = value_as_nonempty_str(t.get("bank")).unwrap_or_else(|| "OTHER".to_string());
+        let raw_bank = value_as_nonempty_str(t.get("bank_code"))
+            .or_else(|| value_as_nonempty_str(t.get("bank")))
+            .or_else(|| value_as_nonempty_str(t.get("bank_name")))
+            .or_else(|| value_as_nonempty_str(body.get("bank_code")))
+            .or_else(|| value_as_nonempty_str(body.get("bank")))
+            .unwrap_or_else(|| "OTHER".to_string());
         let bank_info = find_bank(Some(&raw_bank));
         let raw_num = value_as_f64(t.get("amount")).unwrap_or(0.0);
         let amount = if raw_num.is_finite() {
@@ -628,15 +633,15 @@ pub fn parse_webhook_payload(
         let owner_acc_raw = if direction == TransactionDirection::Debit {
             value_as_nonempty_str(t.get("sender_account"))
                 .or_else(|| value_as_nonempty_str(t.get("account_number")))
-                .or_else(|| value_as_nonempty_str(t.get("receiver_account")))
         } else {
             value_as_nonempty_str(t.get("receiver_account"))
                 .or_else(|| value_as_nonempty_str(t.get("account_number")))
         };
         let account_number = owner_acc_raw.and_then(|raw_acc| {
             static DASH_TAIL_RE: OnceLock<Regex> = OnceLock::new();
-            let re = DASH_TAIL_RE.get_or_init(|| Regex::new(r"\s*[-–].*$").unwrap());
-            let cleaned = re.replace(&raw_acc, "");
+            let re = DASH_TAIL_RE
+                .get_or_init(|| Regex::new(r"^([0-9xX* ]+)[-–]\s*[^0-9\s].*$").unwrap());
+            let cleaned = re.replace(&raw_acc, "$1");
             let norm = normalize_account_number(Some(&cleaned));
             if norm.is_empty() {
                 None
@@ -700,8 +705,10 @@ pub fn parse_webhook_payload(
 
     // Shape B: SePay / Casso 12-field JSON
     if body.contains_key("transferAmount") || body.contains_key("gateway") {
-        let raw_gateway =
-            value_as_nonempty_str(body.get("gateway")).unwrap_or_else(|| "OTHER".to_string());
+        let raw_gateway = value_as_nonempty_str(body.get("bank_code"))
+            .or_else(|| value_as_nonempty_str(body.get("gateway")))
+            .or_else(|| value_as_nonempty_str(body.get("bank")))
+            .unwrap_or_else(|| "OTHER".to_string());
         let bank_info = find_bank(Some(&raw_gateway));
         let raw_amt = value_as_f64(body.get("transferAmount")).unwrap_or(0.0);
         let amount = if raw_amt.is_finite() {
@@ -1163,6 +1170,37 @@ pub async fn preview_duplicate_transaction(
     })
 }
 
+async fn resolve_saved_account(
+    db: &dyn DbExecutor,
+    parsed: &mut ParsedTransactionResult,
+) -> Result<bool, DbError> {
+    let Some(raw) = parsed.account_number.as_deref() else {
+        return Ok(false);
+    };
+    if !parsed.is_transaction
+        || parsed.amount <= 0
+        || (raw.len() > 6 && raw.bytes().all(|c| c.is_ascii_digit()))
+    {
+        return Ok(false);
+    }
+    let saved = crate::db::settings::read_bank_accounts(db).await?;
+    let code =
+        if parsed.bank_code.eq_ignore_ascii_case("OTHER") || parsed.bank_code.trim().is_empty() {
+            crate::banks::find_bank(Some(&parsed.bank_name))
+                .map(|b| b.code)
+                .unwrap_or(&parsed.bank_code)
+        } else {
+            &parsed.bank_code
+        };
+    if let Some(a) = crate::account_aliases::match_account(code, Some(raw), &saved) {
+        parsed.bank_code = a.bank_code.clone();
+        parsed.bank_name = a.bank_name.clone();
+        parsed.account_number = Some(a.account_number.clone());
+        return Ok(true);
+    }
+    Ok(false)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn commit_parsed_transaction_with_source(
     db: &dyn DbExecutor,
@@ -1179,6 +1217,8 @@ pub async fn commit_parsed_transaction_with_source(
     now_ms: i64,
 ) -> Result<CommitTxResult, DbError> {
     let now_iso = epoch_ms_to_iso(now_ms);
+    let mut parsed = parsed;
+    resolve_saved_account(db, &mut parsed).await?;
     let event_key = compute_event_key(channel_str, external_event_id, &parsed, now_ms);
 
     let event_row_id = match claim_inbound_event(
@@ -2761,6 +2801,10 @@ pub async fn evaluate_notification_pipeline(
             .insert("_validation_error".to_string(), joined);
     }
 
+    let resolved = resolve_saved_account(db, &mut final_parsed).await?;
+    if resolved {
+        final_normalized.account = final_parsed.account_number.clone();
+    }
     let final_valid = final_parsed.is_transaction && final_parsed.amount > 0;
     let channel = sanitize_source_name(Some(&envelope.source));
     let duplicate_check = preview_duplicate_transaction(
@@ -2772,7 +2816,7 @@ pub async fn evaluate_notification_pipeline(
     )
     .await?;
 
-    let effective_engine = if used_ai {
+    let effective_engine = if used_ai || resolved {
         UniversalParserEngineResult {
             matched: final_valid,
             used_builtin_fallback: engine.used_builtin_fallback,

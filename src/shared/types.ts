@@ -124,6 +124,7 @@ export interface WebhookDeliveryRecord {
 }
 
 export interface BankAccountRecord {
+  aliases?: string[];
   id: number;
   bank_code: string;
   bank_bin: string;
