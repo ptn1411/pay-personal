@@ -611,12 +611,13 @@ async fn resolve_order_payment_check(
         .map(|l| l.order_code.as_str())
         .unwrap_or(order_code);
 
-    let like_pat = format!("%{search_code}%");
+    let escaped = crate::db::open_api_store::escape_sql_like(search_code);
+    let like_pat = format!("%{escaped}%");
     let tx_rows = db
         .query_all(
             r#"SELECT * FROM transactions
                WHERE transaction_type = 'credit'
-                 AND (UPPER(COALESCE(order_id, '')) = UPPER(?) OR UPPER(COALESCE(description, '')) LIKE UPPER(?))
+                 AND (UPPER(COALESCE(order_id, '')) = UPPER(?) OR UPPER(COALESCE(description, '')) LIKE UPPER(?) ESCAPE '\')
                ORDER BY id DESC LIMIT 25"#,
             &[
                 DbValue::Text(search_code.to_string()),
@@ -1390,19 +1391,24 @@ pub async fn execute_mcp_tool(
                 .await
                 .map_err(|e| e.0)?;
 
-                Ok(tool_ok(json!({
+                let mut result = json!({
                     "used_ai": eval_res.ai_meta.used_ai,
                     "provider": eval_res.ai_meta.provider_used,
                     "model": eval_res.ai_meta.model_used,
-                    "ai_reason": eval_res.ai_meta.ai_reason,
-                    "ai_error": eval_res.ai_meta.ai_error,
                     "parsed": eval_res.final_parsed,
                     "engine": eval_res.engine,
                     "normalized": eval_res.final_normalized,
                     "stages": eval_res.stages,
                     "duplicate_check": eval_res.stages.validation_and_dedupe.duplicate_check,
                     "ai_prompts": eval_res.ai_prompts,
-                })))
+                });
+                if let Some(reason) = eval_res.ai_meta.ai_reason {
+                    result["ai_reason"] = json!(reason);
+                }
+                if let Some(error) = eval_res.ai_meta.ai_error {
+                    result["ai_error"] = json!(error);
+                }
+                Ok(tool_ok(result))
             }
 
             "ingest_notification" => {

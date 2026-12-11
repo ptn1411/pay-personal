@@ -376,7 +376,7 @@ pub async fn delete_open_api_key(
     Ok(res.changes > 0)
 }
 
-fn escape_sql_like(val: &str) -> String {
+pub(crate) fn escape_sql_like(val: &str) -> String {
     let mut out = String::with_capacity(val.len());
     for ch in val.chars() {
         if matches!(ch, '\\' | '%' | '_') {

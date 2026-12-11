@@ -174,7 +174,7 @@ pub fn format_vnd(amount: f64) -> String {
         grouped.push(ch);
     }
     let formatted: String = grouped.chars().rev().collect();
-    format!("{sign}{formatted}\u{00a0}₫")
+    format!("{sign}{formatted}₫")
 }
 
 pub fn get_smart_vnd_suggestions(raw_amount: f64) -> Vec<i64> {
