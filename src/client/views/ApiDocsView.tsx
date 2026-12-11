@@ -12,7 +12,6 @@ import {
   Layers,
   Lock,
   Menu,
-  Moon,
   Play,
   Radio,
   RefreshCw,
@@ -20,7 +19,6 @@ import {
   Server,
   Shield,
   Sparkles,
-  Sun,
   Terminal,
   Trash2,
   Wifi,
@@ -28,6 +26,7 @@ import {
   X,
   Zap,
 } from 'lucide-react';
+import { ThemePicker } from '../theme';
 import { APP_VERSION } from '../../shared/version';
 import type {
   OpenApiBankAccount,
@@ -1421,20 +1420,6 @@ type WsStatus = 'disconnected' | 'connecting' | 'connected';
    Theme & Helpers
    ═══════════════════════════════════════════════════════════════════════════ */
 
-function readDocTheme(): 'light' | 'dark' {
-  if (typeof document !== 'undefined') {
-    const attr = document.documentElement.dataset.theme;
-    if (attr === 'dark' || attr === 'light') return attr;
-  }
-  try {
-    const saved = window.localStorage.getItem('pp_theme');
-    if (saved === 'dark' || saved === 'light') return saved;
-  } catch {
-    // ignore
-  }
-  return 'light';
-}
-
 function nowClock(): string {
   return new Date().toLocaleTimeString('vi-VN', { hour12: false });
 }
@@ -1479,7 +1464,6 @@ function CodeSnippet({
 
 export function ApiDocsView() {
   const { notify, copyText } = useToast();
-  const [theme, setTheme] = useState<'light' | 'dark'>(() => readDocTheme());
   const [mobileTocOpen, setMobileTocOpen] = useState(false);
   const [activeToc, setActiveToc] = useState<string>('architecture');
   const [copiedAiMd, setCopiedAiMd] = useState(false);
@@ -1523,19 +1507,6 @@ export function ApiDocsView() {
   useEffect(() => {
     document.title = 'Tài liệu API Mở & Realtime v1 — Pay Personal';
   }, []);
-
-  useEffect(() => {
-    document.documentElement.dataset.theme = theme;
-    try {
-      window.localStorage.setItem('pp_theme', theme);
-    } catch {
-      // ignore storage errors
-    }
-    const metaTheme = document.querySelector('meta[name="theme-color"]');
-    if (metaTheme) {
-      metaTheme.setAttribute('content', theme === 'dark' ? '#09101d' : '#ffffff');
-    }
-  }, [theme]);
 
   // Cleanup WebSocket on unmount
   useEffect(() => {
@@ -1590,10 +1561,6 @@ export function ApiDocsView() {
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
   }, [mobileTocOpen]);
-
-  const toggleTheme = () => {
-    setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'));
-  };
 
   const handleCopyAiMarkdown = () => {
     const md = buildAiMarkdownSpec(origin);
@@ -1874,16 +1841,7 @@ export function ApiDocsView() {
           </div>
 
           <div className="docs-actions">
-            <button
-              type="button"
-              className="btn btn-sm"
-              onClick={toggleTheme}
-              title={theme === 'dark' ? 'Chuyển sang giao diện Sáng' : 'Chuyển sang giao diện Tối'}
-              aria-label="Chuyển đổi giao diện Sáng / Tối"
-            >
-              {theme === 'dark' ? <Sun size={14} aria-hidden="true" /> : <Moon size={14} aria-hidden="true" />}
-              <span className="docs-hide-xs">{theme === 'dark' ? 'Sáng' : 'Tối'}</span>
-            </button>
+            <ThemePicker />
 
             <a href="/" className="btn btn-sm">
               <ArrowLeft size={14} aria-hidden="true" />

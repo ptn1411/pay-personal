@@ -9,9 +9,8 @@ import {
   Eye,
   EyeOff,
   AlertTriangle,
-  Sun,
-  Moon,
 } from 'lucide-react';
+import { ThemePicker, useTheme } from '../theme';
 import { api } from '../api';
 import { CopyButton, useToast } from '../components/Toast';
 
@@ -65,8 +64,6 @@ interface LoginViewProps {
   generatedPassword?: string | null;
   googleAuthEnabled?: boolean;
   googleClientId?: string | null;
-  theme?: 'light' | 'dark';
-  onToggleTheme?: () => void;
   onDismissGeneratedPassword?: () => void;
   onSuccess: () => void;
 }
@@ -78,11 +75,11 @@ export function LoginView({
   generatedPassword = null,
   googleAuthEnabled = false,
   googleClientId = null,
-  theme = 'light',
-  onToggleTheme,
   onDismissGeneratedPassword,
   onSuccess,
 }: LoginViewProps) {
+  const { theme } = useTheme();
+  const dark = theme === 'dark';
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
   const [showBootstrapPassword, setShowBootstrapPassword] = useState(false);
@@ -142,7 +139,7 @@ export function LoginView({
       widgetIdRef.current = window.turnstile.render(widgetContainerRef.current, {
         sitekey: turnstileSiteKey,
         action: 'login',
-        theme: theme === 'dark' ? 'dark' : 'light',
+        theme: dark ? 'dark' : 'light',
         callback: (token) => setTurnstileToken(token),
         'expired-callback': () => setTurnstileToken(''),
         'error-callback': () => setTurnstileToken(''),
@@ -173,7 +170,7 @@ export function LoginView({
         widgetIdRef.current = undefined;
       }
     };
-  }, [turnstileSiteKey, theme]);
+  }, [turnstileSiteKey, dark]);
 
   useEffect(() => {
     const clientId = googleClientId?.trim() || '';
@@ -229,7 +226,7 @@ export function LoginView({
       });
       const targetWidth = Math.min(360, Math.max(240, container.clientWidth || 320));
       gsi.renderButton(container, {
-        theme: theme === 'dark' ? 'filled_black' : 'outline',
+        theme: dark ? 'filled_black' : 'outline',
         size: 'large',
         text: 'signin_with',
         shape: 'rectangular',
@@ -269,7 +266,7 @@ export function LoginView({
       cancelled = true;
       window.google?.accounts?.id?.cancel?.();
     };
-  }, [googleAuthEnabled, googleClientId, theme]);
+  }, [googleAuthEnabled, googleClientId, dark]);
 
   const secretCmd = 'pnpm exec wrangler secret put ADMIN_PASSWORD';
   const resetSecretCmd = 'pnpm exec wrangler secret put ADMIN_PASSWORD --name pay-personal';
@@ -366,17 +363,7 @@ export function LoginView({
         <section className="login-form-pane">
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
             <h2>Đăng nhập quản lý</h2>
-            {onToggleTheme && (
-              <button
-                type="button"
-                className="btn btn-sm btn-ghost"
-                onClick={onToggleTheme}
-                aria-label={theme === 'dark' ? 'Chuyển sang giao diện sáng' : 'Chuyển sang giao diện tối'}
-                title={theme === 'dark' ? 'Giao diện sáng' : 'Giao diện tối'}
-              >
-                {theme === 'dark' ? <Sun size={15} aria-hidden="true" /> : <Moon size={15} aria-hidden="true" />}
-              </button>
-            )}
+            <ThemePicker />
           </div>
           <p>Nhập mật khẩu quản trị của bạn để mở sổ giao dịch và cấu hình.</p>
 

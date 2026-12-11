@@ -244,7 +244,7 @@ export function PrivacyPolicyView() {
             <h2 style={{ margin: '0 0 8px', fontSize: '15.5px' }}>6. Cookie &amp; bộ nhớ trình duyệt</h2>
             <ul style={{ margin: 0, paddingLeft: 20 }}>
               <li><strong>Cookie thiết yếu:</strong> Chỉ sử dụng cookie <code>pp_session</code> (<code>HttpOnly</code>, <code>SameSite=Lax</code>, <code>Secure</code> khi chạy HTTPS) để duy trì phiên đăng nhập của quản trị viên. Khách hàng mở link thanh toán <code>/pay/:slug</code> không bị gắn cookie quảng cáo hay phân tích hành vi.</li>
-              <li><strong>Bộ nhớ trình duyệt (localStorage):</strong> Lưu tuỳ chọn giao diện sáng/tối (<code>pp_theme</code>), app ngân hàng khách vừa chọn (<code>pp_last_bank_app</code>) hoặc cấu hình loa nội bộ để thuận tiện khi dùng lại.</li>
+              <li><strong>Bộ nhớ trình duyệt (localStorage):</strong> Lưu tuỳ chọn giao diện (<code>pp_theme</code>), app ngân hàng khách vừa chọn (<code>pp_last_bank_app</code>) hoặc cấu hình loa nội bộ để thuận tiện khi dùng lại.</li>
             </ul>
           </section>
 
