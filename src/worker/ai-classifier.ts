@@ -83,7 +83,7 @@ export function shouldInvokeAiFallback(
 
   // Regex rejected, but text contains currency/payment cues -> let AI rescue novel app/wallet formats
   const hasMoneyOrPaymentCue =
-    /\d[\d.,]*\s*(?:k|đ|₫|d|vnd|vnđ)(?![A-Za-z0-9_])/i.test(cleanText) ||
+    /\d[\d.,]*\s*(?:k|nghìn|nghin|ngàn|triệu|trieu|tr|đ|₫|d|vnd|vnđ)(?![A-Za-z0-9_])/i.test(cleanText) ||
     /(?:nhận|nhan|chuyển|chuyen|thanh toán|thanh toan|nạp|nap|tiền|tien|số dư|so du|thu hộ|thu ho|giao dịch|giao dich|balance|credit|debit)/i.test(
       cleanText,
     );
@@ -99,6 +99,21 @@ export function isAiRuntimeAvailable(
     Boolean(settings.ai_custom_base_url?.trim()) &&
     Boolean(settings.ai_custom_text_model?.trim());
   return hasCustom || Boolean(env.AI);
+}
+
+function parseAiAmount(raw: unknown): number {
+  if (typeof raw !== 'number' && typeof raw !== 'string') return 0;
+
+  let amount = Number(raw);
+  if (typeof raw === 'string') {
+    const shorthand = raw.trim().match(/^([+-]?[0-9]+(?:[.,][0-9]+)?)\s*(k|nghin|nghìn|ngàn|tr|trieu|triệu)$/i);
+    if (shorthand) {
+      const multiplier = shorthand[2].toLowerCase().startsWith('tr') ? 1_000_000 : 1_000;
+      amount = Number(shorthand[1].replace(',', '.')) * multiplier;
+    }
+  }
+  const rounded = Math.round(amount);
+  return Number.isSafeInteger(rounded) && rounded > 0 ? rounded : 0;
 }
 
 function applyClassifiedPayload(params: {
@@ -123,8 +138,8 @@ function applyClassifiedPayload(params: {
     };
   }
 
-  const numericAmt = Math.round(Number(data.amount || 0));
-  if (!Number.isFinite(numericAmt) || numericAmt <= 0) {
+  const numericAmt = parseAiAmount(data.amount);
+  if (numericAmt === 0) {
     return {
       usedAi: true,
       aiReason,

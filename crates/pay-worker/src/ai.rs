@@ -82,7 +82,9 @@ async fn fetch_bounded_json_or_err(
 
     let status = resp.status_code();
     if (300..400).contains(&status) {
-        return Err("API AI không hỗ trợ chuyển hướng (redirect)".to_string());
+        return Err(format!(
+            "API AI trả về chuyển hướng HTTP {status} (từ chối redirect để bảo mật)"
+        ));
     }
 
     let bytes = read_response_bytes_bounded(

@@ -98,8 +98,9 @@ pub fn should_invoke_ai_fallback(
 
     static CURRENCY_UNIT_RE: OnceLock<Regex> = OnceLock::new();
     static PAYMENT_CUE_RE: OnceLock<Regex> = OnceLock::new();
-    let cur_re = CURRENCY_UNIT_RE
-        .get_or_init(|| Regex::new(r"(?i)\d[\d.,]*\s*(?:vnđ|vnd|k|đ|₫|d)").unwrap());
+    let cur_re = CURRENCY_UNIT_RE.get_or_init(|| {
+        Regex::new(r"(?i)\d[\d.,]*\s*(?:vnđ|vnd|k|nghìn|nghin|ngàn|triệu|trieu|tr|đ|₫|d)").unwrap()
+    });
     let has_currency_cue = cur_re.find_iter(clean_text).any(|m| {
         let next = clean_text[m.end()..].chars().next();
         next.is_none_or(|c| !c.is_ascii_alphanumeric() && c != '_')
@@ -159,6 +160,42 @@ fn opt_non_empty_str(map: &Map<String, Value>, key: &str) -> Option<String> {
         .map(ToString::to_string)
 }
 
+fn parse_ai_amount(raw: Option<&Value>) -> i64 {
+    let amount = match raw {
+        Some(Value::Number(n)) => n.as_f64(),
+        Some(Value::String(s)) => {
+            static SHORTHAND: OnceLock<Regex> = OnceLock::new();
+            let pattern = SHORTHAND.get_or_init(|| {
+                Regex::new(r"^([+-]?[0-9]+(?:[.,][0-9]+)?)\s*(k|nghin|nghìn|ngàn|tr|trieu|triệu)$")
+                    .unwrap()
+            });
+            let text = s.trim();
+            if let Some(caps) = pattern.captures(&text.to_lowercase()) {
+                let multiplier = if caps[2].starts_with("tr") {
+                    1_000_000.0
+                } else {
+                    1_000.0
+                };
+                caps[1]
+                    .replace(',', ".")
+                    .parse::<f64>()
+                    .ok()
+                    .map(|n| n * multiplier)
+            } else {
+                text.parse::<f64>().ok()
+            }
+        }
+        _ => None,
+    };
+    let rounded = amount.unwrap_or_default().round();
+    // Keep ledger amounts exactly representable by both JSON clients and the worker.
+    if (1.0..=9_007_199_254_740_991.0).contains(&rounded) {
+        rounded as i64
+    } else {
+        0
+    }
+}
+
 pub fn apply_classified_payload(
     data: &Map<String, Value>,
     text: &str,
@@ -183,17 +220,8 @@ pub fn apply_classified_payload(
         });
     }
 
-    let raw_amt = match data.get("amount") {
-        Some(Value::Number(n)) => n.as_f64().unwrap_or(0.0),
-        Some(Value::String(s)) => s.trim().parse::<f64>().unwrap_or(0.0),
-        _ => 0.0,
-    };
-    let numeric_amt = if raw_amt.is_finite() {
-        raw_amt.round() as i64
-    } else {
-        0
-    };
-    if numeric_amt <= 0 {
+    let numeric_amt = parse_ai_amount(data.get("amount"));
+    if numeric_amt == 0 {
         let mut res = fallback.clone();
         res.is_transaction = false;
         res.amount = 0;

@@ -85,7 +85,7 @@ const cases = [
   ['delete_bank_account', { id: 2 }],
 ];
 
-async function runtime(rust) {
+async function runtime(rust, outboundUrls) {
   const modules = [];
   const wrapper = `
     import impl from './worker.js';
@@ -95,7 +95,12 @@ async function runtime(rust) {
       static now() { return RealDate.parse('2026-12-12T05:00:00.000Z'); }
     };
     export default { fetch(request, env, ctx) {
-      const bindings = { ...env, AI: { run: async () => ({response: ${JSON.stringify(JSON.stringify(receipt))}}) } };
+      const bindings = { ...env, AI: { run: async (model, input) => {
+        const prompt = input.messages.at(-1).content;
+        const amount = typeof prompt === 'string' && prompt.match(/Fixture (500k|1,5tr)/)?.[1];
+        const payload = amount ? { is_transaction: true, transaction_type: 'credit', amount } : ${JSON.stringify(receipt)};
+        return { response: JSON.stringify(payload) };
+      } } };
       return ${rust ? 'new impl(ctx, bindings).fetch(request)' : 'impl.fetch(request, bindings, ctx)'};
     }};
   `;
@@ -130,13 +135,20 @@ async function runtime(rust) {
         INGEST_SECRET: 'fixture-ingest',
         SESSION_SECRET: 'fixture-session',
       },
-      outboundService: () => new Response('offline', { status: 503 }),
+      outboundService: (request) => {
+        outboundUrls.push(request.url);
+        if (request.url === 'https://ai.example.com/v1/models') {
+          return new Response(null, { status: 307, headers: { Location: 'https://redirect.example/models' } });
+        }
+        return new Response('offline', { status: 503 });
+      },
     }),
   );
 }
 
 async function run(rust) {
-  const mf = await runtime(rust);
+  const outboundUrls = [];
+  const mf = await runtime(rust, outboundUrls);
   try {
     const db = await mf.getD1Database('DB');
     const migrations = join(rust ? rustRoot : mainRoot, 'migrations');
@@ -189,6 +201,22 @@ async function run(rust) {
       if (name === 'ingest_notification') assert.equal(result.structuredContent.status, 'processed');
       outputs.push({ name, data: result.structuredContent });
     }
+    for (const [amount, expected] of [['500k', 500_000], ['1,5tr', 1_500_000]]) {
+      const result = await rpc('tools/call', {
+        name: 'parse_bank_message',
+        arguments: { text: 'Fixture ' + amount, ai_mode: 'force' },
+      });
+      assert.equal(result.structuredContent.used_ai, true);
+      assert.equal(result.structuredContent.parsed.amount, expected);
+    }
+    const previousRequests = outboundUrls.length;
+    const redirect = await rpc('tools/call', {
+      name: 'manage_workers_ai',
+      arguments: { action: 'list_models', base_url: 'https://ai.example.com/v1' },
+    });
+    assert.equal(redirect.isError, true);
+    assert.match(redirect.structuredContent.error, /chuyển hướng HTTP 307/);
+    assert.deepEqual(outboundUrls.slice(previousRequests), ['https://ai.example.com/v1/models']);
     const state = {};
     for (const table of [
       'transactions',
@@ -251,6 +279,7 @@ function comparable({ outputs, state }) {
 }
 
 const [main, rust] = await Promise.all([run(false), run(true)]);
+console.log('Both workers parsed 500k and 1,5tr and rejected a 307 without following it.');
 
 const expected = comparable(main);
 const actual = comparable(rust);

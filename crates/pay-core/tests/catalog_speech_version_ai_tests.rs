@@ -522,6 +522,35 @@ fn vn_compliance_customer_masking_and_settings_redaction() {
 }
 
 #[test]
+fn ai_amount_shorthand_and_currency_cues() {
+    let fallback = parse_bank_notification("Fixture", None, "Unknown", None);
+    for text in ["500k", "1,5tr", "1.5TR", "2 triệu"] {
+        assert!(should_invoke_ai_fallback(&fallback, "", text), "{text}");
+    }
+    for (amount, expected) in [
+        (json!("500k"), 500_000),
+        (json!("1,5tr"), 1_500_000),
+        (json!(" 1.5 TR "), 1_500_000),
+        (json!("2 triệu"), 2_000_000),
+        (json!("2,5 nghìn"), 2_500),
+        (json!("125000"), 125_000),
+        (json!(125000), 125_000),
+        (json!("-500k"), 0),
+        (json!("1,5trabc"), 0),
+        (json!("0tr"), 0),
+        (json!("9999999999999k"), 0),
+    ] {
+        let data = json!({"is_transaction": true, "transaction_type": "credit", "amount": amount});
+        let applied =
+            apply_classified_payload(data.as_object().unwrap(), "Thông báo giao dịch", &[], &fallback)
+                .unwrap();
+        assert!(applied.used_ai);
+        assert_eq!(applied.result.is_transaction, expected > 0, "{amount}");
+        assert_eq!(applied.result.amount, expected, "{amount}");
+    }
+}
+
+#[test]
 fn openai_compat_endpoints_origin_bound_secrets_think_strip_and_classifier_gate() {
     assert_eq!(
         resolve_open_ai_endpoints("https://api.openai.com", false)

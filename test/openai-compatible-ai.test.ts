@@ -1,7 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Env } from '../src/worker/env';
 import worker from '../src/worker/index';
-import { resolveOpenAiEndpoints } from '../src/worker/openai-compat';
+import { callOpenAiCompatibleChat, fetchOpenAiCompatibleModels, resolveOpenAiEndpoints } from '../src/worker/openai-compat';
+import { classifyWithWorkersAi, shouldInvokeAiFallback } from '../src/worker/ai-classifier';
+import { parseBankNotification } from '../src/worker/parser';
 import { createMemoryD1 } from './helpers/d1-sqlite';
 
 async function loginAndGetCookie(env: Env): Promise<string> {
@@ -33,6 +35,40 @@ function makeMinimalPngDataUrl(): string {
   return `data:image/png;base64,${btoa(pngBin)}`;
 }
 
+describe('AI amount extraction', () => {
+  const fallback = parseBankNotification({ sender: 'Fixture', text: 'Unknown' });
+
+  it.each(['500k', '1,5tr', '1.5TR', '2 triệu'])('recognizes the currency cue in %s', (text) => {
+    expect(shouldInvokeAiFallback(fallback, '', text)).toBe(true);
+  });
+
+  it.each([
+    ['500k', 500_000],
+    ['1,5tr', 1_500_000],
+    [' 1.5 TR ', 1_500_000],
+    ['2 triệu', 2_000_000],
+    ['2,5 nghìn', 2_500],
+    ['125000', 125_000],
+    [125000, 125_000],
+    ['-500k', 0],
+    ['1,5trabc', 0],
+    ['0tr', 0],
+    ['9999999999999k', 0],
+  ] as const)('normalizes %s to %i VND', async (amount, expected) => {
+    const ai = {
+      async run() {
+        return { response: JSON.stringify({ is_transaction: true, transaction_type: 'credit', amount }) };
+      },
+    } as unknown as Ai;
+    const { result, usedAi } = await classifyWithWorkersAi({
+      ai, sender: 'Fixture', subject: '', text: 'Thông báo giao dịch', fallback,
+    });
+    expect(usedAi).toBe(true);
+    expect(result.is_transaction).toBe(expected > 0);
+    expect(result.amount).toBe(expected);
+  });
+});
+
 describe('OpenAI-Compatible Custom AI Provider (Text, Vision, Failover & Security)', () => {
   let env: Env;
   let sessionCookie: string;
@@ -50,6 +86,20 @@ describe('OpenAI-Compatible Custom AI Provider (Text, Vision, Failover & Securit
 
   afterEach(() => {
     vi.restoreAllMocks();
+  });
+
+  it.each([301, 302, 303, 307, 308])('rejects HTTP %i for both chat and model discovery', async (status) => {
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async () =>
+      new Response(null, { status, headers: { Location: 'https://redirect.example/v1' } }),
+    );
+    const baseUrl = 'https://api.example.com/v1';
+    const message = `chuyển hướng HTTP ${status}`;
+    await expect(callOpenAiCompatibleChat({ baseUrl, model: 'fixture', messages: [] })).rejects.toThrow(message);
+    await expect(fetchOpenAiCompatibleModels({ baseUrl })).rejects.toThrow(message);
+    expect(fetchSpy.mock.calls.map(([url, init]) => [url, init?.redirect])).toEqual([
+      [`${baseUrl}/chat/completions`, 'manual'],
+      [`${baseUrl}/models`, 'manual'],
+    ]);
   });
 
   it('normalizes OpenAI-compatible Base URLs cleanly and rejects SSRF / non-HTTPS / embedded credentials', () => {
@@ -113,7 +163,7 @@ describe('OpenAI-Compatible Custom AI Provider (Text, Vision, Failover & Securit
       const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
       if (url === 'https://generativelanguage.googleapis.com/v1beta/openai/chat/completions') {
         callIdx += 1;
-        expect(init?.redirect).toBe('error');
+        expect(init?.redirect).toBe('manual');
         const headers = new Headers(init?.headers);
         seenAuthHeaders.push(headers.get('Authorization') || '');
         const body = JSON.parse(String(init?.body || '{}')) as {
