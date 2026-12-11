@@ -359,6 +359,7 @@ export function SettingsView({
   const [aiCustomApiKey, setAiCustomApiKey] = useState('');
   const [aiCustomTextModel, setAiCustomTextModel] = useState('');
   const [aiCustomVisionModel, setAiCustomVisionModel] = useState('');
+  const [aiFallbackTelegramNotify, setAiFallbackTelegramNotify] = useState(false);
   const [aiWorkersFallback, setAiWorkersFallback] = useState(true);
   const [showCustomAiKey, setShowCustomAiKey] = useState(false);
   const [fetchedAiModels, setFetchedAiModels] = useState<string[]>([]);
@@ -474,6 +475,7 @@ export function SettingsView({
     setAiCustomApiKey(s.ai_custom_api_key || '');
     setAiCustomTextModel(s.ai_custom_text_model || '');
     setAiCustomVisionModel(s.ai_custom_vision_model || '');
+    setAiFallbackTelegramNotify(Boolean(s.ai_fallback_telegram_notify));
     setAiWorkersFallback(s.ai_workers_fallback !== false);
     setShowCustomAiKey(false);
     setStaffViewerEnabled(s.staff_viewer_enabled);
@@ -598,6 +600,7 @@ export function SettingsView({
       aiCustomApiKey.trim() !== (settings.ai_custom_api_key || '') ||
       aiCustomTextModel.trim() !== (settings.ai_custom_text_model || '') ||
       aiCustomVisionModel.trim() !== (settings.ai_custom_vision_model || '') ||
+      aiFallbackTelegramNotify !== Boolean(settings.ai_fallback_telegram_notify) ||
       aiWorkersFallback !== (settings.ai_workers_fallback !== false) ||
       staffViewerEnabled !== settings.staff_viewer_enabled ||
       staffAllowedBanks.join(',') !== (settings.staff_allowed_banks || []).join(',') ||
@@ -636,6 +639,7 @@ export function SettingsView({
     aiCustomTextModel,
     aiCustomVisionModel,
     aiWorkersFallback,
+    aiFallbackTelegramNotify,
     staffViewerEnabled,
     staffAllowedBanks,
     receiptLogo,
@@ -917,6 +921,7 @@ export function SettingsView({
         ai_custom_text_model: aiCustomTextModel.trim(),
         ai_custom_vision_model: aiCustomVisionModel.trim(),
         ai_workers_fallback: aiWorkersFallback,
+        ai_fallback_telegram_notify: aiFallbackTelegramNotify,
         staff_viewer_enabled: staffViewerEnabled,
         staff_allowed_banks: staffAllowedBanks,
         google_auth_enabled: googleAuthEnabled,
@@ -1137,6 +1142,7 @@ export function SettingsView({
         ai_custom_text_model: aiCustomTextModel.trim(),
         ai_custom_vision_model: aiCustomVisionModel.trim(),
         ai_workers_fallback: aiWorkersFallback,
+        ai_fallback_telegram_notify: aiFallbackTelegramNotify,
       });
       applyLoaded(res.data);
       onSettingsSaved?.();
@@ -1167,6 +1173,7 @@ export function SettingsView({
           ai_custom_text_model: aiCustomTextModel.trim(),
           ai_custom_vision_model: aiCustomVisionModel.trim(),
           ai_workers_fallback: aiWorkersFallback,
+          ai_fallback_telegram_notify: aiFallbackTelegramNotify,
         },
       });
       setAiTestResult(res.data);
@@ -3516,6 +3523,21 @@ export function SettingsView({
                         type="checkbox"
                         checked={aiWorkersFallback}
                         onChange={(e) => setAiWorkersFallback(e.target.checked)}
+                      />
+                    </label>
+
+                    <label className="switch-row" style={{ cursor: 'pointer' }}>
+                      <div className="switch-copy">
+                        <strong>Cảnh báo qua Telegram khi API AI riêng gặp lỗi</strong>
+                        <span>
+                          Áp dụng khi phân loại giao dịch và tạo Regex. Cần bật Telegram và cấu hình Bot Token, Chat ID.
+                          Mỗi phiên Worker gửi tối đa một tin mỗi phút đến Chat ID đầu tiên, kể cả khi đã tắt dự phòng.
+                        </span>
+                      </div>
+                      <input
+                        type="checkbox"
+                        checked={aiFallbackTelegramNotify}
+                        onChange={(e) => setAiFallbackTelegramNotify(e.target.checked)}
                       />
                     </label>
                   </div>

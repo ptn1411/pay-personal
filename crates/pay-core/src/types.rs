@@ -444,6 +444,8 @@ pub struct AppSettings {
     pub ai_custom_text_model: String,
     pub ai_custom_vision_model: String,
     pub ai_workers_fallback: bool,
+    #[serde(default)]
+    pub ai_fallback_telegram_notify: bool,
     pub staff_viewer_enabled: bool,
     pub staff_viewer_token: String,
     pub staff_allowed_banks: Vec<String>,

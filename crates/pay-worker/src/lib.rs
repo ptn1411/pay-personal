@@ -31,10 +31,12 @@ async fn fetch(
     ctx: Context,
 ) -> Result<http::Response<axum::body::Body>> {
     console_error_panic_hook::set_once();
-    let app_env = env::AppEnv::new(env);
+    let mut app_env = env::AppEnv::new(env);
+    let ctx = Arc::new(ctx);
+    app_env.ctx = Some(ctx.clone());
     req.extensions_mut().insert(router::AppState {
         env: app_env,
-        ctx: Some(Arc::new(ctx)),
+        ctx: Some(ctx),
     });
     let mut app = router::get_router();
     Ok(app.call(req).await?)

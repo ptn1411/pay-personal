@@ -9,6 +9,7 @@ use wasm_bindgen::JsValue;
 use worker::d1::{D1Database, D1PreparedStatement};
 
 static SCHEMA_FLAGS: SchemaFlags = SchemaFlags {
+    init_lock: std::sync::OnceLock::new(),
     initialized: std::sync::atomic::AtomicBool::new(false),
     fts_available: std::sync::atomic::AtomicBool::new(false),
 };

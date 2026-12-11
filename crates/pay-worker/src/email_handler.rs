@@ -15,7 +15,7 @@ const MAX_EMAIL_RAW_BYTES: usize = 2 * 1024 * 1024;
 pub async fn handle_email(
     message: ForwardableEmailMessage,
     env: Env,
-    _ctx: Context,
+    ctx: Context,
 ) -> Result<()> {
     let raw_bytes = match message.raw_bytes().await {
         Ok(b) => b,
@@ -38,7 +38,8 @@ pub async fn handle_email(
         .ok()
         .flatten();
 
-    let app_env = AppEnv::new(env);
+    let mut app_env = AppEnv::new(env);
+    app_env.ctx = Some(std::sync::Arc::new(ctx));
     let d1_raw = app_env.d1()?;
     let db = D1Executor::new(d1_raw);
     let env_cfg = app_env.runtime_env_config();

@@ -6,6 +6,7 @@ use worker::{D1Database, Env, Fetcher};
 #[derive(Clone)]
 pub struct AppEnv {
     pub raw: Env,
+    pub ctx: Option<Arc<worker::Context>>,
     cfg_cache: Arc<OnceLock<RuntimeEnvConfig>>,
 }
 
@@ -13,6 +14,7 @@ impl AppEnv {
     pub fn new(raw: Env) -> Self {
         Self {
             raw,
+            ctx: None,
             cfg_cache: Arc::new(OnceLock::new()),
         }
     }

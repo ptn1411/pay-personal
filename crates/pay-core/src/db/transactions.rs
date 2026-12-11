@@ -654,6 +654,7 @@ pub async fn update_transaction(
     )
     .await?;
 
+    db.invalidate_dashboard();
     let mut updated_links = Vec::new();
     let mut next_tx = TransactionRecord {
         id: existing.id,
@@ -829,6 +830,7 @@ pub async fn delete_transaction(
         ),
     ])
     .await?;
+    db.invalidate_dashboard();
     Ok(())
 }
 
@@ -865,6 +867,7 @@ pub async fn bulk_delete_transactions(
         ));
     }
     db.batch(&stmts).await?;
+    db.invalidate_dashboard();
     Ok(ids.len())
 }
 
@@ -999,6 +1002,17 @@ pub async fn get_dashboard_summary(
 ) -> Result<DashboardSummary, DbError> {
     let now_iso = epoch_ms_to_iso(now_ms);
     ensure_schema(db, &now_iso).await?;
+    let cache = db.isolate_cache();
+    let version = cache.map(|c| c.dashboard_version.load(Ordering::Relaxed));
+    if let Some(c) = cache {
+        if let Ok(entry) = c.dashboard.lock() {
+            if let Some((expiry, summary)) = entry.as_ref() {
+                if now_ms < *expiry {
+                    return Ok(summary.clone());
+                }
+            }
+        }
+    }
     let today_vn = vietnam_date_string(now_ms);
     let seven_days_ymd = vietnam_date_string(now_ms - 6 * 24 * 3600 * 1000);
     let seven_days_start = vn_date_start_utc_iso(&seven_days_ymd)
@@ -1267,7 +1281,7 @@ pub async fn get_dashboard_summary(
         .filter_map(|k| acc_map.remove(&k))
         .collect();
 
-    Ok(DashboardSummary {
+    let summary = DashboardSummary {
         today_credit,
         today_debit,
         today_count,
@@ -1280,7 +1294,18 @@ pub async fn get_dashboard_summary(
         pending_confirmations,
         recent_transactions,
         account_summaries,
-    })
+    };
+    if let Some(c) = cache {
+        if let Ok(mut entry) = c.dashboard.lock() {
+            // A write during the batch must not repopulate the cache with an old snapshot.
+            if version == Some(c.dashboard_version.load(Ordering::Relaxed)) {
+                let midnight = 86_400_000 - (now_ms + 7 * 3_600_000).rem_euclid(86_400_000);
+                let ttl = crate::db::executor::ISOLATE_CACHE_TTL_MS.min(midnight);
+                *entry = Some((now_ms + ttl, summary.clone()));
+            }
+        }
+    }
+    Ok(summary)
 }
 
 #[derive(Debug, Clone, Default)]

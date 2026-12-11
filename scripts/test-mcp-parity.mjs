@@ -85,16 +85,18 @@ const cases = [
   ['delete_bank_account', { id: 2 }],
 ];
 
-async function runtime(rust, outboundUrls) {
+async function runtime(rust, outboundUrls, alerts = []) {
   const modules = [];
   const wrapper = `
     import impl from './worker.js';
+    let offset = 0;
     const RealDate = Date;
     globalThis.Date = class extends RealDate {
       constructor(...args) { super(...(args.length ? args : ['2026-12-12T05:00:00.000Z'])); }
-      static now() { return RealDate.parse('2026-12-12T05:00:00.000Z'); }
+      static now() { return RealDate.parse('2026-12-12T05:00:00.000Z') + offset; }
     };
     export default { fetch(request, env, ctx) {
+      offset = Number(request.headers.get('x-fixture-offset') || 0);
       const bindings = { ...env, AI: { run: async (model, input) => {
         const prompt = input.messages.at(-1).content;
         const amount = typeof prompt === 'string' && prompt.match(/Fixture (500k|1,5tr)/)?.[1];
@@ -135,8 +137,15 @@ async function runtime(rust, outboundUrls) {
         INGEST_SECRET: 'fixture-ingest',
         SESSION_SECRET: 'fixture-session',
       },
-      outboundService: (request) => {
+      outboundService: async (request) => {
         outboundUrls.push(request.url);
+        if (request.url.startsWith('https://api.telegram.org/')) {
+          alerts.push(await request.json());
+          return Response.json({ ok: false }, { status: 503 });
+        }
+        if (request.url === 'https://ai.example.com/v1/chat/completions') {
+          return Response.json({ error: { message: 'secret-key-1234 PRIVATE_TX' } }, { status: 429 });
+        }
         if (request.url === 'https://ai.example.com/v1/models') {
           return new Response(null, { status: 307, headers: { Location: 'https://redirect.example/models' } });
         }
@@ -146,16 +155,18 @@ async function runtime(rust, outboundUrls) {
   );
 }
 
-async function checkAccountAliases(mf, db, rpc) {
+async function checkAdminFeatures(mf, db, rpc, alerts) {
+  let offset = 0;
   const origin = 'https://parity.test';
   let cookie = '';
   async function api(path, method = 'GET', body, expected = 200) {
     const res = await mf.dispatchFetch(origin + '/api/' + path, {
       method,
-      headers: { origin, cookie, 'content-type': 'application/json', 'x-api-key': 'fixture-ingest' },
+      headers: { origin, cookie, 'x-fixture-offset': String(offset), 'content-type': 'application/json', 'x-api-key': 'fixture-ingest' },
       body: JSON.stringify(body),
     });
     const text = await res.text();
+    await res.waitUntil?.();
     assert.equal(res.status, expected, path + ' ' + text.slice(0, 300));
     if (path === 'auth/login') cookie = res.headers.get('set-cookie').split(';')[0];
     return JSON.parse(text);
@@ -222,12 +233,42 @@ async function checkAccountAliases(mf, db, rpc) {
   assert.equal((await db.prepare('SELECT count(*) AS n FROM bank_account_aliases WHERE account_id = ?').bind(otherId).first()).n, 0);
   await api(path + '/' + id, 'PUT', { aliases: '' });
   assert.deepEqual((await api(path)).data.find((a) => a.id === id).aliases, []);
-  return (await api(path)).data;
+  const accounts = (await api(path)).data;
+  assert.equal((await api('settings')).data.ai_fallback_telegram_notify, false);
+  await api('settings', 'PUT', {
+    telegram_enabled: true, telegram_bot_token: '123456:testsecret_abcdefghijklmnop', telegram_chat_id: '-1234567',
+    ai_provider: 'openai_compatible', ai_custom_base_url: 'https://ai.example.com/v1',
+    ai_custom_api_key: 'secret-key-1234', ai_custom_text_model: 'custom<model>', ai_workers_fallback: true,
+  });
+  const sample = { text: 'Fixture 500k PRIVATE_TX' };
+  await api('settings/test-ai', 'POST', sample);
+  assert.equal(alerts.length, 0);
+  await api('settings', 'PUT', { ai_fallback_telegram_notify: true });
+  assert.equal((await api('settings')).data.ai_fallback_telegram_notify, true);
+  const test = await api('settings/test-ai', 'POST', sample);
+  assert.equal(test.data.parsed.amount, 500000);
+  await api('parser/ai-generate', 'POST', { sample_text: sample.text });
+  assert.equal(alerts.length, 1);
+  assert.equal(alerts[0].chat_id, '-1234567');
+  assert.match(alerts[0].text, /Phân loại giao dịch/);
+  assert.match(alerts[0].text, /custom&lt;model&gt;/);
+  assert.match(alerts[0].text, /429/);
+  assert.match(alerts[0].text, /Đang thử lại bằng Workers AI/);
+  await api('settings', 'PUT', { ai_workers_fallback: false });
+  offset = 60000;
+  await api('parser/ai-generate', 'POST', { sample_text: sample.text });
+  await api('settings/test-ai', 'POST', sample);
+  assert.equal(alerts.length, 2);
+  assert.match(alerts[1].text, /Sinh Regex/);
+  assert.match(alerts[1].text, /Không thể dùng Workers AI/);
+  assert.doesNotMatch(JSON.stringify(alerts), /secret-key|testsecret|PRIVATE_TX/);
+  return { accounts, alerts };
 }
 
 async function run(rust) {
   const outboundUrls = [];
-  const mf = await runtime(rust, outboundUrls);
+  const alerts = [];
+  const mf = await runtime(rust, outboundUrls, alerts);
   try {
     const db = await mf.getD1Database('DB');
     const migrations = join(rust ? rustRoot : mainRoot, 'migrations');
@@ -296,7 +337,7 @@ async function run(rust) {
     assert.equal(redirect.isError, true);
     assert.match(redirect.structuredContent.error, /chuyển hướng HTTP 307/);
     assert.deepEqual(outboundUrls.slice(previousRequests), ['https://ai.example.com/v1/models']);
-    outputs.push({ name: 'account aliases', data: await checkAccountAliases(mf, db, rpc) });
+    outputs.push({ name: 'account aliases and AI fallback alerts', data: await checkAdminFeatures(mf, db, rpc, alerts) });
     const state = {};
     for (const table of [
       'transactions',

@@ -86,7 +86,7 @@ export function encodeRgbPng(rgb: Uint8Array, width: number, height: number): Ui
   ihdr[11] = 0;
   ihdr[12] = 0;
 
-  const compressed = deflateSync(raw, { level: 4 });
+  const compressed = deflateSync(raw, { level: 1 });
   const sig = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10]);
   const ihdrChunk = makeChunk('IHDR', ihdr);
   const idatChunk = makeChunk('IDAT', compressed);

@@ -791,7 +791,7 @@ pub async fn retry_due_deliveries(
     now_ms_fn: &dyn Fn() -> i64,
 ) -> Result<(usize, Vec<i64>), DbError> {
     let now_iso = epoch_ms_to_iso(now_ms_fn());
-    let due = list_due_deliveries(db, &now_iso, 25).await?;
+    let due = list_due_deliveries(db, &now_iso, 15).await?;
     let mut updated_tx_ids = Vec::new();
     let mut seen = HashSet::new();
     for (deliv_id, tx_id_opt) in &due {

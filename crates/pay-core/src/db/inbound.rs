@@ -102,6 +102,7 @@ pub async fn dismiss_inbound_event(
         &[DbValue::Integer(id)],
     )
     .await?;
+    db.invalidate_dashboard();
     Ok(())
 }
 
@@ -178,6 +179,7 @@ pub async fn insert_forward_confirmation(
             ],
         )
         .await?;
+    db.invalidate_dashboard();
     Ok(res.last_row_id)
 }
 

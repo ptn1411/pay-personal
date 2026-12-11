@@ -29,6 +29,75 @@ const DEFAULT_MODELS_TIMEOUT_MS: u64 = 5000;
 const WORKERS_AI_TIMEOUT_MS: u64 = 4500;
 const RULE_GEN_TIMEOUT_MS: u64 = 9000;
 
+fn notify_ai_fallback(env: &AppEnv, settings: &AppSettings, context: &str, error: &str) {
+    use pay_core::dispatcher::escape_html;
+    use std::cell::Cell;
+
+    if !settings.ai_fallback_telegram_notify
+        || !settings.telegram_enabled
+        || !pay_core::db::validate_telegram_bot_token(&settings.telegram_bot_token)
+    {
+        return;
+    }
+    let Some(chat) = settings
+        .telegram_chat_id
+        .split(|c: char| c.is_whitespace() || c == ',' || c == ';')
+        .find(|s| !s.is_empty())
+    else {
+        return;
+    };
+    thread_local! {
+        static LAST_ALERT: Cell<Option<i64>> = const { Cell::new(None) };
+    }
+    let now = now_ms();
+    if LAST_ALERT.with(|last| {
+        if last.get().is_some_and(|t| (0..60_000).contains(&(now - t))) {
+            return true;
+        }
+        last.set(Some(now));
+        false
+    }) {
+        return;
+    }
+
+    // Never forward provider responses: they may echo API keys or transaction data.
+    let reason = if error.contains("(429)") {
+        "API AI đã chạm giới hạn (429)"
+    } else if error.contains("cấu trúc JSON") {
+        "Phản hồi AI không đúng định dạng"
+    } else {
+        "API AI riêng không trả về kết quả"
+    };
+    let status = if settings.ai_workers_fallback && env.ai_bound() {
+        "Đang thử lại bằng Workers AI."
+    } else {
+        "Không thể dùng Workers AI vì đã tắt dự phòng hoặc thiếu binding AI."
+    };
+    let model = pay_core::openai_compat::redact_key_from_text(
+        &settings.ai_custom_text_model,
+        Some(&settings.ai_custom_api_key),
+    );
+    let html = format!(
+        "⚠️ <b>Cảnh báo AI · {context}</b>\n<code>{}</code> · {reason}\n{status}",
+        escape_html(&model)
+    );
+    let token = settings.telegram_bot_token.clone();
+    let chat = chat.to_string();
+    let task = async move {
+        if !crate::http_dispatch::send_telegram_message(&token, &chat, &html)
+            .await
+            .0
+        {
+            worker::console_warn!("[pay-personal] AI fallback alert delivery failed");
+        }
+    };
+    if let Some(ctx) = &env.ctx {
+        ctx.wait_until(task);
+    } else {
+        wasm_bindgen_futures::spawn_local(task);
+    }
+}
+
 pub fn is_ai_runtime_available(env: &AppEnv, settings: &AppSettings) -> bool {
     let has_custom = settings.ai_provider == AiProviderMode::OpenaiCompatible
         && !settings.ai_custom_base_url.trim().is_empty()
@@ -314,11 +383,17 @@ pub async fn classify_with_workers_ai(
                 ));
             }
             Err(e) => {
-                worker::console_warn!("[pay-personal] OpenAI-compatible AI classifier failed: {e}");
+                worker::console_warn!("[pay-personal] OpenAI-compatible AI classifier failed");
                 custom_error = Some(e);
             }
         }
 
+        notify_ai_fallback(
+            env,
+            settings,
+            "Phân loại giao dịch",
+            custom_error.as_deref().unwrap_or_default(),
+        );
         if !settings.ai_workers_fallback || !env.ai_bound() {
             return ClassifyAiOutput {
                 result: fallback,
@@ -499,6 +574,7 @@ pub async fn generate_regex_rule_with_workers_ai(
                 model_used = chat_res.model_used;
             }
             Err(e) => {
+                notify_ai_fallback(env, settings, "Sinh Regex", &e);
                 custom_error = Some(e);
                 if !settings.ai_workers_fallback || !env.ai_bound() {
                     return AiGeneratedRuleOutcome {

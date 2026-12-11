@@ -728,6 +728,7 @@ pub struct DraftAiBody {
     ai_custom_text_model: Option<String>,
     ai_custom_vision_model: Option<String>,
     ai_workers_fallback: Option<bool>,
+    ai_fallback_telegram_notify: Option<bool>,
 }
 
 #[derive(Deserialize, Default)]
@@ -832,6 +833,9 @@ pub async fn post_settings_test_ai(
         effective.ai_custom_api_key = resolved_key;
         effective.ai_custom_text_model = next_text_model;
         effective.ai_custom_vision_model = next_vision_model;
+        if let Some(enabled) = draft.ai_fallback_telegram_notify {
+            effective.ai_fallback_telegram_notify = enabled;
+        }
         if let Some(wf) = draft.ai_workers_fallback {
             effective.ai_workers_fallback = wf;
         }

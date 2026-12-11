@@ -1502,6 +1502,7 @@ pub async fn commit_parsed_transaction_with_source(
         }
     }
 
+    db.invalidate_dashboard();
     let tx_id = tx_insert.last_row_id;
     let batch_res = db
         .batch_query(&[

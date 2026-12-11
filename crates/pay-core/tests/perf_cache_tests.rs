@@ -49,6 +49,9 @@ impl CountingCachedDb {
 impl DbExecutor for CountingCachedDb {
     async fn query_all(&self, sql: &str, params: &[DbValue]) -> Result<Vec<DbRow>, DbError> {
         self.queries.fetch_add(1, Ordering::Relaxed);
+        if sql == "PRAGMA table_info(mcp_oauth_tokens)" {
+            futures_lite::future::yield_now().await;
+        }
         self.inner.query_all(sql, params).await
     }
 
@@ -276,4 +279,38 @@ fn parse_pbkdf2_stored_hash_roundtrip() {
 
     assert!(parse_pbkdf2_stored_hash("invalid").is_none());
     assert!(parse_pbkdf2_stored_hash("pbkdf2$999$0011$2233").is_none());
+}
+
+#[test]
+fn schema_bootstrap_is_shared_and_dashboard_expires_or_invalidates() {
+    use pay_core::db::get_dashboard_summary;
+    block_on(async {
+        let now = 2_000_000;
+        let iso = epoch_ms_to_iso(now);
+        let single = CountingCachedDb::new(now);
+        ensure_schema(&single, &iso).await.unwrap();
+        let db = CountingCachedDb::new(now);
+        let (first, second) =
+            futures_lite::future::zip(ensure_schema(&db, &iso), ensure_schema(&db, &iso)).await;
+        assert_eq!(first.unwrap(), second.unwrap());
+        assert_eq!(db.count(), single.count());
+
+        let before = get_dashboard_summary(&db, now).await.unwrap();
+        let cold = db.count();
+        assert_eq!(
+            get_dashboard_summary(&db, now + 4999).await.unwrap(),
+            before
+        );
+        assert_eq!(db.count(), cold);
+        get_dashboard_summary(&db, now + 5000).await.unwrap();
+        assert!(db.count() > cold);
+        add_bank_account(&db, "VCB", "123456789", "TEST", None, true, &iso)
+            .await
+            .unwrap();
+        let after = get_dashboard_summary(&db, now + 5001).await.unwrap();
+        assert_eq!(
+            after.account_summaries.len(),
+            before.account_summaries.len() + 1
+        );
+    });
 }

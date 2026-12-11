@@ -52,16 +52,16 @@
     }
   ],
   "triggers": {
-    "crons": ["*/2 * * * *"]
+    "crons": ["*/5 * * * *"]
   },
   "observability": {
     "enabled": true,
     "logs": {
       "enabled": true,
-      "invocation_logs": true
+      "invocation_logs": false
     },
     "traces": {
-      "enabled": true
+      "enabled": false
     }
   },
   "vars": {
@@ -112,16 +112,16 @@
         }
       ],
       "triggers": {
-        "crons": ["*/2 * * * *"]
+        "crons": ["*/5 * * * *"]
       },
       "observability": {
         "enabled": true,
         "logs": {
           "enabled": true,
-          "invocation_logs": true
+          "invocation_logs": false
         },
         "traces": {
-          "enabled": true
+          "enabled": false
         }
       },
       "vars": {

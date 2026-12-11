@@ -677,6 +677,7 @@ dependencies = [
  "chrono",
  "crc32fast",
  "futures-lite",
+ "futures-util",
  "hex",
  "hmac",
  "miniz_oxide",

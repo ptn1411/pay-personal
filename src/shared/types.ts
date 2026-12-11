@@ -359,6 +359,7 @@ export interface AppSettings {
   ai_custom_text_model: string;
   ai_custom_vision_model: string;
   ai_workers_fallback: boolean;
+  ai_fallback_telegram_notify?: boolean;
   staff_viewer_enabled: boolean;
   staff_viewer_token: string;
   staff_allowed_banks: string[];

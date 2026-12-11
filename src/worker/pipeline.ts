@@ -34,6 +34,7 @@ import {
 import { sha256Hex } from './crypto';
 import {
   ensureSchema,
+  invalidateDashboardCache,
   readBankAccounts,
   getSettings,
   getTransactionDetail,
@@ -68,6 +69,7 @@ export async function resolveMergedOrderPrefixes(db: D1Database, settings: AppSe
 }
 
 async function maybeRefineWithAi(params: {
+  waitUntil?: (task: Promise<unknown>) => void;
   env: Env;
   settings: AppSettings;
   sender: string;
@@ -80,6 +82,7 @@ async function maybeRefineWithAi(params: {
   if (!settings.ai_fallback_enabled || !isAiRuntimeAvailable(env, settings)) return parsed;
   if (!shouldInvokeAiFallback(parsed, subject, text)) return parsed;
   const { result } = await classifyWithWorkersAi({
+    waitUntil: params.waitUntil,
     ai: env.AI,
     model: settings.ai_model,
     settings,
@@ -551,6 +554,7 @@ async function commitParsedTransaction(params: {
     }
   }
 
+  invalidateDashboardCache(db);
   const txId = Number(txInsert.meta.last_row_id);
   const [, createdTxRes] = await db.batch([
     db
@@ -815,6 +819,7 @@ export async function ingestRawMimeEmail(params: {
         nowIso,
       )
       .run();
+    invalidateDashboardCache(db);
     return {
       status: 'forward_confirmation',
       message: 'Đã lưu email xác nhận chuyển tiếp Gmail',
@@ -881,6 +886,7 @@ export async function ingestRawMimeEmail(params: {
       customPrefixes: effectivePrefixes,
     });
     parsed = await maybeRefineWithAi({
+      waitUntil: params.waitUntil,
       env,
       settings,
       sender: fromAddr,
@@ -967,6 +973,7 @@ export async function ingestJsonEmail(params: {
       )
       .bind(key, fromAddr, toAddr, subject, `Mã xác nhận: ${confirmation.confirmationCode || ''}`, payloadJson, nowIso, nowIso)
       .run();
+    invalidateDashboardCache(db);
     return {
       status: 'forward_confirmation',
       message: 'Đã lưu email xác nhận chuyển tiếp',
@@ -1027,6 +1034,7 @@ export async function ingestJsonEmail(params: {
       customPrefixes: effectivePrefixes,
     });
     parsed = await maybeRefineWithAi({
+      waitUntil: params.waitUntil,
       env,
       settings,
       sender: fromAddr,
@@ -1467,6 +1475,7 @@ export async function ingestWebhookJson(params: {
             customPrefixes: effectivePrefixes,
           });
           segParsed = await maybeRefineWithAi({
+            waitUntil: params.waitUntil,
             env,
             settings,
             sender,
@@ -1540,6 +1549,7 @@ export async function ingestWebhookJson(params: {
   } else {
     parsed = isFreeTextNotification
       ? await maybeRefineWithAi({
+          waitUntil: params.waitUntil,
           env,
           settings,
           sender,
@@ -1640,6 +1650,7 @@ export async function tryUniversalRulesOverride(params: {
  * without writing to D1, returning full diagnostics and AI prompts for UI / MCP / Ingest.
  */
 export async function evaluateNotificationPipeline(params: {
+  waitUntil?: (task: Promise<unknown>) => void;
   db: D1Database;
   env: Env;
   payload: unknown;
@@ -1748,6 +1759,7 @@ export async function evaluateNotificationPipeline(params: {
   if (shouldRunAi && aiRuntimeAvailable) {
     aiInvoked = true;
     const aiRes = await classifyWithWorkersAi({
+      waitUntil: params.waitUntil,
       ai: params.env.AI,
       model: settings.ai_model,
       settings,
@@ -1915,6 +1927,7 @@ export async function ingestUniversalPayload(params: {
   const cfg = params.overrideConfig ?? (await getUniversalParserConfig(params.db));
 
   const evalRes = await evaluateNotificationPipeline({
+    waitUntil: params.waitUntil,
     db: params.db,
     env: params.env,
     payload: params.payload,

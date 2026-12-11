@@ -686,7 +686,7 @@ export function WebhooksView({ refreshTrigger = 0 }: { refreshTrigger?: number }
           <div className="panel-header">
             <div>
               <h2>Lịch sử gửi thông báo tới Web / Bot</h2>
-              <p className="panel-sub">Nếu máy chủ đích tạm thời mất mạng, hệ thống sẽ tự động thử lại định kỳ 2 phút/lần.</p>
+              <p className="panel-sub">Nếu gửi thất bại, hệ thống sẽ thử lại theo lịch. Cron kiểm tra các lượt đến hạn mỗi 5 phút.</p>
             </div>
 
             <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
@@ -1147,7 +1147,7 @@ export function WebhooksView({ refreshTrigger = 0 }: { refreshTrigger?: number }
                       <strong>
                         Bắt buộc máy chủ đích trả về <code className="mono">{'{"success": true}'}</code>
                       </strong>
-                      <span>Nếu web nhận không trả đúng chuỗi này, hệ thống sẽ tự gửi lại sau 1–2 phút.</span>
+                      <span>Nếu web nhận không trả đúng chuỗi này, hệ thống sẽ lên lịch gửi lại.</span>
                     </div>
                     <input
                       type="checkbox"

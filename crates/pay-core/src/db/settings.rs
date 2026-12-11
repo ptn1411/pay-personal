@@ -760,6 +760,9 @@ async fn get_settings_uncached(
             .get("ai_custom_vision_model")
             .map(|s| s.trim().to_string())
             .unwrap_or_default(),
+        ai_fallback_telegram_notify: map
+            .get("ai_fallback_telegram_notify")
+            .is_some_and(|v| v == "true"),
         ai_workers_fallback: map
             .get("ai_workers_fallback")
             .map(|v| v == "true")
@@ -1007,6 +1010,10 @@ pub async fn update_settings(
             return Err("Telegram Chat ID không hợp lệ".to_string());
         };
         entries.push(("telegram_chat_id", s.trim().to_string()));
+    }
+    if let Some(v) = patch.get("ai_fallback_telegram_notify") {
+        let enabled = v.as_bool().ok_or("Tuỳ chọn cảnh báo AI không hợp lệ")?;
+        entries.push(("ai_fallback_telegram_notify", enabled.to_string()));
     }
     if let Some(v) = patch.get("telegram_enabled") {
         let b = v.as_bool().unwrap_or(false);

@@ -731,6 +731,7 @@ pub async fn reconcile_payment_link_for_transaction(
                     ],
                 )
                 .await;
+            db.invalidate_dashboard();
             tx.order_id = Some(link.order_code.clone());
         }
     }

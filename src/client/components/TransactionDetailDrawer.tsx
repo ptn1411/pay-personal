@@ -89,6 +89,8 @@ export function TransactionDetailDrawer({
   const [isEditing, setIsEditing] = useState(false);
   const [saving, setSaving] = useState(false);
   const [resendWebhooks, setResendWebhooks] = useState(false);
+  // Only reuse the picker's display data. Ingest and transaction edits resolve aliases against D1.
+  const accountOptions = useRef<{ data: BankAccountRecord[]; version: number; expiresAt: number } | null>(null);
   const [savedAccounts, setSavedAccounts] = useState<BankAccountRecord[]>([]);
   const [draft, setDraft] = useState<TransactionEditDraft | null>(null);
   const { notify } = useToast();
@@ -138,15 +140,22 @@ export function TransactionDetailDrawer({
 
   useEffect(() => {
     if (!isEditing) return;
+    const cached = accountOptions.current;
+    if (cached && cached.version === refreshTrigger && Date.now() < cached.expiresAt) {
+      setSavedAccounts(cached.data);
+      return;
+    }
     let active = true;
     setSavedAccounts([]);
     void api.listBankAccounts().then(({ data }) => {
-      if (active) setSavedAccounts(data);
+      if (!active) return;
+      accountOptions.current = { data, version: refreshTrigger, expiresAt: Date.now() + 30_000 };
+      setSavedAccounts(data);
     }).catch(() => {
       if (active) notify('Không tải được danh sách tài khoản', 'error');
     });
     return () => { active = false; };
-  }, [isEditing, notify]);
+  }, [isEditing, notify, refreshTrigger]);
 
   const beginEdit = (record: TransactionRecord) => {
     setConfirmDelete(false);

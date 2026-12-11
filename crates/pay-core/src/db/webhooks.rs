@@ -254,6 +254,7 @@ pub async fn create_webhook(
         .await
         .map_err(|e| e.to_string())?;
 
+    db.invalidate_dashboard();
     get_webhook_by_id(db, res.last_row_id, now_iso)
         .await
         .map_err(|e| e.to_string())?
@@ -434,6 +435,7 @@ pub async fn update_webhook(
     .await
     .map_err(|e| e.to_string())?;
 
+    db.invalidate_dashboard();
     get_webhook_by_id(db, id, now_iso)
         .await
         .map_err(|e| e.to_string())
@@ -449,6 +451,7 @@ pub async fn delete_webhook(db: &dyn DbExecutor, id: i64, now_iso: &str) -> Resu
         DbStatement::new("DELETE FROM webhooks WHERE id = ?", vec![DbValue::Integer(id)]),
     ])
     .await?;
+    db.invalidate_dashboard();
     Ok(())
 }
 
@@ -535,6 +538,7 @@ pub async fn set_transaction_webhook_status(
         ],
     )
     .await?;
+    db.invalidate_dashboard();
     Ok(())
 }
 

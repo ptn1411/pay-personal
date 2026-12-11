@@ -17,7 +17,7 @@
 3. **Cấu trúc Cargo Workspace & Wrangler**:
    - `crates/pay-core`: Thư viện Rust thuần (không phụ thuộc `worker`, `wasm-bindgen`, `web-sys`), chứa toàn bộ logic domain, parser, VietQR/PNG, crypto đối xứng, và lớp truy vấn SQL trừu tượng qua trait `DbExecutor`.
    - `crates/pay-worker`: Binary WASM (`cdylib`) tích hợp `workers-rs` 0.9, `axum` 0.8, `D1Executor`, `RealtimeHub` Durable Object, `#[event(fetch)]`, `#[event(email)]`, `#[event(scheduled)]`, và `ASSETS` fallback.
-   - `wrangler.jsonc`: Giữ cấu hình drop-in (`name: "pay-personal"`, D1 `pay-personal-db`, DO `RealtimeHub`, `AI`, `ASSETS`, cron `*/2 * * * *`) và bổ sung `env.staging` (`pay-personal-rust-staging`) để test tách biệt khi cần.
+   - `wrangler.jsonc`: Giữ cấu hình drop-in (`name: "pay-personal"`, D1 `pay-personal-db`, DO `RealtimeHub`, `AI`, `ASSETS`, cron `*/5 * * * *`) và bổ sung `env.staging` (`pay-personal-rust-staging`) để test tách biệt khi cần.
 4. **Chiến lược kiểm thử 2 tầng**:
    - **Tầng 1 (Native)**: `cargo test --workspace` trong `pay-core` dùng `rusqlite` SQLite in-memory chạy toàn bộ `migrations/0001..0009` + test vector port từ `test/*.test.ts`.
    - **Tầng 2 (Runtime Edge local + Gate)**: Smoke/integration test HTTP/WS/Email/Cron trực tiếp trên `wrangler dev --local` + cổng kiểm tra dung lượng WASM gzip <= 3 MiB.
@@ -75,7 +75,7 @@ pay-personal/
 | `db.ts` (Full CRUD) | Transactions, FTS5 search, CSV export, Inbound, Webhooks, Payment Links | `pay-core` | M2 |
 | `index.ts` (Core Gateway routes) | Admin CRUD, Staff portal, Public Checkout, SePay `/userapi/*`, Sandbox | `pay-worker` | M2 |
 | `realtime.ts` | `RealtimeHub` SQLite DO, WebSocket Hibernation, replay buffer, `alarm()` | `pay-worker` | M3 |
-| `index.ts` (`scheduled` & `email`) | Cron `*/2 * * * *` retry/expire/prune, `#[event(email)]` forward | `pay-worker` | M3 |
+| `index.ts` (`scheduled` & `email`) | Cron `*/5 * * * *` retry/expire/prune, `#[event(email)]` forward | `pay-worker` | M3 |
 | `web-push.ts` | VAPID P-256 + RFC 8291 Web Push qua `SubtleCrypto` | `pay-worker` | M3 |
 | `security.ts` | Turnstile, Cloudflare Access JWT, Google ID token JWKS (`SubtleCrypto`) | `pay-worker` | M3 |
 | `email-routing.ts` | Cloudflare Email Routing API auto-bind | `pay-worker` | M3 |

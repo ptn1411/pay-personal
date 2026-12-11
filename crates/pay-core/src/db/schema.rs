@@ -287,11 +287,21 @@ pub const FTS_BOOTSTRAP_STATEMENTS: &[&str] = &[
 ];
 
 pub async fn ensure_schema(db: &dyn DbExecutor, now_iso: &str) -> Result<bool, DbError> {
-    if let Some(flags) = db.schema_flags() {
-        if flags.initialized.load(Ordering::Relaxed) {
+    // Serialize the first bootstrap per database. A failed or cancelled attempt
+    // drops the guard and lets the next caller retry.
+    let _guard = if let Some(flags) = db.schema_flags() {
+        if flags.initialized.load(Ordering::Acquire) {
             return Ok(flags.fts_available.load(Ordering::Relaxed));
         }
-    }
+        let lock = flags.init_lock.get_or_init(|| futures_util::lock::Mutex::new(()));
+        let guard = lock.lock().await;
+        if flags.initialized.load(Ordering::Acquire) {
+            return Ok(flags.fts_available.load(Ordering::Relaxed));
+        }
+        Some(guard)
+    } else {
+        None
+    };
 
     // Ensure older mcp_oauth_tokens tables have previous_refresh_token_hash before creating idx_mcp_oauth_tokens_prev_rt
     let oauth_info = db
@@ -386,7 +396,7 @@ pub async fn ensure_schema(db: &dyn DbExecutor, now_iso: &str) -> Result<bool, D
 
     if let Some(flags) = db.schema_flags() {
         flags.fts_available.store(fts_ok, Ordering::Relaxed);
-        flags.initialized.store(true, Ordering::Relaxed);
+        flags.initialized.store(true, Ordering::Release);
     }
 
     Ok(fts_ok)

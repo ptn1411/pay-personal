@@ -1778,6 +1778,9 @@ pub async fn execute_mcp_tool(
                     )
                     .await
                     .map_err(|e| e.0)?;
+                    if let Some(cache) = db.isolate_cache() {
+                        cache.clear_bank_accounts();
+                    }
                     list_bank_accounts(db, &now_iso).await.map_err(|e| e.0)?
                 } else {
                     add_bank_account(

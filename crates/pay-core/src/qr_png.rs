@@ -63,7 +63,7 @@ fn make_chunk(chunk_type: &[u8; 4], data: &[u8]) -> Vec<u8> {
     chunk
 }
 
-/// Encodes a compact 24-bit Truecolor PNG with PNG Up filter (type 2) + Zlib level 4 compression.
+/// Encodes a compact 24-bit Truecolor PNG with PNG Up filter (type 2) + Zlib level 1 compression.
 pub fn encode_rgb_png(rgb: &[u8], width: usize, height: usize) -> Vec<u8> {
     let row_bytes = width * 3;
     let mut raw = vec![0u8; height * (1 + row_bytes)];
@@ -91,8 +91,7 @@ pub fn encode_rgb_png(rgb: &[u8], width: usize, height: usize) -> Vec<u8> {
     ihdr[11] = 0;
     ihdr[12] = 0;
 
-    // ponytail: zlib level 2 cuts WASM PNG deflate CPU ~2.5x vs level 4 (<10ms CF Free budget) for ~3% larger QR PNG; upgrade to SIMD deflate if wasm32-simd128 is enabled globally.
-    let compressed = compress_to_vec_zlib(&raw, 2);
+    let compressed = compress_to_vec_zlib(&raw, 1);
     let sig: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10];
     let ihdr_chunk = make_chunk(b"IHDR", &ihdr);
     let idat_chunk = make_chunk(b"IDAT", &compressed);

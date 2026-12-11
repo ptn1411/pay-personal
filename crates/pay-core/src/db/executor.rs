@@ -11,6 +11,8 @@ type TimedCached<T> = Mutex<Option<(i64, T)>>;
 
 #[derive(Default)]
 pub struct IsolateCache {
+    pub dashboard: TimedCached<crate::types::DashboardSummary>,
+    pub dashboard_version: std::sync::atomic::AtomicUsize,
     pub settings: EnvCached<crate::types::AppSettings>,
     pub secrets: EnvCached<crate::db::settings::RuntimeSecrets>,
     pub bank_accounts: TimedCached<Vec<crate::types::BankAccountRecord>>,
@@ -21,6 +23,8 @@ pub struct IsolateCache {
 impl IsolateCache {
     pub const fn new_const() -> Self {
         Self {
+            dashboard: Mutex::new(None),
+            dashboard_version: std::sync::atomic::AtomicUsize::new(0),
             settings: Mutex::new(None),
             secrets: Mutex::new(None),
             bank_accounts: Mutex::new(None),
@@ -41,7 +45,15 @@ impl IsolateCache {
         }
     }
 
+    pub fn clear_dashboard(&self) {
+        if let Ok(mut entry) = self.dashboard.lock() {
+            self.dashboard_version.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            *entry = None;
+        }
+    }
+
     pub fn clear_bank_accounts(&self) {
+        self.clear_dashboard();
         if let Ok(mut g) = self.bank_accounts.lock() {
             *g = None;
         }
@@ -161,6 +173,7 @@ impl From<&str> for DbError {
 }
 
 pub struct SchemaFlags {
+    pub init_lock: std::sync::OnceLock<futures_util::lock::Mutex<()>>,
     pub initialized: AtomicBool,
     pub fts_available: AtomicBool,
 }
@@ -168,6 +181,7 @@ pub struct SchemaFlags {
 impl Default for SchemaFlags {
     fn default() -> Self {
         Self {
+            init_lock: std::sync::OnceLock::new(),
             initialized: AtomicBool::new(false),
             fts_available: AtomicBool::new(false),
         }
@@ -188,6 +202,12 @@ pub trait DbExecutor {
         Ok(out)
     }
     async fn exec_script(&self, sql: &str) -> Result<(), DbError>;
+    fn invalidate_dashboard(&self) {
+        if let Some(cache) = self.isolate_cache() {
+            cache.clear_dashboard();
+        }
+    }
+
     fn schema_flags(&self) -> Option<&SchemaFlags> {
         None
     }
