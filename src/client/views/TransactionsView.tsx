@@ -16,7 +16,9 @@ import {
 import type { TransactionRecord } from '../../shared/types';
 import { VIETQR_BANKS } from '../../shared/banks';
 import { formatVND } from '../../shared/vietqr';
+import { Upload } from 'lucide-react';
 import { api } from '../api';
+import { parseXlsxSheets, sheetToGenericCsv } from '../xlsx-reader';
 import { CopyChip, useToast } from '../components/Toast';
 import { BankBadge, formatShortDateTime, StatusBadge, transactionSourceLabel } from './DashboardView';
 
@@ -127,6 +129,31 @@ export function TransactionsView({ onChanged, onInspectTransaction, refreshTrigg
     setPage(1);
   };
 
+  const [importingCsv, setImportingCsv] = useState(false);
+
+  const handleImportFile = async (file: File) => {
+    setImportingCsv(true);
+    try {
+      let csvText = '';
+      if (/\.xlsx$/i.test(file.name)) {
+        const sheets = await parseXlsxSheets(await file.arrayBuffer());
+        const first = sheets[0];
+        if (!first) throw new Error('File Excel không có dữ liệu');
+        csvText = sheetToGenericCsv(first);
+      } else {
+        csvText = await file.text();
+      }
+      const res = await api.importTransactionsCsv(csvText);
+      const { imported, skipped } = res.data;
+      notify(`Đã nhập ${imported} giao dịch${skipped > 0 ? ` (bỏ qua ${skipped} dòng)` : ''}`, 'ok');
+      void load();
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Nhập CSV/Excel thất bại', 'error');
+    } finally {
+      setImportingCsv(false);
+    }
+  };
+
   const handleExport = async () => {
     setExporting(true);
     try {
@@ -220,6 +247,21 @@ export function TransactionsView({ onChanged, onInspectTransaction, refreshTrigg
             setPage(1);
             onChanged();
           }} />
+          <label className="btn" style={{ cursor: 'pointer' }}>
+            <Upload size={14} aria-hidden="true" />
+            <span>{importingCsv ? 'Đang nhập...' : 'Nhập CSV/XLSX'}</span>
+            <input
+              type="file"
+              accept=".csv,.xlsx,text/csv,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+              style={{ display: 'none' }}
+              disabled={importingCsv}
+              onChange={(e) => {
+                const file = e.target.files?.[0];
+                if (file) void handleImportFile(file);
+                e.target.value = '';
+              }}
+            />
+          </label>
           <button type="button" className="btn" onClick={() => void handleExport()} disabled={exporting}>
             <Download size={15} aria-hidden="true" />
             <span>{exporting ? 'Đang xuất...' : 'Tải bảng kê Excel'}</span>

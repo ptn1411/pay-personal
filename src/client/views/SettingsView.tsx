@@ -87,6 +87,8 @@ import {
   unlockAudioEngine,
   type NativeVoiceOption,
 } from '../audio';
+import { AllowedDomainsPanel, BackupAndS3Panel } from '../components/AllowedDomainsAndBackupPanels';
+import { ResetDataPanel } from '../components/ResetDataPanel';
 import { CopyButton, useToast } from '../components/Toast';
 import { fileToBoundedDataUrl } from '../push';
 import {
@@ -4432,6 +4434,10 @@ export function SettingsView({
                 </div>
               </div>
             </section>
+
+            <AllowedDomainsPanel settings={settings} onUpdated={onSettingsSaved} />
+            <BackupAndS3Panel settings={settings} onUpdated={onSettingsSaved} />
+            <ResetDataPanel onResetSuccess={onSettingsSaved} />
           </>
         )}
 

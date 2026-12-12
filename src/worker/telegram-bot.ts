@@ -77,7 +77,7 @@ async function report(db: D1Database, period: ReportChartPeriod, mode: ReportCha
     .bind(start, end).all<ReportRow>();
   const series = buildDailyBarSeries(results, dateKeys);
   const { count, creditTotal, debitTotal } = series;
-  const title = { today: 'Hôm nay', '7d': '7 ngày qua', month: 'Tháng này' }[period];
+  const title = { today: 'Hôm nay', '7d': '7 ngày qua', month: 'Tháng này', year: 'Năm nay' }[period] || 'Báo cáo';
   const subtitle = `${dateKeys[0]} - ${dateKeys.at(-1)} · ${count} GD`;
   const caption = `${title} · ${count} giao dịch\nThu +${formatVND(creditTotal)}\nChi -${formatVND(debitTotal)}\nChênh lệch ${formatVND(creditTotal - debitTotal)}`;
   const rows = [

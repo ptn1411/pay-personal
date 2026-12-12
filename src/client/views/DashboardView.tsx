@@ -1,8 +1,14 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import { createPortal } from 'react-dom';
 import {
   ExternalLink,
   Check,
   ArrowRight,
+  ArrowUp,
+  ArrowDown,
+  Eye,
+  EyeOff,
+  GripVertical,
   MailCheck,
   Monitor,
   Printer,
@@ -11,10 +17,27 @@ import {
   FileSpreadsheet,
   Bell,
   HelpCircle,
+  RotateCcw,
+  SlidersHorizontal,
   X,
+  Coins,
 } from 'lucide-react';
-import type { AppSettings, BankAccountRecord, DashboardSummary, TransactionRecord } from '../../shared/types';
+import {
+  DASHBOARD_WIDGET_DEFINITIONS,
+  DEFAULT_DASHBOARD_LAYOUT,
+  moveDashboardWidget,
+  normalizeDashboardLayout,
+  toggleDashboardWidgetHidden,
+  type DashboardLayoutConfig,
+  type DashboardWidgetId,
+} from '../../shared/dashboard-layout';
+import type { AppSettings, BankAccountRecord, DashboardSummary, PreciousOverviewResponse, TransactionRecord } from '../../shared/types';
 import { findBank } from '../../shared/banks';
+import {
+  buildPieBreakdown,
+  type ReportChartPeriod,
+  type ReportPieMode,
+} from '../../shared/report-charts';
 import { formatVND } from '../../shared/vietqr';
 import { api } from '../api';
 import { CopyChip, useToast } from '../components/Toast';
@@ -68,7 +91,7 @@ export function StatusBadge({
         </span>
       );
     case 'skipped':
-      return <span className="badge badge-neutral">Đã bỏ qua</span>;
+      return <span className="badge badge-neutral">Bỏ qua</span>;
     case 'paid':
       return <span className="badge badge-success">Đã thanh toán</span>;
     case 'underpaid':
@@ -94,7 +117,6 @@ export function transactionSourceLabel(source: string, detailed = false) {
 }
 
 export function BankBadge({ code, name }: { code: string; name?: string }) {
-  if (code === 'CASH') return <span className="bank-pill">Tiền mặt</span>;
   const bank = findBank(code) || findBank(name);
   return (
     <span className="bank-pill">
@@ -108,7 +130,7 @@ export function BankBadge({ code, name }: { code: string; name?: string }) {
           }}
         />
       )}
-      <span>{bank?.shortName || `${name || code || 'Ngân hàng chưa xác định'} · Cần kiểm tra`}</span>
+      <span>{bank?.shortName || name || code || 'Ngân hàng'}</span>
     </span>
   );
 }
@@ -122,7 +144,13 @@ export function formatShortDateTime(iso: string): { date: string; time: string }
   };
 }
 
-const chartNumber = new Intl.NumberFormat('vi-VN', { notation: 'compact', maximumFractionDigits: 1 });
+function compactVndLabel(val: number): string {
+  if (val <= 0) return '0 ₫';
+  if (val >= 1_000_000_000) return `${(val / 1_000_000_000).toFixed(1).replace(/\.0$/, '')} tỷ`;
+  if (val >= 1_000_000) return `${(val / 1_000_000).toFixed(1).replace(/\.0$/, '')} tr`;
+  if (val >= 1_000) return `${Math.round(val / 1_000)}k`;
+  return `${val} ₫`;
+}
 
 export function isTrustedGoogleConfirmUrl(raw?: string): boolean {
   if (!raw) return false;
@@ -146,7 +174,6 @@ function buildFallback7DaySeries(txs: TransactionRecord[]) {
     map.set(key, { date: key, credit: 0, debit: 0, count: 0 });
   }
   for (const tx of txs) {
-    if (tx.exclude_from_report) continue;
     const key = tx.transaction_date.slice(0, 10);
     const bucket = map.get(key);
     if (bucket) {
@@ -158,6 +185,10 @@ function buildFallback7DaySeries(txs: TransactionRecord[]) {
   return Array.from(map.values());
 }
 
+function vnIsoDateOffset(daysOffset: number): string {
+  return new Date(Date.now() + daysOffset * 86400 * 1000 + 7 * 3600 * 1000).toISOString().slice(0, 10);
+}
+
 export function DashboardView({
   onNavigate,
   onInspectTransaction,
@@ -166,6 +197,7 @@ export function DashboardView({
   const [data, setData] = useState<DashboardSummary | null>(null);
   const [accounts, setAccounts] = useState<BankAccountRecord[]>([]);
   const [settings, setSettings] = useState<AppSettings | null>(null);
+  const [precious, setPrecious] = useState<PreciousOverviewResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [selectedDay, setSelectedDay] = useState<string | null>(null);
   const [hideGuide, setHideGuide] = useState<boolean>(() => {
@@ -176,19 +208,44 @@ export function DashboardView({
     }
   });
   const [showGuideWhenConfigured, setShowGuideWhenConfigured] = useState(false);
+  const [dashboardLayout, setDashboardLayout] = useState<DashboardLayoutConfig>(() => {
+    try {
+      const raw = window.localStorage.getItem('pp_dashboard_layout');
+      return raw ? normalizeDashboardLayout(JSON.parse(raw)) : DEFAULT_DASHBOARD_LAYOUT;
+    } catch {
+      return DEFAULT_DASHBOARD_LAYOUT;
+    }
+  });
+  const [showLayoutModal, setShowLayoutModal] = useState(false);
+  const [draftLayout, setDraftLayout] = useState<DashboardLayoutConfig>(DEFAULT_DASHBOARD_LAYOUT);
+  const [savingLayout, setSavingLayout] = useState(false);
+  const [draggedWidgetId, setDraggedWidgetId] = useState<DashboardWidgetId | null>(null);
   const { notify } = useToast();
 
   const load = useCallback(async () => {
     setLoading(true);
     try {
-      const [dashRes, accRes, setRes] = await Promise.all([
+      const [dashRes, accRes, setRes, precRes] = await Promise.all([
         api.dashboard(),
         api.listBankAccounts().catch(() => ({ data: [] as BankAccountRecord[] })),
         api.getSettings().catch(() => ({ data: null as unknown as AppSettings })),
+        api.getPreciousOverview().catch(() => null),
       ]);
       setData(dashRes.data);
       setAccounts(Array.isArray(accRes?.data) ? accRes.data : []);
-      if (setRes?.data) setSettings(setRes.data);
+      if (setRes?.data) {
+        setSettings(setRes.data);
+        if (setRes.data.dashboard_layout) {
+          const synced = normalizeDashboardLayout(setRes.data.dashboard_layout);
+          setDashboardLayout(synced);
+          try {
+            window.localStorage.setItem('pp_dashboard_layout', JSON.stringify(synced));
+          } catch {
+            // ignore
+          }
+        }
+      }
+      if (precRes?.data) setPrecious(precRes.data);
     } catch (err) {
       notify(err instanceof Error ? err.message : 'Lỗi tải dữ liệu tổng quan', 'error');
     } finally {
@@ -206,6 +263,34 @@ export function DashboardView({
       window.localStorage.setItem('pp_hide_onboarding', hide ? '1' : '0');
     } catch {
       // ignore
+    }
+  };
+
+  const openLayoutModal = () => {
+    setDraftLayout({
+      order: [...dashboardLayout.order],
+      hidden: [...dashboardLayout.hidden],
+    });
+    setShowLayoutModal(true);
+  };
+
+  const handleSaveDashboardLayout = async () => {
+    const clean = normalizeDashboardLayout(draftLayout);
+    setSavingLayout(true);
+    try {
+      setDashboardLayout(clean);
+      try {
+        window.localStorage.setItem('pp_dashboard_layout', JSON.stringify(clean));
+      } catch {
+        // ignore
+      }
+      await api.updateSettings({ dashboard_layout: clean });
+      setShowLayoutModal(false);
+      notify('Đã lưu bố cục trang Tổng quan (đồng bộ đa thiết bị)');
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Không thể lưu bố cục trang Tổng quan', 'error');
+    } finally {
+      setSavingLayout(false);
     }
   };
 
@@ -231,13 +316,10 @@ export function DashboardView({
     let weekDebit = 0;
     let weekCount = 0;
     let maxVal = 0;
-    let smallest = Infinity;
     for (const d of series) {
       weekCredit += d.credit;
       weekDebit += d.debit;
       weekCount += d.count;
-      if (d.credit > 0) smallest = Math.min(smallest, d.credit);
-      if (d.debit > 0) smallest = Math.min(smallest, d.debit);
       maxVal = Math.max(maxVal, d.credit, d.debit);
     }
     return {
@@ -245,18 +327,9 @@ export function DashboardView({
       weekDebit,
       weekNet: weekCredit - weekDebit,
       weekCount,
-      maxVal: maxVal || 100_000,
-      compressed: maxVal > smallest * 20,
+      maxVal: Math.max(maxVal, 100_000),
     };
   }, [series]);
-
-  // The same scale positions the bars and axis labels, including zero.
-  const chartHeight = (value: number) => 128 * (chartStats.compressed
-    ? Math.log1p(value / 1000) / Math.log1p(chartStats.maxVal / 1000)
-    : value / chartStats.maxVal);
-  const axisValues = [0, 0.25, 0.5, 0.75, 1].map((fraction) => chartStats.compressed
-    ? 1000 * Math.expm1(fraction * Math.log1p(chartStats.maxVal / 1000))
-    : fraction * chartStats.maxVal);
 
   const activeDayItem = useMemo(() => {
     if (!series.length) return null;
@@ -268,6 +341,47 @@ export function DashboardView({
   }, [series, selectedDay]);
 
   const todayNet = (data?.today_credit || 0) - (data?.today_debit || 0);
+  const [piePeriod, setPiePeriod] = useState<ReportChartPeriod>('month');
+  const [pieMode, setPieMode] = useState<ReportPieMode>('pie_debit_tag');
+  const [pieTxs, setPieTxs] = useState<TransactionRecord[]>([]);
+  const [pieLoading, setPieLoading] = useState(false);
+  const [activeSliceIdx, setActiveSliceIdx] = useState<number | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    const today = vnIsoDateOffset(0);
+    const dateFrom =
+      piePeriod === 'today'
+        ? today
+        : piePeriod === '7d'
+          ? vnIsoDateOffset(-6)
+          : piePeriod === 'year'
+            ? `${today.slice(0, 4)}-01-01`
+            : `${today.slice(0, 8)}01`;
+    setPieLoading(true);
+    setActiveSliceIdx(null);
+    void api
+      .listTransactions({ page: 1, limit: piePeriod === 'year' ? 500 : 200, date_from: dateFrom, date_to: today })
+      .then((res) => {
+        if (!cancelled) setPieTxs(res.data || []);
+      })
+      .catch(() => {
+        if (!cancelled) setPieTxs([]);
+      })
+      .finally(() => {
+        if (!cancelled) setPieLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [piePeriod, refreshTrigger]);
+
+  const pieBreakdown = useMemo(() => buildPieBreakdown(pieTxs, pieMode, 6), [pieTxs, pieMode]);
+  const activeSlice =
+    activeSliceIdx !== null && pieBreakdown.slices[activeSliceIdx]
+      ? pieBreakdown.slices[activeSliceIdx]
+      : null;
+
   const activeHooks = data?.active_webhooks_count ?? 0;
 
   const step1Done = (data?.total_count ?? 0) > 0;
@@ -275,14 +389,6 @@ export function DashboardView({
   const step3Done = activeHooks > 0 || Boolean(settings?.telegram_enabled && settings?.telegram_bot_token);
   const completedSteps = [step1Done, step2Done, step3Done].filter(Boolean).length;
   const isGuideVisible = !loading && (accounts.length === 0 ? !hideGuide : showGuideWhenConfigured);
-
-  if (!data) {
-    return <section className="panel panel-body">
-      <h1>Tổng quan dòng tiền</h1>
-      {loading ? <div className="skeleton load-placeholder" role="status" aria-label="Đang tải tổng quan" />
-        : <button type="button" className="btn" onClick={() => void load()}>Tải lại tổng quan</button>}
-    </section>;
-  }
 
   return (
     <div>
@@ -313,6 +419,10 @@ export function DashboardView({
               <span>Cài đặt tài khoản</span>
             </button>
           )}
+          <button type="button" className="btn" onClick={openLayoutModal} title="Ẩn/hiện và sắp xếp các mục trên trang Tổng quan">
+            <SlidersHorizontal size={15} aria-hidden="true" />
+            <span>Tuỳ chỉnh</span>
+          </button>
           <button type="button" className="btn" onClick={() => onNavigate('orders')}>
             <Link2 size={15} aria-hidden="true" />
             <span>Tạo Link thu tiền</span>
@@ -472,15 +582,39 @@ export function DashboardView({
         </section>
       )}
 
-      {/* 4-Cell Tabular Metric Strip */}
+      {(() => {
+        const hiddenSet = new Set<DashboardWidgetId>(dashboardLayout.hidden);
+        const visibleIds = dashboardLayout.order.filter((id) => !hiddenSet.has(id));
+        if (visibleIds.length === 0) {
+          return (
+            <section className="panel" style={{ marginBottom: 20 }}>
+              <div className="panel-body" style={{ textAlign: 'center', padding: '28px 16px', display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 10 }}>
+                <div style={{ fontWeight: 700, fontSize: '15px' }}>Tất cả các mục trên trang Tổng quan đang được ẩn</div>
+                <div style={{ fontSize: '13px', color: 'var(--ink-secondary)' }}>
+                  Bấm nút bên dưới để bật lại hoặc sắp xếp các hạng mục bạn muốn theo dõi.
+                </div>
+                <button type="button" className="btn btn-primary btn-sm" onClick={openLayoutModal}>
+                  <SlidersHorizontal size={14} aria-hidden="true" />
+                  <span>Mở tuỳ chỉnh bố cục</span>
+                </button>
+              </div>
+            </section>
+          );
+        }
+        const widgetNodes: Record<DashboardWidgetId, React.ReactNode> = {
+          metrics: (
       <section className="metric-strip" aria-label="Tổng hợp thu chi hôm nay">
         <div className="metric-cell">
           <div className="metric-label">Tiền vào hôm nay</div>
           <div className="metric-value amount-credit">
-            {`+${formatVND(data?.today_credit || 0)}`}
+            {loading && !data ? (
+              <div className="skeleton" style={{ height: 28, width: 136 }} />
+            ) : (
+              `+${formatVND(data?.today_credit || 0)}`
+            )}
           </div>
           <div className="metric-foot">
-            {data.today_count} giao dịch trong hôm nay
+            <span className="mono">{data?.today_count ?? 0}</span> giao dịch trong hôm nay
           </div>
         </div>
 
@@ -490,7 +624,11 @@ export function DashboardView({
             className="metric-value"
             style={{ color: (data?.today_debit || 0) > 0 ? 'var(--danger)' : 'var(--ink-primary)' }}
           >
-            {`-${formatVND(data?.today_debit || 0)}`}
+            {loading && !data ? (
+              <div className="skeleton" style={{ height: 28, width: 120 }} />
+            ) : (
+              `-${formatVND(data?.today_debit || 0)}`
+            )}
           </div>
           <div className="metric-foot">Tổng các khoản chuyển đi / thanh toán</div>
         </div>
@@ -501,17 +639,23 @@ export function DashboardView({
             className="metric-value tabular"
             style={{ color: todayNet >= 0 ? 'var(--emerald-ink)' : 'var(--danger)' }}
           >
-            {`${todayNet >= 0 ? '+' : ''}${formatVND(todayNet)}`}
+            {loading && !data ? (
+              <div className="skeleton" style={{ height: 28, width: 120 }} />
+            ) : (
+              `${todayNet >= 0 ? '+' : ''}${formatVND(todayNet)}`
+            )}
           </div>
           <div className="metric-foot">
-            Đã ghi sổ {data.total_count.toLocaleString('vi-VN')} giao dịch từ trước đến nay
+            Tổng sổ tích luỹ: <strong className="mono">{(data?.total_count ?? 0).toLocaleString('vi-VN')}</strong> GD
           </div>
         </div>
 
         <div className="metric-cell">
           <div className="metric-label">Báo đơn tự động</div>
           <div className="metric-value tabular">
-            {activeHooks > 0 ? (
+            {loading && !data ? (
+              <div className="skeleton" style={{ height: 28, width: 84 }} />
+            ) : activeHooks > 0 ? (
               `${data?.webhook_success_rate ?? 100}%`
             ) : (
               'Chưa bật'
@@ -532,8 +676,10 @@ export function DashboardView({
           </div>
         </div>
       </section>
-
-      {/* Per-Account Balance & Cashflow Summary (SePay style) */}
+          ),
+          accounts: (
+            <>
+              {/* Per-Account Balance & Cashflow Summary (SePay style) */}
       {(data?.account_summaries?.length || 0) > 0 && (
         <section style={{ marginBottom: 20 }} aria-label="Số dư theo tài khoản ngân hàng">
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10 }}>
@@ -557,7 +703,7 @@ export function DashboardView({
                 <div style={{ marginTop: 10 }}>
                   <div style={{ fontSize: '11.5px', color: 'var(--ink-muted)' }}>Số dư gần nhất</div>
                   <div className="mono" style={{ fontSize: '18px', fontWeight: 800, marginTop: 2 }}>
-                    {acc.latest_balance !== null ? formatVND(acc.latest_balance) : 'Chưa nhận được số dư'}
+                    {acc.latest_balance !== null ? formatVND(acc.latest_balance) : 'Chưa có dữ liệu'}
                   </div>
                 </div>
                 <div
@@ -582,8 +728,9 @@ export function DashboardView({
           </div>
         </section>
       )}
-
-      {/* 7-Day Cashflow SVG Mini-Chart */}
+            </>
+          ),
+          cashflow_7d: (
       <section className="panel" style={{ marginBottom: 20 }}>
         <div className="panel-header">
           <div>
@@ -599,7 +746,7 @@ export function DashboardView({
                   ({activeDayItem.count} giao dịch)
                 </>
               ) : (
-                'Chọn từng ngày để xem tổng thu và tổng chi'
+                'Chạm vào từng ngày để xem tổng thu và tổng chi'
               )}
             </p>
           </div>
@@ -621,119 +768,447 @@ export function DashboardView({
         </div>
 
         <div className="panel-body">
-          <p className="panel-sub">{chartStats.compressed ? 'Đơn vị đồng · Thang logarit để dễ so sánh các khoản nhỏ.' : 'Đơn vị đồng'}</p>
-          <div className="cashflow-svg-wrap">
-            <svg
-              className="cashflow-svg"
-              viewBox="0 0 700 184"
-              role="img"
-              aria-label="Biểu đồ thu chi trong 7 ngày gần nhất"
-            >
-              {axisValues.map((value, index) => {
-                const y = 148 - chartHeight(value);
-                return (
-                  <g key={index}>
-                    <line x1="64" y1={y} x2="684" y2={y} stroke="var(--border-subtle)" strokeDasharray={index ? '3 3' : undefined} />
-                    <text x="56" y={y + 4} textAnchor="end" fill="var(--ink-muted)" fontSize="12">
-                      {chartNumber.format(Math.round(value))}
-                    </text>
-                  </g>
-                );
-              })}
-
-              {series.map((day, idx) => {
-                const colWidth = 620 / Math.max(series.length, 7);
-                const centerX = 64 + colWidth * idx + colWidth / 2;
-                const creditH = chartHeight(day.credit);
-                const debitH = chartHeight(day.debit);
-                const isSelected = activeDayItem?.date === day.date;
-                const shortDate = `${day.date.slice(8, 10)}/${day.date.slice(5, 7)}`;
-
-                return (
-                  <g
-                    key={day.date}
-                    style={{ cursor: 'pointer' }}
-                    onClick={() => setSelectedDay(day.date)}
-                  >
-                    <title>
-                      {`${day.date}: Thu +${formatVND(day.credit)} | Chi -${formatVND(day.debit)} (${day.count} GD)`}
-                    </title>
-
-                    {isSelected && (
-                      <rect
-                        x={centerX - 30}
-                        y={12}
-                        width={60}
-                        height={162}
-                        rx={6}
-                        fill="var(--brand-soft)"
-                        stroke="var(--brand-border)"
-                      />
-                    )}
-
-                    <rect
-                      x={centerX - 17}
-                      y={148 - creditH}
-                      width={15}
-                      height={creditH}
-                      rx={3}
-                      fill={day.credit > 0 ? 'var(--emerald)' : 'var(--border-strong)'}
-                      opacity={day.credit > 0 ? 1 : 0.45}
-                    />
-
-                    <rect
-                      x={centerX + 2}
-                      y={148 - debitH}
-                      width={15}
-                      height={debitH}
-                      rx={3}
-                      fill={day.debit > 0 ? 'var(--danger)' : 'var(--border-strong)'}
-                      opacity={day.debit > 0 ? 0.9 : 0.35}
-                    />
-
-                    <text
-                      x={centerX}
-                      y="168"
-                      textAnchor="middle"
-                      fill={isSelected ? 'var(--brand-ink)' : 'var(--ink-secondary)'}
-                      fontWeight={isSelected ? '700' : '500'}
-                      fontSize="12"
-                      fontFamily="JetBrains Mono, monospace"
-                    >
-                      {shortDate}
-                    </text>
-                  </g>
-                );
-              })}
-            </svg>
-          </div>
-
-          <div className="cashflow-day-strip" role="list" aria-label="Số lượng giao dịch theo từng ngày">
-            {series.map((day) => {
-              const isSelected = activeDayItem?.date === day.date;
-              const shortDate = `${day.date.slice(8, 10)}/${day.date.slice(5, 7)}`;
-              return (
-                <button
-                  key={day.date}
-                  type="button"
-                  className={`cashflow-day-pill${isSelected ? ' is-selected' : ''}`}
-                  onClick={() => setSelectedDay(day.date)}
+          {loading && !data ? (
+            <div className="skeleton" style={{ height: 196, width: '100%' }} />
+          ) : (
+            <>
+              <div className="cashflow-svg-wrap">
+                <svg
+                  className="cashflow-svg"
+                  viewBox="0 0 700 184"
+                  role="img"
+                  aria-label="Biểu đồ thu chi trong 7 ngày gần nhất"
                 >
-                  <div className="cashflow-day-date">{shortDate}</div>
-                  <div className="cashflow-day-count">{day.count} GD</div>
-                </button>
-              );
-            })}
-          </div>
+                  <line x1="64" y1="20" x2="684" y2="20" stroke="var(--border-subtle)" strokeDasharray="3 3" />
+                  <line x1="64" y1="84" x2="684" y2="84" stroke="var(--border-subtle)" strokeDasharray="3 3" />
+                  <line x1="64" y1="148" x2="684" y2="148" stroke="var(--border-strong)" />
+
+                  <text x="56" y="24" textAnchor="end" fill="var(--ink-muted)" fontSize="12" fontFamily="JetBrains Mono, monospace">
+                    {compactVndLabel(chartStats.maxVal)}
+                  </text>
+                  <text x="56" y="88" textAnchor="end" fill="var(--ink-muted)" fontSize="12" fontFamily="JetBrains Mono, monospace">
+                    {compactVndLabel(Math.round(chartStats.maxVal / 2))}
+                  </text>
+                  <text x="56" y="152" textAnchor="end" fill="var(--ink-muted)" fontSize="12" fontFamily="JetBrains Mono, monospace">
+                    0 ₫
+                  </text>
+
+                  {series.map((day, idx) => {
+                    const colWidth = 620 / Math.max(series.length, 7);
+                    const centerX = 64 + colWidth * idx + colWidth / 2;
+                    const maxBarHeight = 124;
+                    const creditH =
+                      day.credit > 0
+                        ? Math.max(5, Math.round((day.credit / chartStats.maxVal) * maxBarHeight))
+                        : 3;
+                    const debitH =
+                      day.debit > 0
+                        ? Math.max(5, Math.round((day.debit / chartStats.maxVal) * maxBarHeight))
+                        : 3;
+                    const isSelected = activeDayItem?.date === day.date;
+                    const shortDate = `${day.date.slice(8, 10)}/${day.date.slice(5, 7)}`;
+
+                    return (
+                      <g
+                        key={day.date}
+                        style={{ cursor: 'pointer' }}
+                        onClick={() => setSelectedDay(day.date)}
+                      >
+                        <title>
+                          {`${day.date}: Thu +${formatVND(day.credit)} | Chi -${formatVND(day.debit)} (${day.count} GD)`}
+                        </title>
+
+                        {isSelected && (
+                          <rect
+                            x={centerX - 30}
+                            y={12}
+                            width={60}
+                            height={162}
+                            rx={6}
+                            fill="var(--brand-soft)"
+                            stroke="var(--brand-border)"
+                          />
+                        )}
+
+                        <rect
+                          x={centerX - 17}
+                          y={148 - creditH}
+                          width={15}
+                          height={creditH}
+                          rx={3}
+                          fill={day.credit > 0 ? 'var(--emerald)' : 'var(--border-strong)'}
+                          opacity={day.credit > 0 ? 1 : 0.45}
+                        />
+
+                        <rect
+                          x={centerX + 2}
+                          y={148 - debitH}
+                          width={15}
+                          height={debitH}
+                          rx={3}
+                          fill={day.debit > 0 ? 'var(--danger)' : 'var(--border-strong)'}
+                          opacity={day.debit > 0 ? 0.9 : 0.35}
+                        />
+
+                        <text
+                          x={centerX}
+                          y="168"
+                          textAnchor="middle"
+                          fill={isSelected ? 'var(--brand-ink)' : 'var(--ink-secondary)'}
+                          fontWeight={isSelected ? '700' : '500'}
+                          fontSize="12"
+                          fontFamily="JetBrains Mono, monospace"
+                        >
+                          {shortDate}
+                        </text>
+                      </g>
+                    );
+                  })}
+                </svg>
+              </div>
+
+              <div className="cashflow-day-strip" role="list" aria-label="Số lượng giao dịch theo từng ngày">
+                {series.map((day) => {
+                  const isSelected = activeDayItem?.date === day.date;
+                  const shortDate = `${day.date.slice(8, 10)}/${day.date.slice(5, 7)}`;
+                  return (
+                    <button
+                      key={day.date}
+                      type="button"
+                      className={`cashflow-day-pill${isSelected ? ' is-selected' : ''}`}
+                      onClick={() => setSelectedDay(day.date)}
+                    >
+                      <div className="cashflow-day-date">{shortDate}</div>
+                      <div className="cashflow-day-count">{day.count} GD</div>
+                    </button>
+                  );
+                })}
+              </div>
+            </>
+          )}
         </div>
       </section>
+          ),
+          pie_breakdown: (
+      <section className="panel" style={{ marginBottom: 20 }}>
+        <div className="panel-header" style={{ flexWrap: 'wrap', gap: 10 }}>
+          <div>
+            <h2>Biểu đồ cơ cấu thu chi (Pie / Donut)</h2>
+            <p className="panel-sub">
+              Phân bổ theo thẻ phân loại, ngân hàng hoặc tỉ lệ thu/chi (tự động bỏ qua các giao dịch đã ẩn khỏi báo cáo).
+            </p>
+          </div>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+            <div className="segmented" role="tablist" aria-label="Khoảng thời gian biểu đồ tròn">
+              {(
+                [
+                  ['today', 'Hôm nay'],
+                  ['7d', '7 ngày'],
+                  ['month', 'Tháng này'],
+                  ['year', 'Năm nay'],
+                ] as const
+              ).map(([p, label]) => (
+                <button
+                  key={p}
+                  type="button"
+                  role="tab"
+                  aria-selected={piePeriod === p}
+                  className={piePeriod === p ? 'is-active' : ''}
+                  onClick={() => setPiePeriod(p)}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+          </div>
+        </div>
 
-      {/* Recent Transactions (Desktop Table + Mobile Activity List) */}
+        <div className="panel-body" style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap' }}>
+            <div className="segmented" role="tablist" aria-label="Góc nhìn biểu đồ tròn">
+              {(
+                [
+                  ['pie_debit_tag', 'Chi theo thẻ'],
+                  ['pie_credit_tag', 'Thu theo thẻ'],
+                  ['pie_bank', 'Theo ngân hàng'],
+                  ['pie_inout', 'Thu vs Chi'],
+                ] as const
+              ).map(([m, label]) => (
+                <button
+                  key={m}
+                  type="button"
+                  role="tab"
+                  aria-selected={pieMode === m}
+                  className={pieMode === m ? 'is-active' : ''}
+                  onClick={() => {
+                    setPieMode(m);
+                    setActiveSliceIdx(null);
+                  }}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+            {pieBreakdown.excludedCount > 0 && (
+              <span className="badge badge-warning" title="Các giao dịch này đã bật Ẩn khỏi báo cáo">
+                Đã ẩn {pieBreakdown.excludedCount} GD khỏi biểu đồ
+              </span>
+            )}
+          </div>
+
+          {pieLoading && pieTxs.length === 0 ? (
+            <div className="skeleton" style={{ height: 210, width: '100%' }} />
+          ) : pieBreakdown.slices.length === 0 ? (
+            <div className="flat-well" style={{ textAlign: 'center', padding: '26px 16px', color: 'var(--ink-muted)', fontSize: '13.5px' }}>
+              Chưa có giao dịch tính báo cáo phù hợp trong khoảng thời gian này.
+            </div>
+          ) : (
+            <div
+              style={{
+                display: 'grid',
+                gridTemplateColumns: 'repeat(auto-fit, minmax(240px, 1fr))',
+                gap: 20,
+                alignItems: 'center',
+              }}
+            >
+              <div style={{ display: 'flex', justifyContent: 'center' }}>
+                <svg
+                  viewBox="0 0 220 220"
+                  width="220"
+                  height="220"
+                  role="img"
+                  aria-label="Biểu đồ tròn cơ cấu thu chi"
+                >
+                  {(() => {
+                    const radius = 74;
+                    const circumference = 2 * Math.PI * radius;
+                    let cumulative = 0;
+                    return pieBreakdown.slices.map((slice, idx) => {
+                      const frac = slice.value / (pieBreakdown.total || 1);
+                      const dash = frac * circumference;
+                      const offset = -cumulative * circumference;
+                      cumulative += frac;
+                      const isActive = activeSliceIdx === idx;
+                      return (
+                        <circle
+                          key={slice.label}
+                          cx="110"
+                          cy="110"
+                          r={radius}
+                          fill="transparent"
+                          stroke={slice.color}
+                          strokeWidth={isActive ? 36 : 30}
+                          strokeDasharray={`${Math.max(0, dash - 1.5)} ${circumference}`}
+                          strokeDashoffset={offset}
+                          transform="rotate(-90 110 110)"
+                          style={{ cursor: 'pointer', transition: 'stroke-width 0.15s ease' }}
+                          onMouseEnter={() => setActiveSliceIdx(idx)}
+                          onMouseLeave={() => setActiveSliceIdx(null)}
+                          onClick={() => setActiveSliceIdx(isActive ? null : idx)}
+                        >
+                          <title>{`${slice.label}: ${formatVND(slice.value)} (${slice.percent}%)`}</title>
+                        </circle>
+                      );
+                    });
+                  })()}
+                  <text
+                    x="110"
+                    y="102"
+                    textAnchor="middle"
+                    fill="var(--ink-muted)"
+                    fontSize="11"
+                    fontWeight="600"
+                  >
+                    {activeSlice ? activeSlice.label.slice(0, 18) : `TỔNG (${pieBreakdown.count} GD)`}
+                  </text>
+                  <text
+                    x="110"
+                    y="124"
+                    textAnchor="middle"
+                    fill="var(--ink-primary)"
+                    fontSize="15"
+                    fontWeight="700"
+                    fontFamily="JetBrains Mono, monospace"
+                  >
+                    {compactVndLabel(activeSlice ? activeSlice.value : pieBreakdown.total)}
+                  </text>
+                  {activeSlice && (
+                    <text
+                      x="110"
+                      y="142"
+                      textAnchor="middle"
+                      fill="var(--brand-ink)"
+                      fontSize="12"
+                      fontWeight="600"
+                      fontFamily="JetBrains Mono, monospace"
+                    >
+                      {activeSlice.percent}%
+                    </text>
+                  )}
+                </svg>
+              </div>
+
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                {pieBreakdown.slices.map((slice, idx) => {
+                  const isActive = activeSliceIdx === idx;
+                  return (
+                    <button
+                      key={slice.label}
+                      type="button"
+                      className="flat-well"
+                      onMouseEnter={() => setActiveSliceIdx(idx)}
+                      onMouseLeave={() => setActiveSliceIdx(null)}
+                      onClick={() => setActiveSliceIdx(isActive ? null : idx)}
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        gap: 10,
+                        padding: '8px 12px',
+                        textAlign: 'left',
+                        cursor: 'pointer',
+                        borderColor: isActive ? slice.color : undefined,
+                      }}
+                    >
+                      <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
+                        <span
+                          style={{
+                            width: 10,
+                            height: 10,
+                            borderRadius: 3,
+                            background: slice.color,
+                            flexShrink: 0,
+                          }}
+                        />
+                        <span style={{ fontWeight: 600, fontSize: '13px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                          {slice.label}
+                        </span>
+                        <span style={{ fontSize: '12px', color: 'var(--ink-muted)' }}>({slice.count})</span>
+                      </span>
+                      <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8, flexShrink: 0 }} className="mono">
+                        <strong style={{ fontSize: '12.5px' }}>{formatVND(slice.value)}</strong>
+                        <span className="badge badge-neutral" style={{ minWidth: 48, justifyContent: 'center' }}>
+                          {slice.percent}%
+                        </span>
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+        </div>
+      </section>
+          ),
+          precious: (
+            <>
+              {/* Compact Precious Assets & Top Market Quotes Widget */}
+      {precious && (
+        <section className="panel" style={{ marginBottom: 20 }}>
+          <div className="panel-header">
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+              <Coins size={18} style={{ color: '#d97706' }} aria-hidden="true" />
+              <div>
+                <h2>Sổ Vàng, Bạc &amp; Ngoại tệ</h2>
+                <p className="panel-sub">
+                  Tài sản tích lũy và bảng giá cập nhật tự động
+                </p>
+              </div>
+            </div>
+            <button type="button" className="link-btn" onClick={() => onNavigate('precious')}>
+              <span>Xem chi tiết</span>
+              <ArrowRight size={13} aria-hidden="true" />
+            </button>
+          </div>
+
+          <div className="panel-body" style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+            <div className="account-summary-grid">
+              {(['gold', 'silver', 'fx'] as const).map((t) => {
+                const s = precious.summaries[t];
+                const label = t === 'gold' ? 'Vàng' : t === 'silver' ? 'Bạc' : 'Ngoại tệ';
+                const unitLabel = t === 'gold' ? 'chỉ' : t === 'silver' ? 'lượng' : 'đơn vị';
+                const pnlPos = s.pnl_amount >= 0;
+                return (
+                  <div key={t} className="account-summary-card">
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                      <strong style={{ fontSize: '13.5px' }}>{label}</strong>
+                      <span className="badge badge-neutral mono">
+                        {s.total_quantity.toLocaleString('vi-VN')} {unitLabel}
+                      </span>
+                    </div>
+                    <div style={{ marginTop: 8 }}>
+                      <div style={{ fontSize: '11.5px', color: 'var(--ink-muted)' }}>Giá trị hiện tại</div>
+                      <div className="mono" style={{ fontSize: '17px', fontWeight: 800, marginTop: 2 }}>
+                        {formatVND(s.current_value)}
+                      </div>
+                    </div>
+                    <div
+                      style={{
+                        marginTop: 8,
+                        paddingTop: 6,
+                        borderTop: '1px dashed var(--border-subtle)',
+                        display: 'flex',
+                        justifyContent: 'space-between',
+                        fontSize: '12px',
+                      }}
+                    >
+                      <span style={{ color: 'var(--ink-muted)' }}>Vốn: {formatVND(s.total_cost)}</span>
+                      <span className={pnlPos ? 'amount-credit mono' : 'amount-debit mono'}>
+                        {pnlPos ? '+' : ''}
+                        {formatVND(s.pnl_amount)} ({pnlPos ? '+' : ''}
+                        {s.pnl_pct}%)
+                      </span>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+
+            {precious.quotes.length > 0 && (
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
+                {(['GOLD:SJL1L10', 'GOLD:SJ9999', 'SILVER:WORLD_LUONG', 'FX:USD']
+                  .map((c) => precious.quotes.find((q) => q.code === c))
+                  .filter((q): q is NonNullable<typeof q> => Boolean(q))
+                  .slice(0, 4)
+                ).map((q) => (
+                  <div
+                    key={q.code}
+                    style={{
+                      flex: '1 1 200px',
+                      padding: '8px 12px',
+                      borderRadius: 10,
+                      border: '1px solid var(--border-subtle)',
+                      background: 'var(--bg-subtle)',
+                      display: 'flex',
+                      justifyContent: 'space-between',
+                      alignItems: 'center',
+                      gap: 10,
+                      fontSize: '12.5px',
+                    }}
+                  >
+                    <span style={{ fontWeight: 600, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                      {q.name}
+                    </span>
+                    <span className="mono" style={{ flexShrink: 0 }}>
+                      <span className="amount-debit">{Math.round(q.buy_price).toLocaleString('vi-VN')}</span>
+                      {' / '}
+                      <span className="amount-credit">{Math.round(q.sell_price).toLocaleString('vi-VN')}</span>
+                    </span>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        </section>
+      )}
+            </>
+          ),
+          recent_tx: (
       <section className="panel">
         <div className="panel-header">
           <div>
             <h2>Giao dịch gần đây</h2>
-            <p className="panel-sub">Chọn một giao dịch bất kỳ để xem đầy đủ chi tiết số dư và mã tham chiếu.</p>
+            <p className="panel-sub">Chạm vào một giao dịch bất kỳ để xem đầy đủ chi tiết số dư và mã tham chiếu.</p>
           </div>
           <button type="button" className="btn btn-sm" onClick={() => onNavigate('transactions')}>
             <span>Xem tất cả</span>
@@ -741,7 +1216,13 @@ export function DashboardView({
           </button>
         </div>
 
-        {!data?.recent_transactions.length ? (
+        {loading && !data ? (
+          <div style={{ padding: 18, display: 'flex', flexDirection: 'column', gap: 10 }}>
+            <div className="skeleton" style={{ height: 42 }} />
+            <div className="skeleton" style={{ height: 42 }} />
+            <div className="skeleton" style={{ height: 42 }} />
+          </div>
+        ) : !data?.recent_transactions.length ? (
           <div className="empty-state">
             <div className="empty-state-icon" aria-hidden="true">
               <FileSpreadsheet size={20} />
@@ -867,7 +1348,7 @@ export function DashboardView({
                         </td>
                         <td>
                           <span className="badge badge-neutral">
-                            {transactionSourceLabel(tx.source)}
+                            {tx.source === 'email' ? 'Email' : 'Điện thoại'}
                           </span>
                         </td>
                         <td>
@@ -882,6 +1363,173 @@ export function DashboardView({
           </>
         )}
       </section>
+          ),
+        };
+        return visibleIds.map((id) => (
+          <React.Fragment key={id}>{widgetNodes[id]}</React.Fragment>
+        ));
+      })()}
+
+      {showLayoutModal && createPortal(
+        <div
+          className="modal-backdrop"
+          onClick={() => {
+            if (!savingLayout) setShowLayoutModal(false);
+          }}
+        >
+          <div className="modal-card" onClick={(e) => e.stopPropagation()} style={{ maxWidth: 520 }}>
+            <div className="modal-header">
+              <h3 style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                <SlidersHorizontal size={16} aria-hidden="true" />
+                <span>Tuỳ chỉnh trang Tổng quan</span>
+              </h3>
+              <button
+                type="button"
+                className="btn btn-ghost btn-sm"
+                disabled={savingLayout}
+                onClick={() => setShowLayoutModal(false)}
+                aria-label="Đóng"
+              >
+                <X size={15} aria-hidden="true" />
+              </button>
+            </div>
+            <div className="modal-body" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+              <div style={{ fontSize: '12.5px', color: 'var(--ink-secondary)', lineHeight: 1.5 }}>
+                Bật/tắt các hạng mục muốn hiển thị và kéo thả hoặc bấm mũi tên ▲ / ▼ để sắp xếp thứ tự. Cấu hình tự động đồng bộ giữa máy tính và điện thoại.
+              </div>
+
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                {draftLayout.order.map((widgetId, idx) => {
+                  const def = DASHBOARD_WIDGET_DEFINITIONS.find((d) => d.id === widgetId);
+                  if (!def) return null;
+                  const isHidden = draftLayout.hidden.includes(widgetId);
+                  return (
+                    <div
+                      key={widgetId}
+                      draggable
+                      onDragStart={() => setDraggedWidgetId(widgetId)}
+                      onDragOver={(e) => e.preventDefault()}
+                      onDrop={() => {
+                        if (!draggedWidgetId || draggedWidgetId === widgetId) return;
+                        const fromIdx = draftLayout.order.indexOf(draggedWidgetId);
+                        const toIdx = draftLayout.order.indexOf(widgetId);
+                        if (fromIdx >= 0 && toIdx >= 0) {
+                          setDraftLayout((prev) => ({
+                            ...prev,
+                            order: moveDashboardWidget(prev.order, fromIdx, toIdx),
+                          }));
+                        }
+                        setDraggedWidgetId(null);
+                      }}
+                      onDragEnd={() => setDraggedWidgetId(null)}
+                      className="flat-well"
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        gap: 10,
+                        padding: '10px 12px',
+                        opacity: isHidden ? 0.58 : 1,
+                        cursor: 'grab',
+                        borderColor: draggedWidgetId === widgetId ? 'var(--brand-border)' : undefined,
+                      }}
+                    >
+                      <GripVertical size={15} style={{ color: 'var(--ink-muted)', flexShrink: 0 }} aria-hidden="true" />
+                      <div style={{ flex: 1, minWidth: 0 }}>
+                        <div style={{ fontSize: '13.5px', fontWeight: 700, color: 'var(--ink-primary)' }}>
+                          {idx + 1}. {def.label}
+                        </div>
+                        <div style={{ fontSize: '11.5px', color: 'var(--ink-secondary)', marginTop: 2 }}>
+                          {def.description}
+                        </div>
+                      </div>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 4, flexShrink: 0 }}>
+                        <button
+                          type="button"
+                          className="btn btn-sm"
+                          style={{ padding: '4px 6px' }}
+                          disabled={idx === 0}
+                          title="Đưa lên trên"
+                          aria-label={`Đưa ${def.label} lên trên`}
+                          onClick={() =>
+                            setDraftLayout((prev) => ({
+                              ...prev,
+                              order: moveDashboardWidget(prev.order, idx, idx - 1),
+                            }))
+                          }
+                        >
+                          <ArrowUp size={13} aria-hidden="true" />
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-sm"
+                          style={{ padding: '4px 6px' }}
+                          disabled={idx === draftLayout.order.length - 1}
+                          title="Đưa xuống dưới"
+                          aria-label={`Đưa ${def.label} xuống dưới`}
+                          onClick={() =>
+                            setDraftLayout((prev) => ({
+                              ...prev,
+                              order: moveDashboardWidget(prev.order, idx, idx + 1),
+                            }))
+                          }
+                        >
+                          <ArrowDown size={13} aria-hidden="true" />
+                        </button>
+                        <button
+                          type="button"
+                          className={`btn btn-sm${isHidden ? '' : ' btn-primary'}`}
+                          style={{ padding: '4px 8px' }}
+                          title={isHidden ? 'Đang ẩn — bấm để hiện' : 'Đang hiện — bấm để ẩn'}
+                          onClick={() =>
+                            setDraftLayout((prev) => ({
+                              ...prev,
+                              hidden: toggleDashboardWidgetHidden(prev.hidden, widgetId),
+                            }))
+                          }
+                        >
+                          {isHidden ? <EyeOff size={13} aria-hidden="true" /> : <Eye size={13} aria-hidden="true" />}
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap', marginTop: 4 }}>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  disabled={savingLayout}
+                  onClick={() => setDraftLayout({ order: [...DEFAULT_DASHBOARD_LAYOUT.order], hidden: [] })}
+                >
+                  <RotateCcw size={13} aria-hidden="true" />
+                  <span>Mặc định</span>
+                </button>
+                <div style={{ display: 'flex', gap: 8 }}>
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    disabled={savingLayout}
+                    onClick={() => setShowLayoutModal(false)}
+                  >
+                    Huỷ
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-primary btn-sm"
+                    disabled={savingLayout}
+                    onClick={() => void handleSaveDashboardLayout()}
+                  >
+                    <Check size={14} aria-hidden="true" />
+                    <span>{savingLayout ? 'Đang lưu...' : 'Lưu bố cục'}</span>
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>,
+        document.body,
+      )}
     </div>
   );
 }

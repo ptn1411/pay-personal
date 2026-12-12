@@ -4,7 +4,10 @@ import {
   ListOrdered,
   Inbox,
   Mail,
+  Coins,
+  CreditCard,
   HandCoins,
+  SlidersHorizontal,
   Webhook,
   QrCode,
   Settings,
@@ -91,7 +94,21 @@ const UniversalParserView = lazy(() =>
 const MailboxView = lazy(() =>
   import('./views/MailboxView').then((m) => ({ default: m.MailboxView })),
 );
+import {
+  DEFAULT_MOBILE_QUICK_NAV,
+  normalizeMobileQuickNav,
+  resolveMobileQuickNavLabel,
+  type MobileQuickNavItem,
+  type MobileQuickNavTabId,
+} from '../shared/mobile-quick-nav';
+import { MobileQuickNavModal } from './components/MobileQuickNavModal';
 const DebtsView = lazy(() => import('./views/DebtsView'));
+const FinanceHubView = lazy(() =>
+  import('./views/FinanceHubView').then((m) => ({ default: m.FinanceHubView })),
+);
+const PreciousAssetsView = lazy(() =>
+  import('./views/PreciousAssetsView').then((m) => ({ default: m.PreciousAssetsView })),
+);
 const WebhooksView = lazy(() =>
   import('./views/WebhooksView').then((m) => ({ default: m.WebhooksView })),
 );
@@ -138,6 +155,8 @@ export type ActiveTab =
   | 'parser'
   | 'mailbox'
   | 'debts'
+  | 'finance'
+  | 'precious'
   | 'webhooks'
   | 'mcp'
   | 'settings';
@@ -154,6 +173,8 @@ const VALID_TABS: readonly ActiveTab[] = [
   'parser',
   'mailbox',
   'debts',
+  'finance',
+  'precious',
   'webhooks',
   'mcp',
   'settings',
@@ -171,6 +192,14 @@ const TAB_META: Record<ActiveTab, { label: string; shortDesc: string }> = {
   parser: { label: 'Quy tắc tách tin', shortDesc: 'Tạo và kiểm tra quy tắc nhận biết giao dịch trong thông báo ngân hàng' },
   mailbox: { label: 'Hộp thư đến', shortDesc: 'Đọc lại email ngân hàng và thư xác nhận vừa gửi vào' },
   debts: { label: 'Sổ vay nợ', shortDesc: 'Theo dõi khoản cho vay, đi vay và lịch trả nợ' },
+  finance: {
+    label: 'Tài khoản & Thẻ',
+    shortDesc: 'Quản lý tài khoản ngân hàng, thẻ tín dụng, trả góp và sổ vay nợ',
+  },
+  precious: {
+    label: 'Sổ Vàng & Bạc',
+    shortDesc: 'Theo dõi tích lũy vàng, bạc, ngoại tệ và giá thị trường',
+  },
   webhooks: { label: 'Báo đơn tự động', shortDesc: 'Gửi báo đơn tự động và kết nối phần mềm bán hàng' },
   mcp: { label: 'Trợ lý AI quản lý', shortDesc: 'Cho phép trợ lý AI xem sổ thu chi, kiểm tra đơn & tạo mã QR' },
   settings: {
@@ -220,6 +249,10 @@ function WorkspaceShell() {
   const [openMailId, setOpenMailId] = useState<number | null>(() => readLocationHash().mailId);
   const [settingsSection, setSettingsSection] = useState<SettingsSection>('accounts');
   const [sidebarOpen, setSidebarOpen] = useState(false);
+  const [mobileQuickNav, setMobileQuickNav] = useState<MobileQuickNavItem[]>(() =>
+    normalizeMobileQuickNav(DEFAULT_MOBILE_QUICK_NAV),
+  );
+  const [showQuickNavModal, setShowQuickNavModal] = useState(false);
   const [inspectTxId, setInspectTxId] = useState<number | null>(null);
   const [printTx, setPrintTx] = useState<TransactionRecord | null>(null);
   const [counterDraft, setCounterDraft] = useState<CounterOrderDraft | null>(null);
@@ -541,6 +574,20 @@ function WorkspaceShell() {
     );
   }
 
+  useEffect(() => {
+    if (!authenticated) return;
+    api
+      .getSettings()
+      .then((res) => {
+        if (res.data?.mobile_quick_nav) {
+          setMobileQuickNav(normalizeMobileQuickNav(res.data.mobile_quick_nav));
+        }
+      })
+      .catch(() => {
+        // fallback to defaults
+      });
+  }, [authenticated, refreshTick]);
+
   const navGroups: Array<{
     label: string;
     items: Array<{ key: ActiveTab; label: string; icon: React.ReactNode }>;
@@ -562,6 +609,8 @@ function WorkspaceShell() {
         { key: 'transactions', label: 'Lịch sử giao dịch', icon: <ListOrdered size={16} strokeWidth={1.85} aria-hidden="true" /> },
         { key: 'inbound', label: 'Kết nối nhận tin', icon: <Inbox size={16} strokeWidth={1.85} aria-hidden="true" /> },
         { key: 'mailbox', label: 'Hộp thư đến', icon: <Mail size={16} strokeWidth={1.85} aria-hidden="true" /> },
+        { key: 'finance', label: 'Tài khoản & Thẻ', icon: <CreditCard size={16} strokeWidth={1.85} aria-hidden="true" /> },
+        { key: 'precious', label: 'Sổ Vàng & Bạc', icon: <Coins size={16} strokeWidth={1.85} aria-hidden="true" /> },
         { key: 'debts', label: 'Sổ vay nợ', icon: <HandCoins size={16} strokeWidth={1.85} aria-hidden="true" /> },
         { key: 'webhooks', label: 'Báo đơn tự động', icon: <Webhook size={16} strokeWidth={1.85} aria-hidden="true" /> },
       ],
@@ -667,6 +716,18 @@ function WorkspaceShell() {
               <span>{userEmail || accessEmail}</span>
             </div>
           )}
+          <button
+            type="button"
+            className="nav-btn"
+            onClick={() => {
+              setSidebarOpen(false);
+              setShowQuickNavModal(true);
+            }}
+            title="Tùy chỉnh thanh điều hướng nhanh trên điện thoại"
+          >
+            <SlidersHorizontal size={15} strokeWidth={1.85} aria-hidden="true" />
+            <span>Thanh nhanh Mobile</span>
+          </button>
           <button
             type="button"
             className="nav-btn"
@@ -894,6 +955,19 @@ function WorkspaceShell() {
                 onOpenSettings={(section) => openSettings(section)}
               />
             )}
+            {tab === 'finance' && (
+              <FinanceHubView
+                refreshTrigger={refreshTick}
+                onTransactionCreated={() => {
+                  setRefreshTick((n) => n + 1);
+                  setLastSyncClock(formatClock(new Date()));
+                }}
+                onInspectTransaction={(id) => setInspectTxId(id)}
+                onAccountsChanged={() => setRefreshTick((n) => n + 1)}
+                notify={notify}
+              />
+            )}
+            {tab === 'precious' && <PreciousAssetsView refreshTrigger={refreshTick} />}
             {tab === 'webhooks' && <WebhooksView refreshTrigger={refreshTick} />}
             {tab === 'mcp' && (
               <McpControlView
@@ -923,59 +997,66 @@ function WorkspaceShell() {
       </div>
 
       {/* Thumb-friendly Bottom Tab Bar on Mobile / iPhone */}
-      <nav className="mobile-bottom-nav no-print" aria-label="Điều hướng nhanh trên điện thoại">
-        <button
-          type="button"
-          className={`mobile-tab-btn${tab === 'dashboard' ? ' is-active' : ''}`}
-          aria-current={tab === 'dashboard' ? 'page' : undefined}
-          onClick={() => navigate('dashboard')}
-        >
-          <LayoutDashboard size={18} strokeWidth={1.9} aria-hidden="true" />
-          <span>Tổng quan</span>
-        </button>
-        <button
-          type="button"
-          className={`mobile-tab-btn${tab === 'transactions' ? ' is-active' : ''}`}
-          aria-current={tab === 'transactions' ? 'page' : undefined}
-          onClick={() => navigate('transactions')}
-        >
-          <ListOrdered size={18} strokeWidth={1.9} aria-hidden="true" />
-          <span>Sổ GD</span>
-        </button>
-        <button
-          type="button"
-          className={`mobile-tab-btn${tab === 'qrdisplay' ? ' is-active' : ''}`}
-          aria-current={tab === 'qrdisplay' ? 'page' : undefined}
-          onClick={() => navigate('qrdisplay')}
-        >
-          <Monitor size={18} strokeWidth={1.9} aria-hidden="true" />
-          <span>QR Quầy</span>
-        </button>
-        <button
-          type="button"
-          className={`mobile-tab-btn${tab === 'billing' ? ' is-active' : ''}`}
-          aria-current={tab === 'billing' ? 'page' : undefined}
-          onClick={() => navigate('billing')}
-        >
-          <Printer size={18} strokeWidth={1.9} aria-hidden="true" />
-          <span>Hoá đơn</span>
-        </button>
-        <button
-          type="button"
-          className={`mobile-tab-btn${
-            sidebarOpen ||
-            !['dashboard', 'transactions', 'qrdisplay', 'billing'].includes(tab)
-              ? ' is-active'
-              : ''
-          }`}
-          aria-expanded={sidebarOpen}
-          aria-controls="primary-sidebar"
-          onClick={() => setSidebarOpen(true)}
-        >
-          <Menu size={18} strokeWidth={1.9} aria-hidden="true" />
-          <span>Menu</span>
-        </button>
-      </nav>
+      {(() => {
+        const iconMap: Record<MobileQuickNavTabId, React.ReactNode> = {
+          dashboard: <LayoutDashboard size={18} strokeWidth={1.9} aria-hidden="true" />,
+          transactions: <ListOrdered size={18} strokeWidth={1.9} aria-hidden="true" />,
+          qrdisplay: <Monitor size={18} strokeWidth={1.9} aria-hidden="true" />,
+          billing: <Printer size={18} strokeWidth={1.9} aria-hidden="true" />,
+          orders: <Link2 size={18} strokeWidth={1.9} aria-hidden="true" />,
+          vietqr: <QrCode size={18} strokeWidth={1.9} aria-hidden="true" />,
+          voice: <Volume2 size={18} strokeWidth={1.9} aria-hidden="true" />,
+          finance: <CreditCard size={18} strokeWidth={1.9} aria-hidden="true" />,
+          precious: <Coins size={18} strokeWidth={1.9} aria-hidden="true" />,
+          mailbox: <Mail size={18} strokeWidth={1.9} aria-hidden="true" />,
+          inbound: <Inbox size={18} strokeWidth={1.9} aria-hidden="true" />,
+          parser: <FlaskConical size={18} strokeWidth={1.9} aria-hidden="true" />,
+          webhooks: <Webhook size={18} strokeWidth={1.9} aria-hidden="true" />,
+          mcp: <Bot size={18} strokeWidth={1.9} aria-hidden="true" />,
+          settings: <Settings size={18} strokeWidth={1.9} aria-hidden="true" />,
+        };
+        const isCurrentInQuickBar = mobileQuickNav.some((item) => item.id === tab);
+        return (
+          <nav
+            className="mobile-bottom-nav no-print"
+            aria-label="Điều hướng nhanh trên điện thoại"
+            style={{ gridTemplateColumns: `repeat(${mobileQuickNav.length + 1}, minmax(0, 1fr))` }}
+          >
+            {mobileQuickNav.map((item) => {
+              const active = tab === item.id;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  className={`mobile-tab-btn${active ? ' is-active' : ''}`}
+                  aria-current={active ? 'page' : undefined}
+                  onClick={() => navigate(item.id)}
+                >
+                  {iconMap[item.id]}
+                  <span>{resolveMobileQuickNavLabel(item)}</span>
+                </button>
+              );
+            })}
+            <button
+              type="button"
+              className={`mobile-tab-btn${sidebarOpen || !isCurrentInQuickBar ? ' is-active' : ''}`}
+              aria-expanded={sidebarOpen}
+              aria-controls="primary-sidebar"
+              onClick={() => setSidebarOpen(true)}
+            >
+              <Menu size={18} strokeWidth={1.9} aria-hidden="true" />
+              <span>Menu</span>
+            </button>
+          </nav>
+        );
+      })()}
+
+      <MobileQuickNavModal
+        open={showQuickNavModal}
+        items={mobileQuickNav}
+        onClose={() => setShowQuickNavModal(false)}
+        onSaved={(next) => setMobileQuickNav(next)}
+      />
 
       <TransactionDetailDrawer
         transactionId={inspectTxId}
