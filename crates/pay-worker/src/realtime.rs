@@ -144,6 +144,8 @@ struct ScheduleAlarmReq {
 }
 
 fn sanitize_for_staff(mut tx: TransactionRecord) -> TransactionRecord {
+    tx.tags = None;
+    tx.exclude_from_report = false;
     tx.balance_after = None;
     tx.raw_data = None;
     tx

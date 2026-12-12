@@ -896,6 +896,8 @@ pub async fn send_test_webhook(
         webhook_status: "pending".to_string(),
         raw_data: None,
         created_at: now_iso,
+        tags: None,
+        exclude_from_report: false,
         deliveries: None,
     };
 

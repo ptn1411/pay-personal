@@ -1,3 +1,5 @@
+import { ReportRules } from '../components/ReportRules';
+import type { ReportExcludeRule } from '../../shared/types';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Bot,
@@ -314,6 +316,7 @@ export function SettingsView({
   const [publicMaskCustomerName, setPublicMaskCustomerName] = useState(true);
   const [receiptFooter, setReceiptFooter] = useState('Cảm ơn Quý khách và hẹn gặp lại!');
   const [qrSubtitle, setQrSubtitle] = useState('Quét mã VietQR để thanh toán');
+  const [reportRules, setReportRules] = useState<ReportExcludeRule[]>([]);
   const [qrPresetTags, setQrPresetTags] = useState<string[]>(DEFAULT_QR_TAGS);
   const [newQrTagInput, setNewQrTagInput] = useState('');
 
@@ -453,6 +456,7 @@ export function SettingsView({
     setPublicMaskCustomerName(s.public_mask_customer_name !== false);
     setReceiptFooter(s.receipt_footer || 'Cảm ơn Quý khách và hẹn gặp lại!');
     setQrSubtitle(s.qr_subtitle || 'Quét mã VietQR để thanh toán');
+    setReportRules(s.report_exclude_rules || []);
     setQrPresetTags(s.qr_preset_tags?.length ? s.qr_preset_tags : DEFAULT_QR_TAGS);
     setBillPrefix(s.bill_prefix || 'HD');
     setBillSeqMode(s.bill_seq_mode || 'date_random');
@@ -578,6 +582,7 @@ export function SettingsView({
       publicMaskCustomerName !== (settings.public_mask_customer_name !== false) ||
       receiptFooter.trim() !== (settings.receipt_footer || '') ||
       qrSubtitle.trim() !== (settings.qr_subtitle || '') ||
+      JSON.stringify(reportRules) !== JSON.stringify(settings.report_exclude_rules || []) ||
       qrPresetTags.join(',') !== (settings.qr_preset_tags || []).join(',') ||
       sanitizeBillPrefix(billPrefix, 'HD') !== (settings.bill_prefix || 'HD') ||
       billSeqMode !== (settings.bill_seq_mode || 'date_random') ||
@@ -617,6 +622,7 @@ export function SettingsView({
     shopAddress,
     receiptFooter,
     qrSubtitle,
+    reportRules,
     qrPresetTags,
     billPrefix,
     billSeqMode,
@@ -899,6 +905,7 @@ export function SettingsView({
         receipt_logo: receiptLogo,
         receipt_style: receiptStyle,
         qr_subtitle: qrSubtitle.trim(),
+        report_exclude_rules: reportRules,
         qr_preset_tags: qrPresetTags,
         bill_prefix: sanitizeBillPrefix(billPrefix, 'HD'),
         bill_seq_mode: billSeqMode,
@@ -3194,6 +3201,11 @@ export function SettingsView({
 
         {subTab === 'parser' && (
           <>
+            <ReportRules rules={reportRules} onChange={setReportRules} onSaved={rules => {
+              setReportRules(rules);
+              setSettings(prev => prev && { ...prev, report_exclude_rules: rules });
+              onSettingsSaved?.();
+            }} />
             <section className="panel">
               <div className="panel-header">
                 <div>

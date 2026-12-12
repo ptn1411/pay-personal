@@ -40,7 +40,7 @@ pub fn get_router() -> Router<()> {
 use crate::env::AppEnv;
 use crate::middleware::{apply_security_headers, error_json, json_response};
 use crate::routes::{
-    ai_vision_catalog, debts, health_auth, ingest, ledger_admin, mcp, oauth, open_api, public_checkout,
+    ai_vision_catalog, ledger_shared, health_auth, ingest, ledger_admin, mcp, oauth, open_api, public_checkout,
     qr_public, realtime_security_push, sepay_pull, staff, universal_parser,
 };
 
@@ -170,17 +170,22 @@ pub fn build_router_inner() -> Router {
         )
         // Admin dashboard, ledger, webhooks, bank accounts, payment links, settings, sandbox
         .route("/api/dashboard", get(ledger_admin::get_dashboard))
-        .route("/api/debts", get(debts::handle).post(debts::handle))
-        .route("/api/debts/export.csv", get(debts::handle))
+        .route("/api/transaction-tags", get(ledger_shared::handle).post(ledger_shared::handle))
+        .route("/api/transaction-tags/{id}", delete(ledger_shared::handle))
+        .route("/api/transactions/{id}/tags", axum::routing::put(ledger_shared::handle))
+        .route("/api/transactions/bulk-tag", post(ledger_shared::handle))
+        .route("/api/settings/report-exclude-apply", post(ledger_shared::handle))
+        .route("/api/debts", get(ledger_shared::handle).post(ledger_shared::handle))
+        .route("/api/debts/export.csv", get(ledger_shared::handle))
         .route(
             "/api/debts/{id}",
-            get(debts::handle)
-                .put(debts::handle)
-                .patch(debts::handle)
-                .delete(debts::handle),
+            get(ledger_shared::handle)
+                .put(ledger_shared::handle)
+                .patch(ledger_shared::handle)
+                .delete(ledger_shared::handle),
         )
-        .route("/api/debts/{id}/payments", post(debts::handle))
-        .route("/api/debts/{id}/payments/{payment}", delete(debts::handle))
+        .route("/api/debts/{id}/payments", post(ledger_shared::handle))
+        .route("/api/debts/{id}/payments/{payment}", delete(ledger_shared::handle))
         .route("/api/transactions", get(ledger_admin::get_transactions))
         .route(
             "/api/transactions/export.csv",

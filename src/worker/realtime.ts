@@ -36,6 +36,8 @@ function sanitizeForStaff(tx: TransactionRecord): TransactionRecord {
   return {
     ...tx,
     balance_after: null,
+    tags: undefined,
+    exclude_from_report: false,
     raw_data: null,
   };
 }

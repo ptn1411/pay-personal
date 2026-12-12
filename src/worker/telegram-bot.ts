@@ -1,3 +1,5 @@
+import { shouldAutoExcludeFromReport } from '../shared/report-exclude';
+import { bulkTagTransactions, createTransactionTag, listTransactionTags, storedRules } from './transaction-tags';
 import { handleDebtCommand } from './telegram-debts';
 import { linkedDebt } from './debts';
 import type { TransactionRecord } from '../shared/types';
@@ -28,6 +30,7 @@ export const TELEGRAM_BOT_COMMANDS = [
   { command: 'link', description: 'Tạo hoặc xem link thanh toán' },
   { command: 'tim', description: 'Tìm giao dịch (/tim từ khóa)' },
   { command: 'hopthu', description: 'Xem Hộp thư đến & Spam' },
+  { command: 'the', description: 'Lọc giao dịch theo thẻ' },
   { command: 'xuat', description: 'Xuất file CSV (thu/chi)' },
   { command: 'caidat', description: 'Xem AI & tài khoản nhận tiền' },
   { command: 'cancel', description: 'Hủy thao tác đang nhập' },
@@ -50,21 +53,27 @@ type Buttons = ReturnType<typeof button>[][];
 const menu = [
   [button('➕ Ghi thu / chi', '/ghinhanh'), button('🧾 Gần nhất', '/ganday')],
   [button('📊 Hôm nay', '/homnay'), button('📅 Tháng này', '/thang'), button('Biểu đồ', '/bieudo')],
-  [button('📒 Sổ vay nợ', '/no')],
+  [button('📒 Sổ vay nợ', '/no'), button('🏷 Thẻ', '/the')],
   [button('VietQR', '/qr'), button('Link', '/link'), button('CSV', '/xuat')],
   [button('Hộp thư', '/hopthu'), button('Tìm kiếm', '/tim'), button('Trợ giúp', '/help')],
 ];
 
 function line(t: TransactionRecord) {
-  return `#${t.id}  ${t.transaction_type === 'credit' ? '+' : '-'}${formatVND(t.amount)} · ${t.bank_code} · ${(t.description || '').slice(0, 100)}`;
+  return `#${t.id}  ${t.transaction_type === 'credit' ? '+' : '-'}${formatVND(t.amount)} · ${t.bank_code} · ${(t.description || '').slice(0, 100)}${t.exclude_from_report ? ' · Ẩn khỏi báo cáo' : ''}${t.tags?.length ? ' · ' + t.tags.map(tag => '#' + tag.name).join(' ') : ''}`;
 }
 
 async function report(db: D1Database, period: ReportChartPeriod, mode: ReportChartMode) {
   const { start, end, dateKeys } = reportRange(period);
+  // Attribute each transaction once, using the lowest tag ID as its primary tag.
+  const byTag = mode === 'pie_debit_tag' || mode === 'pie_credit_tag';
+  const join = byTag ? `LEFT JOIN transaction_tags tag ON tag.id =
+    (SELECT MIN(tag_id) FROM transaction_tag_links WHERE transaction_id=transactions.id)` : '';
   const { results } = await db.prepare(`SELECT date(transaction_date, '+7 hours') AS day,
     bank_code, transaction_type, SUM(amount) AS amount, COUNT(*) AS count
-    FROM transactions WHERE transaction_date >= ? AND transaction_date < ?
-    GROUP BY day, bank_code, transaction_type ORDER BY day, bank_code, transaction_type`)
+    ${byTag ? ', tag.name AS tag_name, tag.color AS tag_color' : ''}
+    FROM transactions ${join} WHERE transaction_date >= ? AND transaction_date < ? AND exclude_from_report = 0
+    GROUP BY day, bank_code, transaction_type ${byTag ? ',tag.id' : ''}
+    ORDER BY day, bank_code, transaction_type ${byTag ? ',tag.id' : ''}`)
     .bind(start, end).all<ReportRow>();
   const series = buildDailyBarSeries(results, dateKeys);
   const { count, creditTotal, debitTotal } = series;
@@ -74,16 +83,20 @@ async function report(db: D1Database, period: ReportChartPeriod, mode: ReportCha
   const rows = [
     [button('Hôm nay', `rptchart:today:${mode}`), button('7 ngày', `rptchart:7d:${mode}`), button('Tháng này', `rptchart:month:${mode}`)],
     [button('Thu / Chi', `rptchart:${period}:pie_inout`), button('Ngân hàng', `rptchart:${period}:pie_bank`), button('Cột ngày', `rptchart:${period}:bar`)],
+    [button('Chi theo thẻ', `rptchart:${period}:pie_debit_tag`), button('Thu theo thẻ', `rptchart:${period}:pie_credit_tag`)],
   ];
+  const pie = mode === 'bar' ? null : buildPieBreakdown(results, mode);
+  const chartTitle = mode === 'pie_debit_tag' ? 'Chi theo thẻ' : mode === 'pie_credit_tag' ? 'Thu theo thẻ' :
+    mode === 'pie_bank' ? 'Theo ngân hàng' : 'Thu / Chi';
   function render() {
-    if (mode === 'bar') return renderBarChartPng({ title, subtitle, ...series });
-    const pie = buildPieBreakdown(results, mode);
+    if (!pie) return renderBarChartPng({ title, subtitle, ...series });
     return renderPieChartPng({
-      title: mode === 'pie_bank' ? 'Theo ngân hàng' : 'Thu / Chi', subtitle,
+      title: chartTitle, subtitle: byTag ? subtitle.replace(`${count} GD`, `${pie.count} GD`) : subtitle,
       totalLabel: formatCompactAscii(pie.total), slices: pie.slices,
     });
   }
-  return { caption, render, rows, count };
+  const detail = byTag && pie ? `\n${chartTitle} · ${formatVND(pie.total)}\n${pie.slices.map(s => `${s.label} · ${formatVND(s.value)}`).join('\n')}` : '';
+  return { caption: caption + detail, render, rows, count: pie?.count ?? count };
 }
 
 export async function handleTelegramWebhookUpdate(
@@ -172,7 +185,7 @@ export async function handleTelegramWebhookUpdate(
       'Trong nhóm dùng /ghinhanh 185k ăn tối. Mặc định là tiền mặt.',
       ...TELEGRAM_BOT_COMMANDS.map(c => `/${c.command} — ${c.description}`),
     ].join('\n'), menu);
-    const chart = cmd.match(/^rptchart:(today|month|7d):(bar|pie_bank|pie_inout)$/);
+    const chart = cmd.match(/^rptchart:(today|month|7d):(bar|pie_bank|pie_inout|pie_credit_tag|pie_debit_tag)$/);
     if (chart || ['/homnay', '/thang', '/bieudo'].includes(cmd)) {
       const period = chart ? chart[1] as ReportChartPeriod : cmd === '/homnay' ? 'today' : args === '7d' ? '7d' : 'month';
       const mode = chart ? chart[2] as ReportChartMode : period === 'today' ? 'pie_inout' : 'bar';
@@ -183,9 +196,43 @@ export async function handleTelegramWebhookUpdate(
       }
       return send(result.caption, result.rows);
     }
-    if (cmd === '/ganday' || cmd === '/tim') {
+    const tagsMenu = cmd.match(/^tags:(\d+):(\d+)$/);
+    if (cmd === '/the' || tagsMenu) {
+      const id = Number(tagsMenu?.[1] || 0);
+      const page = Number(tagsMenu?.[2] || 0);
+      const tags = await listTransactionTags(db);
+      const tx = id ? await getTransactionDetail(db, id) : null;
+      if (id && !tx) return send('Không tìm thấy giao dịch.');
+      const rows: Buttons = tags.slice(page * 10, page * 10 + 10).map(t => {
+        const applied = tx?.tags?.some(item => item.id === t.id);
+        return [button((applied ? '✓ ' : '') + t.name, id ? `tag:${id}:${t.id}:${applied ? 'remove' : 'add'}` : `filter:${t.id}`)];
+      });
+      if (page) rows.push([button('← Trước', `tags:${id}:${page - 1}`)]);
+      if ((page + 1) * 10 < tags.length) rows.push([button('Sau →', `tags:${id}:${page + 1}`)]);
+      if (tx) rows.push([button('Tạo và gắn thẻ', `newtag:${id}`), button('Quay lại', `/gd ${id}`)]);
+      return send(tx ? line(tx) : tags.length ? 'Lọc theo thẻ' : 'Mở /gd để tạo và gắn thẻ.', rows);
+    }
+    const tagAction = cmd.match(/^tag:(\d+):(\d+):(add|remove)$/);
+    const newTag = cmd.match(/^newtag:(\d+)$/);
+    const show = cmd.match(/^report:(\d+):([01])$/);
+    if (tagAction || newTag || show) {
+      const id = Number((tagAction || newTag || show)?.[1]);
+      if (newTag && !args) return prompt(cmd, 'Nhập tên thẻ mới (tối đa 40 ký tự).');
+      if (show) {
+        const result = await updateTransaction(db, id, { exclude_from_report: show[2] === '1' });
+        if (result) await broadcastRealtimeTransactionUpdate(env, result.transaction);
+      } else {
+        const tagId = newTag ? (await createTransactionTag(db, { name: args }))?.id : Number(tagAction?.[2]);
+        if (!tagId) return send('Tên thẻ không hợp lệ.');
+        await bulkTagTransactions(db, [id], tagId, tagAction?.[3] === 'remove');
+      }
+      cmd = '/gd';
+      args = String(id);
+    }
+    const filter = cmd.match(/^filter:(\d+)$/);
+    if (cmd === '/ganday' || cmd === '/tim' || filter) {
       if (cmd === '/tim' && !args) return prompt('/tim', 'Nhập từ khóa tìm giao dịch.');
-      const list = await listTransactions(db, { limit: 8, search: args });
+      const list = await listTransactions(db, { limit: 8, search: args, tag_id: Number(filter?.[1]) });
       return send(list.data.map(line).join('\n') || 'Không có giao dịch.',
         list.data.map(t => [button(`Xem #${t.id}`, `/gd ${t.id}`)]));
     }
@@ -195,7 +242,8 @@ export async function handleTelegramWebhookUpdate(
       if (!tx) return send('Không tìm thấy giao dịch.');
       const debt = await linkedDebt(db, tx.id);
       return send(`${line(tx)}\n${tx.transaction_date} · ${tx.account_number || 'Tiền mặt'}\n${tx.order_id || ''}`,
-        [[debt ? button(`Sổ nợ #${debt.id}`, `debt:view:${debt.id}`) : button('Gắn vay nợ', `debt:tx:${tx.id}`), button('Sửa', `edit:${tx.id}`), button('Gần nhất', '/ganday')]]);
+        [[button('Gắn / gỡ thẻ', `tags:${tx.id}:0`), button(tx.exclude_from_report ? 'Hiện trong báo cáo' : 'Ẩn khỏi báo cáo', `report:${tx.id}:${tx.exclude_from_report ? 0 : 1}`)],
+          [debt ? button(`Sổ nợ #${debt.id}`, `debt:view:${debt.id}`) : button('Gắn vay nợ', `debt:tx:${tx.id}`), button('Sửa', `edit:${tx.id}`), button('Gần nhất', '/ganday')]]);
     }
     if (/^edit:\d+$/.test(cmd)) {
       if (!args) return prompt(cmd, 'Nhập số tiền và mô tả, ví dụ 200k | Ăn sáng');
@@ -226,8 +274,8 @@ export async function handleTelegramWebhookUpdate(
       return send(result.transaction ? line(result.transaction) : 'Chưa xác định được giao dịch.');
     }
     if (cmd === '/xuat') {
-      if (!args) return send('Xuất tối đa 5.000 giao dịch mới nhất', [[button('Thu', '/xuat thu'), button('Chi', '/xuat chi'), button('Tất cả', '/xuat all')]]);
-      const data = await exportTransactionsCsv(db, { type: args === 'thu' ? 'credit' : args === 'chi' ? 'debit' : undefined });
+      if (!args) return send('Xuất tối đa 5.000 giao dịch mới nhất', [[button('Thu', '/xuat thu'), button('Chi', '/xuat chi'), button('Tất cả', '/xuat all')], [button('Trong báo cáo', '/xuat visible'), button('Đã ẩn', '/xuat hidden')]]);
+      const data = await exportTransactionsCsv(db, { report_visibility: args === 'hidden' || args === 'all' ? args : 'visible', type: args === 'thu' ? 'credit' : args === 'chi' ? 'debit' : undefined });
       return await upload(data, 'giao-dich.csv', 'Giao dịch · tối đa 5.000 dòng');
     }
 
@@ -292,11 +340,14 @@ export async function handleTelegramWebhookUpdate(
       const parsed = parseQuickNaturalExpense(args, now, chosen ? [] : accounts);
       if (!parsed) return send('Chưa xác định rõ số tiền hoặc tài khoản. Dùng /ghinhanh để chọn lại.');
       const bank = selected || accounts.find(a => a.bank_code === parsed.bank_code && a.account_number === parsed.account_number);
+      const hidden = shouldAutoExcludeFromReport({
+        ...parsed, bank_code: bank?.bank_code || 'CASH', account_number: bank?.account_number || null,
+      }, await storedRules(db));
       const inserted = await db.prepare(`INSERT INTO transactions
-        (amount, bank_code, bank_name, account_number, transaction_type, transaction_date, description, source, webhook_status)
-        VALUES (?, ?, ?, ?, ?, ?, ?, 'manual', 'no_endpoint')`)
+        (amount, bank_code, bank_name, account_number, transaction_type, transaction_date, description, source, webhook_status, exclude_from_report)
+        VALUES (?, ?, ?, ?, ?, ?, ?, 'manual', 'no_endpoint', ?)`)
         .bind(parsed.amount, bank?.bank_code || 'CASH', bank?.bank_name || 'Tiền mặt', bank?.account_number || null,
-          parsed.transaction_type, parsed.transaction_date, parsed.description).run();
+          parsed.transaction_type, parsed.transaction_date, parsed.description, Number(hidden)).run();
       invalidateDashboardCache(db);
       const tx = await getTransactionDetail(db, inserted.meta.last_row_id);
       if (tx) {

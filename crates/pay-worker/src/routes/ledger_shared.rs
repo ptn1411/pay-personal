@@ -35,10 +35,11 @@ pub async fn handle(
         "method": method.as_str(),
         "body": body,
     });
-    let Some((status, data)) = invoke(&state.env.raw, "runDebts", &input).await else {
+    let binding = if uri.path().starts_with("/api/debts") { "runDebts" } else { "runTags" };
+    let Some((status, data)) = invoke(&state.env.raw, binding, &input).await else {
         return error_json(
             StatusCode::INTERNAL_SERVER_ERROR,
-            "Không thể xử lý sổ vay nợ",
+            "Không thể xử lý yêu cầu",
         );
     };
     if status.is_success() && method != Method::GET {

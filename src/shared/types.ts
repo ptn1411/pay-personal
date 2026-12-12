@@ -28,7 +28,27 @@ export interface ForwardConfirmationResult {
   confirmationLink: string | null;
 }
 
+export interface TransactionTagRecord {
+  id: number;
+  name: string;
+  color: string;
+  count?: number;
+  created_at: string;
+}
+
+export interface ReportExcludeRule {
+  id: string;
+  name: string;
+  enabled: boolean;
+  keyword?: string;
+  bank_code?: string;
+  account_number?: string;
+  transaction_type?: 'all' | 'credit' | 'debit';
+}
+
 export interface TransactionRecord {
+  exclude_from_report?: boolean;
+  tags?: TransactionTagRecord[];
   id: number;
   order_id: string | null;
   reference_code: string | null;
@@ -58,6 +78,7 @@ export interface TransactionRecord {
 }
 
 export interface UpdateTransactionInput {
+  exclude_from_report?: boolean;
   amount?: number;
   transaction_type?: TransactionDirection;
   bank_code?: string;
@@ -382,6 +403,7 @@ export interface AppSettings {
   public_mask_customer_name: boolean;
   receipt_footer: string;
   qr_subtitle: string;
+  report_exclude_rules?: ReportExcludeRule[];
   qr_preset_tags: string[];
   bill_prefix: string;
   bill_seq_mode: BillSeqMode;

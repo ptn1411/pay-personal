@@ -2,6 +2,8 @@ import type {
   CreateDebtInput, CreateDebtPaymentInput, UpdateDebtInput, DebtDirection,
   DebtPaymentRecord, DebtRecord, DebtStatus, DebtSummary, TransactionRecord,
 } from '../shared/types';
+import { storedRules } from './transaction-tags';
+import { shouldAutoExcludeFromReport } from '../shared/report-exclude';
 import { invalidateDashboardCache } from './db';
 import { ensureDebtSchema } from './debt-schema';
 
@@ -224,9 +226,32 @@ function transactionLink(input: CreateDebtInput | CreateDebtPaymentInput) {
   return [id, input.create_transaction ? 1 : 0, key ?? null];
 }
 
-async function write(db: D1Database, statement: D1PreparedStatement) {
+// Match the cash entries produced by the debt triggers. Apply the flag in the
+// same batch as the ledger write, without modifying existing linked transfers.
+async function cashExclusion(db: D1Database, input: CreateDebtInput | CreateDebtPaymentInput,
+  fields: ReturnType<typeof debtFields> | number) {
+  if (!input.create_transaction) return;
+  const rules = (await storedRules(db)).filter(r => r.enabled && (!r.bank_code || r.bank_code === 'CASH'));
+  if (!rules.length) return;
+  const payment = typeof fields === 'number';
+  const debt = payment ? await db.prepare('SELECT direction,counterparty_name AS name,title FROM debts WHERE id=?')
+    .bind(fields).first<{ direction: string; name: string; title: string }>() : fields;
+  if (!debt) return;
+  const lend = debt.direction === 'lend';
+  const label = payment ? (lend ? 'Thu nợ' : 'Trả nợ') : (lend ? 'Cho vay' : 'Đi vay');
+  if (!shouldAutoExcludeFromReport({
+    bank_code: 'CASH', sender_name: debt.name, transaction_type: lend === payment ? 'credit' : 'debit',
+    description: `[${label}] ${debt.name} - ${debt.title}`,
+  }, rules)) return;
+  const key = input.request_id ?? crypto.randomUUID();
+  const table = payment ? 'debt_payments' : 'debts';
+  return { key, statement: db.prepare(`UPDATE transactions SET exclude_from_report=1 WHERE source='debt'
+    AND id=(SELECT linked_transaction_id FROM ${table} WHERE request_id=? AND auto_transaction=1)`).bind(key) };
+}
+
+async function write(db: D1Database, statement: D1PreparedStatement, exclusion?: D1PreparedStatement) {
   try {
-    const result = await statement.run();
+    const result = exclusion ? (await db.batch([statement, exclusion]))[0] : await statement.run();
     invalidateDashboardCache(db);
     return result.meta;
   } catch (error) {
@@ -244,11 +269,12 @@ export async function createDebt(db: D1Database, input: CreateDebtInput): Promis
   await ensureDebtSchema(db);
   const d = debtFields(input);
   const now = new Date().toISOString();
+  const hidden = await cashExclusion(db, input, d);
   const meta = await write(db, db.prepare(`INSERT INTO debts (
     direction, counterparty_name, counterparty_phone, title, principal_amount,
     interest_rate, started_at, due_date, note, created_at, updated_at, linked_transaction_id, auto_transaction, request_id
     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
-    .bind(d.direction, d.name, d.phone, d.title, d.principal, d.interest, d.start, d.due, d.note, now, now, ...transactionLink(input)));
+    .bind(d.direction, d.name, d.phone, d.title, d.principal, d.interest, d.start, d.due, d.note, now, now, ...transactionLink(hidden ? { ...input, request_id: hidden.key } : input)), hidden?.statement);
   const created = await getDebtById(db, meta.last_row_id);
   if (!created) throw new DebtError('Không thể đọc khoản vay vừa tạo');
   return created;
@@ -286,10 +312,11 @@ export async function deleteDebt(db: D1Database, id: number) {
 
 export async function addDebtPayment(db: D1Database, id: number, input: CreateDebtPaymentInput) {
   await ensureDebtSchema(db);
+  const hidden = await cashExclusion(db, input, id);
   const result = await write(db, db.prepare(`INSERT INTO debt_payments
     (debt_id,amount,paid_at,note,created_at,linked_transaction_id,auto_transaction,request_id)
     SELECT id,?,?,?,?,?,?,? FROM debts WHERE id=?`)
-    .bind(money(input.amount), day(input.paid_at), text(input.note, 2000), new Date().toISOString(), ...transactionLink(input), id));
+    .bind(money(input.amount), day(input.paid_at), text(input.note, 2000), new Date().toISOString(), ...transactionLink(hidden ? { ...input, request_id: hidden.key } : input), id), hidden?.statement);
   return result.changes ? getDebtById(db, id) : null;
 }
 

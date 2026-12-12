@@ -1,3 +1,4 @@
+import { shouldAutoExcludeFromReport } from '../shared/report-exclude';
 import PostalMime from 'postal-mime';
 import { buildStoredMailPayload, parseStoredMail } from '../shared/mail';
 import type {
@@ -481,6 +482,7 @@ async function commitParsedTransaction(params: {
     notExistsBinds.push(parsed.bank_code, parsed.transaction_type, roundedAmount, parsed.order_id, windowStartIso);
   }
 
+  const hidden = Number(shouldAutoExcludeFromReport(parsed, settings.report_exclude_rules));
   const txInsert =
     notExistsClauses.length > 0
       ? await db
@@ -488,9 +490,9 @@ async function commitParsedTransaction(params: {
             `INSERT INTO transactions (
               order_id, reference_code, amount, bank_code, bank_name, account_number,
               sender_name, transaction_type, transaction_date, description, balance_after,
-              source, webhook_status, raw_data, created_at
+              source, webhook_status, exclude_from_report, raw_data, created_at
             )
-            SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?
+            SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?
             WHERE ${notExistsClauses.join(' AND ')}`,
           )
           .bind(
@@ -506,6 +508,7 @@ async function commitParsedTransaction(params: {
             parsed.description,
             parsed.balance_after,
             channel,
+            hidden,
             rawData.slice(0, STORED_PAYLOAD_LIMIT),
             nowIso,
             ...notExistsBinds,
@@ -516,8 +519,8 @@ async function commitParsedTransaction(params: {
             `INSERT INTO transactions (
               order_id, reference_code, amount, bank_code, bank_name, account_number,
               sender_name, transaction_type, transaction_date, description, balance_after,
-              source, webhook_status, raw_data, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)`,
+              source, webhook_status, exclude_from_report, raw_data, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?)`,
           )
           .bind(
             parsed.order_id,
@@ -532,6 +535,7 @@ async function commitParsedTransaction(params: {
             parsed.description,
             parsed.balance_after,
             channel,
+            hidden,
             rawData.slice(0, STORED_PAYLOAD_LIMIT),
             nowIso,
           )

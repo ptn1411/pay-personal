@@ -193,8 +193,10 @@ async function checkAdminFeatures(mf, db, rpc, alerts) {
     await res.waitUntil?.();
     assert.equal(res.status, expected, path + ' ' + text.slice(0, 300));
     if (path === 'auth/login') cookie = res.headers.get('set-cookie').split(';')[0];
+    if (path.includes('export.csv')) return text;
     return JSON.parse(text);
   }
+  await api('transaction-tags', 'GET', undefined, 401);
   await api('debts', 'GET', undefined, 401);
   await api('auth/login', 'POST', { password: 'fixture-admin' });
   const path = 'bank-accounts';
@@ -287,7 +289,58 @@ async function checkAdminFeatures(mf, db, rpc, alerts) {
   assert.match(alerts[1].text, /Sinh Regex/);
   assert.match(alerts[1].text, /Không thể dùng Workers AI/);
   assert.doesNotMatch(JSON.stringify(alerts), /secret-key|testsecret|PRIVATE_TX/);
-  return { accounts, alerts };
+  // End the simulated AI cooldown and use the same clock as the other ledger fixtures.
+  offset = 0;
+  const reports = await checkReportRules(api, db, rpc);
+  return { accounts, alerts, reports };
+}
+
+async function checkReportRules(api, db, rpc) {
+  const tags = 'transaction-tags';
+  const a = (await api(tags, 'POST', { name: '  Quỹ   nhà ', color: '#abcdef' }, 201)).data;
+  const b = (await api(tags, 'POST', { name: 'Test' }, 201)).data;
+  assert.equal((await api(tags, 'POST', { name: 'QUỸ NHÀ' }, 201)).data.id, a.id);
+  await api(tags, 'POST', { name: ' ' }, 400);
+  const rules = [{ keyword: 'chuyen noi bo, quy khac', bank_code: 'VCB', account_number: account, transaction_type: 'credit' }];
+  const saved = (await api('settings', 'PUT', { report_exclude_rules: rules })).data.report_exclude_rules;
+  assert.equal(saved[0].enabled, true);
+  const before = (await api('dashboard')).data;
+  const record = await api('ingest/webhook', 'POST', {
+    bank_code: 'VCB', account_number: account, amount: 894321, reference_code: 'TAG-HIDDEN', description: 'Chuyển Nội Bộ',
+  });
+  const id = record.transaction.id;
+  const detail = 'transactions/' + id;
+  assert.equal((await api(detail)).data.exclude_from_report, true, JSON.stringify(record.transaction));
+  assert.equal((await api('dashboard')).data.today_credit, before.today_credit);
+  const attached = await api(detail + '/tags', 'PUT', { tag_ids: [a.id, a.id, b.id] });
+  assert.equal(attached.data.length, 2);
+  await api(detail + '/tags', 'PUT', { tag_ids: [999999] }, 400);
+  assert.equal((await api(detail)).data.tags.length, 2);
+  const bulk = { ids: [1, id], tag_id: a.id };
+  assert.equal((await api('transactions/bulk-tag', 'POST', bulk)).updated, 1);
+  await api('transactions/bulk-tag', 'POST', { ...bulk, ids: [1], action: 'remove' });
+  const filters = '?report_visibility=hidden&tag_id=' + a.id;
+  const filtered = await api('transactions' + filters);
+  assert.equal(filtered.total, 1);
+  assert.equal(filtered.data[0].id, id);
+  const list = await rpc('tools/call', { name: 'list_transactions', arguments: { tag_id: a.id, report_visibility: 'hidden' } });
+  assert.equal(list.structuredContent.total, 1);
+  const csv = await api('transactions/export.csv' + filters);
+  assert.match(csv, /Quỹ nhà/);
+  assert.doesNotMatch(await api('transactions/export.csv?report_visibility=visible'), /TAG-HIDDEN/);
+  const links = await db.prepare('SELECT * FROM payment_links ORDER BY id').all();
+  await api(detail, 'PUT', { exclude_from_report: false });
+  await api('transactions/1', 'PUT', { exclude_from_report: true });
+  assert.deepEqual((await db.prepare('SELECT * FROM payment_links ORDER BY id').all()).results, links.results);
+  await api('transactions/1', 'PUT', { exclude_from_report: false });
+  assert.equal((await api('dashboard')).data.today_credit, before.today_credit + 894321);
+  const applied = await api('settings/report-exclude-apply', 'POST', {});
+  assert.equal(applied.data.updated, 1);
+  assert.equal((await api('settings/report-exclude-apply', 'POST', {})).data.updated, 0);
+  assert.equal((await api('dashboard')).data.today_credit, before.today_credit);
+  await api(tags + '/' + b.id, 'DELETE');
+  assert.equal((await api(detail)).data.tags.length, 1);
+  return { saved, filtered, csv, applied };
 }
 
 async function checkDebtApi(mf, db) {
@@ -477,6 +530,16 @@ async function checkBot(mf, db, tg) {
   charts.push({ caption: chart.caption, digest: createHash('sha256').update(debtPng.data).digest('hex') });
   assert.match((await send(40, 'callback:debt:settle:' + debtId)).text, /Đã tất toán/);
   assert.equal((await send(41, 'callback:debt:csv')).method, 'sendDocument');
+  await send(42, 'callback:newtag:' + tx.id);
+  assert.match((await send(43, 'Thu nhập')).text, /#Thu nhập/);
+  assert.match((await send(44, 'callback:tag:' + tx.id + ':1:add')).text, /#Quỹ nhà/);
+  const tagged = await send(45, 'callback:rptchart:today:pie_credit_tag');
+  assert.match(tagged.caption, /Quỹ nhà · 500\.000/);
+  assert.doesNotMatch(tagged.caption, /Thu nhập/);
+  charts.push({ caption: tagged.caption, digest: createHash('sha256').update(pngjs.PNG.sync.read(tagged.file).data).digest('hex') });
+  assert.match((await send(46, 'callback:report:' + tx.id + ':1')).text, /Ẩn khỏi báo cáo/);
+  const hidden = await send(47, 'callback:rptchart:today:pie_credit_tag');
+  assert.doesNotMatch(hidden.caption || hidden.text, /Quỹ nhà/);
   await request('telegram/remove-webhook', {});
   await request(webhook, update(30, '/menu'), 403, tg.secret);
   return charts;
@@ -560,6 +623,8 @@ async function run(rust) {
     const state = {};
     for (const table of [
       'transactions',
+      'transaction_tags',
+      'transaction_tag_links',
       'debts',
       'debt_payments',
       'inbound_events',
@@ -623,7 +688,7 @@ function comparable({ outputs, state }) {
 }
 
 const [main, rust] = await Promise.all([run(false), run(true)]);
-console.log('Matched Telegram commands, authorization, QR lifecycle, debt ledger and four decoded PNG reports.');
+console.log('Matched Telegram commands, authorization, QR lifecycle, debt ledger, transaction tags, report rules and five decoded PNG reports.');
 console.log('Both workers parsed 500k and 1,5tr and rejected a 307 without following it.');
 
 const expected = comparable(main);

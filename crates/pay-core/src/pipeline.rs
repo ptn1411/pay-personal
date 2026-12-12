@@ -1365,6 +1365,7 @@ pub async fn commit_parsed_transaction_with_source(
         not_exists_binds.push(DbValue::Text(window_start_iso.clone()));
     }
 
+    let hidden = should_hide(&parsed, settings, tx_type_str);
     let mut base_binds = vec![
         DbValue::from(parsed.order_id.clone()),
         DbValue::from(parsed.reference_code.clone()),
@@ -1378,6 +1379,7 @@ pub async fn commit_parsed_transaction_with_source(
         DbValue::from(parsed.description.clone()),
         DbValue::from(parsed.balance_after),
         DbValue::Text(channel_str.to_string()),
+        DbValue::Integer(i64::from(hidden)),
         DbValue::Text(raw_trunc),
         DbValue::Text(now_iso.clone()),
     ];
@@ -1387,9 +1389,9 @@ pub async fn commit_parsed_transaction_with_source(
             "INSERT INTO transactions (
             order_id, reference_code, amount, bank_code, bank_name, account_number,
             sender_name, transaction_type, transaction_date, description, balance_after,
-            source, webhook_status, raw_data, created_at
+            source, webhook_status, exclude_from_report, raw_data, created_at
           )
-          SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?
+          SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?
           WHERE {}",
             not_exists_clauses.join(" AND ")
         );
@@ -1400,8 +1402,8 @@ pub async fn commit_parsed_transaction_with_source(
             r#"INSERT INTO transactions (
             order_id, reference_code, amount, bank_code, bank_name, account_number,
             sender_name, transaction_type, transaction_date, description, balance_after,
-            source, webhook_status, raw_data, created_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)"#,
+            source, webhook_status, exclude_from_report, raw_data, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?)"#,
             &base_binds,
         )
         .await?
@@ -3079,4 +3081,30 @@ pub async fn get_tx_global_stats(db: &dyn DbExecutor) -> Result<Option<(i64, i64
             row_opt_i64(&r, "wh_failed_count").unwrap_or(0),
         )
     }))
+}
+
+// Keep the native ingestion path in sync with src/shared/report-exclude.ts.
+fn should_hide(tx: &ParsedTransactionResult, settings: &AppSettings, direction: &str) -> bool {
+    use crate::parser::filters::fold_vietnamese;
+    let fold = |s: &str| fold_vietnamese(s).split_whitespace().collect::<Vec<_>>().join(" ");
+    let compact = |s: &str| fold_vietnamese(s).split_whitespace().collect::<String>();
+    let mut text = None;
+    settings.report_exclude_rules.iter().any(|rule| {
+        if !rule.enabled
+            || (!rule.transaction_type.is_empty() && rule.transaction_type != "all" && rule.transaction_type != direction)
+            || (!rule.bank_code.is_empty() && !rule.bank_code.eq_ignore_ascii_case(tx.bank_code.trim()))
+            || (!rule.account_number.is_empty() && compact(&rule.account_number) != compact(tx.account_number.as_deref().unwrap_or("")))
+        {
+            return false;
+        }
+        if rule.keyword.is_empty() {
+            return !rule.bank_code.is_empty() || !rule.account_number.is_empty();
+        }
+        let haystack = text.get_or_insert_with(|| {
+            fold(&[&tx.description, &tx.sender_name, &tx.order_id, &tx.account_number]
+                .iter().filter_map(|s| s.as_deref()).collect::<Vec<_>>().join(" "))
+        });
+        rule.keyword.split([',',';', '\n','|']).map(fold)
+            .any(|term| !term.is_empty() && haystack.contains(&term))
+    })
 }

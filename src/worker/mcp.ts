@@ -479,6 +479,8 @@ export const MCP_TOOLS: McpToolDef[] = [
         type: { type: 'string', enum: ['credit', 'debit'], description: 'credit = tiền vào, debit = tiền ra' },
         date_from: { type: 'string', description: 'Từ ngày ISO (VD: 2026-12-01)' },
         date_to: { type: 'string', description: 'Đến ngày ISO' },
+        tag_id: { type: 'integer', minimum: 1 },
+        report_visibility: { type: 'string', enum: ['all', 'visible', 'hidden'] },
       },
       additionalProperties: false,
     },
@@ -1644,6 +1646,8 @@ async function executeMcpTool(
           source: typeof args.source === 'string' ? args.source : undefined,
           webhook_status: typeof args.webhook_status === 'string' ? args.webhook_status : undefined,
           date_from: typeof args.date_from === 'string' ? args.date_from : undefined,
+          tag_id: typeof args.tag_id === 'number' ? args.tag_id : undefined,
+          report_visibility: typeof args.report_visibility === 'string' ? args.report_visibility : undefined,
           date_to: typeof args.date_to === 'string' ? args.date_to : undefined,
         });
         return { result: toolOk(data) };

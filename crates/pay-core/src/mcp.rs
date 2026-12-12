@@ -918,6 +918,8 @@ pub async fn execute_mcp_tool(
                     source: arg_str(args, "source").map(ToString::to_string),
                     webhook_status: arg_str(args, "webhook_status").map(ToString::to_string),
                     date_from: arg_str(args, "date_from").map(ToString::to_string),
+                    tag_id: arg_i64(args, "tag_id"),
+                    report_visibility: arg_str(args, "report_visibility").map(ToString::to_string),
                     date_to: arg_str(args, "date_to").map(ToString::to_string),
                 };
                 let data = list_transactions(db, &filters, &now_iso)

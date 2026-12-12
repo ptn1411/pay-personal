@@ -2,13 +2,15 @@
 export interface ReportRow {
   day: string;
   bank_code: string;
+  tag_name?: string;
+  tag_color?: string;
   transaction_type: 'credit' | 'debit';
   amount: number;
   count: number;
 }
 
 export type ReportChartPeriod = 'today' | '7d' | 'month';
-export type ReportPieMode = 'pie_bank' | 'pie_inout';
+export type ReportPieMode = 'pie_bank' | 'pie_inout' | 'pie_credit_tag' | 'pie_debit_tag';
 export type ReportChartMode = ReportPieMode | 'bar';
 
 export interface PieSlice {
@@ -72,7 +74,14 @@ export function buildPieBreakdown(
   const buckets = new Map<string, { value: number; count: number; color?: string }>();
 
   for (const tx of transactions) {
-    if (mode === 'pie_bank') {
+    if (mode === 'pie_credit_tag' || mode === 'pie_debit_tag') {
+      if (mode !== `pie_${tx.transaction_type}_tag`) continue;
+      const key = tx.tag_name || 'Chưa gắn thẻ';
+      const cur = buckets.get(key) || { value: 0, count: 0, color: tx.tag_color || '#64748b' };
+      cur.value += tx.amount;
+      cur.count += tx.count;
+      buckets.set(key, cur);
+    } else if (mode === 'pie_bank') {
       const key = (tx.bank_code || 'Khác').trim();
       const cur = buckets.get(key) || { value: 0, count: 0 };
       cur.value += tx.amount;

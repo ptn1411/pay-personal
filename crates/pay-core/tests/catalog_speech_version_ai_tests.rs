@@ -317,6 +317,8 @@ fn vietnamese_speech_amounts_banks_prompts_and_segmentation() {
         webhook_status: "none".to_string(),
         raw_data: None,
         created_at: "2026-12-06T00:00:00Z".to_string(),
+        tags: None,
+        exclude_from_report: false,
         deliveries: None,
     };
 

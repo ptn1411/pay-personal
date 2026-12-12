@@ -255,6 +255,8 @@ fn push_host_allowlist_key_validation_and_lockscreen_payload_privacy() {
         webhook_status: "pending".to_string(),
         raw_data: Some("{\"secret\":1}".to_string()),
         created_at: "2026-12-06T00:00:00.000Z".to_string(),
+        tags: None,
+        exclude_from_report: false,
         deliveries: None,
     };
     let payload = build_lock_screen_push_payload(&tx, "/staff/stf_tok");

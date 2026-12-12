@@ -22,7 +22,10 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::Ordering;
 use std::sync::OnceLock;
 
-pub const TX_SUMMARY_COLUMNS: &str = "id, order_id, reference_code, amount, bank_code, bank_name, account_number, sender_name, transaction_type, transaction_date, description, balance_after, source, webhook_status, created_at";
+pub const TX_SUMMARY_COLUMNS: &str = "id, order_id, reference_code, amount, bank_code, bank_name, account_number, sender_name, transaction_type, transaction_date, description, balance_after, source, webhook_status, exclude_from_report, created_at";
+const TAGS: &str = "(SELECT json_group_array(json_object('id',g.id,'name',g.name,'color',g.color,'created_at',g.created_at))
+    FROM transaction_tag_links l JOIN transaction_tags g ON g.id=l.tag_id
+    WHERE l.transaction_id=transactions.id) AS tags_json";
 
 pub fn map_transaction_row(row: &DbRow) -> TransactionRecord {
     let tx_type = if row_opt_str(row, "transaction_type").as_deref() == Some("debit") {
@@ -47,12 +50,16 @@ pub fn map_transaction_row(row: &DbRow) -> TransactionRecord {
         webhook_status: row_opt_str(row, "webhook_status").unwrap_or_else(|| "pending".to_string()),
         raw_data: row_opt_str(row, "raw_data"),
         created_at: row_str_or_empty(row, "created_at"),
+        exclude_from_report: row_i64(row, "exclude_from_report") != 0,
+        tags: row_opt_str(row, "tags_json").and_then(|s| serde_json::from_str(&s).ok()),
         deliveries: None,
     }
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct TransactionQueryFilters {
+    pub tag_id: Option<i64>,
+    pub report_visibility: Option<String>,
     pub page: Option<i64>,
     pub limit: Option<i64>,
     pub search: Option<String>,
@@ -153,6 +160,15 @@ pub fn build_transaction_where(
             clauses.push("bank_code = ?");
             params.push(DbValue::Text(clean.to_uppercase()));
         }
+    }
+    if let Some(id) = filters.tag_id.filter(|i| *i > 0) {
+        clauses.push("id IN (SELECT transaction_id FROM transaction_tag_links WHERE tag_id = ?)");
+        params.push(DbValue::Integer(id));
+    }
+    match filters.report_visibility.as_deref() {
+        Some("hidden") => clauses.push("exclude_from_report = 1"),
+        Some("visible") => clauses.push("exclude_from_report = 0"),
+        _ => {}
     }
     if let Some(ref t) = filters.tx_type {
         if t == "credit" || t == "debit" {
@@ -273,7 +289,7 @@ pub async fn list_transactions(
     data_params.push(DbValue::Integer(offset));
     let data_stmt = DbStatement::new(
         format!(
-            "SELECT {TX_SUMMARY_COLUMNS} FROM transactions {where_sql} ORDER BY transaction_date DESC, id DESC LIMIT ? OFFSET ?"
+            "SELECT {TX_SUMMARY_COLUMNS}, {TAGS} FROM transactions {where_sql} ORDER BY transaction_date DESC, id DESC LIMIT ? OFFSET ?"
         ),
         data_params,
     );
@@ -320,7 +336,7 @@ pub async fn get_transaction_detail(
     ensure_schema(db, now_iso).await?;
     let Some(row) = db
         .query_one(
-            "SELECT * FROM transactions WHERE id = ?",
+            &format!("SELECT *, {TAGS} FROM transactions WHERE id = ?"),
             &[DbValue::Integer(id)],
         )
         .await?
@@ -493,6 +509,24 @@ pub async fn update_transaction(
         .await?
         .ok_or(UpdateTransactionError::NotFound)?;
 
+    if let Some(value) = patch.get("exclude_from_report") {
+        let hidden = value.as_bool().ok_or_else(|| {
+            UpdateTransactionError::Validation("Cờ ẩn không hợp lệ".to_string())
+        })?;
+        if patch.len() == 1 {
+            db.execute(
+                "UPDATE transactions SET exclude_from_report=? WHERE id=?",
+                &[DbValue::Integer(i64::from(hidden)), DbValue::Integer(id)],
+            ).await?;
+            db.invalidate_dashboard();
+            return Ok(UpdateTransactionOutcome {
+                transaction: TransactionRecord { exclude_from_report: hidden, ..existing },
+                updated_payment_links: Vec::new(),
+                core_changed: false,
+            });
+        }
+    }
+
     let next_amount = if let Some(raw) = patch.get("amount") {
         let Some(n) = value_to_f64(raw) else {
             return Err(UpdateTransactionError::Validation(
@@ -635,7 +669,7 @@ pub async fn update_transaction(
     db.execute(
         "UPDATE transactions
          SET amount = ?, transaction_type = ?, bank_code = ?, bank_name = ?, account_number = ?,
-             order_id = ?, reference_code = ?, sender_name = ?, description = ?, balance_after = ?, transaction_date = ?
+             order_id = ?, reference_code = ?, sender_name = ?, description = ?, balance_after = ?, transaction_date = ?, exclude_from_report = COALESCE(?,exclude_from_report)
          WHERE id = ?",
         &[
             DbValue::Integer(next_amount),
@@ -649,6 +683,7 @@ pub async fn update_transaction(
             DbValue::from(next_description.clone()),
             DbValue::from(next_balance),
             DbValue::Text(next_date.clone()),
+            DbValue::from(patch.get("exclude_from_report").and_then(|v| v.as_bool()).map(i64::from)),
             DbValue::Integer(id),
         ],
     )
@@ -657,6 +692,8 @@ pub async fn update_transaction(
     db.invalidate_dashboard();
     let mut updated_links = Vec::new();
     let mut next_tx = TransactionRecord {
+        exclude_from_report: patch.get("exclude_from_report").and_then(|v| v.as_bool()).unwrap_or(existing.exclude_from_report),
+        tags: existing.tags.clone(),
         id: existing.id,
         order_id: next_order_id,
         reference_code: next_ref,
@@ -903,14 +940,14 @@ pub async fn export_transactions_csv(
     let rows = db
         .query_all(
             &format!(
-                "SELECT {TX_SUMMARY_COLUMNS} FROM transactions {where_sql} ORDER BY transaction_date DESC, id DESC LIMIT 5000"
+                "SELECT {TX_SUMMARY_COLUMNS}, {TAGS} FROM transactions {where_sql} ORDER BY transaction_date DESC, id DESC LIMIT 5000"
             ),
             &params,
         )
         .await?;
 
     let mut lines = vec![
-        "ID,Thời gian,Ngân hàng,Số tài khoản,Loại,Số tiền (VND),Mã đơn,Mã tham chiếu,Người gửi,Nội dung,Nguồn,Trạng thái Webhook".to_string(),
+        "ID,Thời gian,Ngân hàng,Số tài khoản,Loại,Số tiền (VND),Mã đơn,Mã tham chiếu,Người gửi,Nội dung,Nguồn,Trạng thái Webhook,Thẻ,Ẩn khỏi báo cáo".to_string(),
     ];
     for r in &rows {
         let tx = map_transaction_row(r);
@@ -931,6 +968,8 @@ pub async fn export_transactions_csv(
             escape_csv_cell(tx.description.as_deref().unwrap_or("")),
             escape_csv_cell(&tx.source),
             escape_csv_cell(&tx.webhook_status),
+            escape_csv_cell(&tx.tags.unwrap_or_default().iter().map(|t| t.name.as_str()).collect::<Vec<_>>().join(" | ")),
+            if tx.exclude_from_report { "Có" } else { "Không" }.to_string(),
         ];
         lines.push(row_cells.join(","));
     }
@@ -1043,7 +1082,7 @@ pub async fn get_dashboard_summary(
           SUM(amount) AS total_amt,
           COUNT(*) AS tx_cnt
          FROM transactions
-         WHERE transaction_date >= ?
+         WHERE transaction_date >= ? AND exclude_from_report = 0
          GROUP BY vn_day, transaction_type, bank_code, acc_num"#,
                 vec![DbValue::Text(seven_days_start)],
             ),

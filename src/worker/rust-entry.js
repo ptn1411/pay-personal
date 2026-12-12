@@ -1,3 +1,5 @@
+import { tagRequest } from './transaction-tags';
+import { normalizeReportExcludeRules } from '../shared/report-exclude';
 import RustWorker from '../../crates/pay-worker/build/worker/shim.mjs';
 import { finishTelegramQrSessions } from './telegram-transport';
 import { debtRequest, linkedDebt } from './debts';
@@ -11,6 +13,12 @@ export default class extends RustWorker {
   constructor(ctx, env) {
     super(ctx, {
       ...env,
+      async normalizeReportRules(input) {
+        return JSON.stringify([200, normalizeReportExcludeRules(JSON.parse(input))]);
+      },
+      async runTags(input) {
+        return JSON.stringify(await tagRequest(env.DB, JSON.parse(input)));
+      },
       async runDebts(input) {
         const request = JSON.parse(input);
         return JSON.stringify(request.transactionId

@@ -67,6 +67,8 @@ fn tx_and_link_visibility_filters_and_privacy_masking() {
         webhook_status: "sent".into(),
         raw_data: None,
         created_at: "2026-12-06T03:00:00.000Z".into(),
+        tags: None,
+        exclude_from_report: false,
         deliveries: None,
     };
     let debit_tx = TransactionRecord {

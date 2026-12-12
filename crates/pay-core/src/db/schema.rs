@@ -177,6 +177,21 @@ pub const BOOTSTRAP_STATEMENTS: &[&str] = &[
   )"#,
     "CREATE INDEX IF NOT EXISTS idx_admin_sessions_active ON admin_sessions(revoked_at, expires_at)",
     "CREATE INDEX IF NOT EXISTS idx_admin_sessions_lookup ON admin_sessions(revoked_at, expires_at, last_used_at DESC, id DESC)",
+    r#"CREATE TABLE IF NOT EXISTS transaction_tags (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  name TEXT NOT NULL COLLATE NOCASE UNIQUE,
+  color TEXT NOT NULL DEFAULT '#2563eb',
+  created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+)"#,
+    r#"CREATE TABLE IF NOT EXISTS transaction_tag_links (
+  transaction_id INTEGER NOT NULL,
+  tag_id INTEGER NOT NULL,
+  created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+  PRIMARY KEY (transaction_id, tag_id),
+  FOREIGN KEY (transaction_id) REFERENCES transactions(id) ON DELETE CASCADE,
+  FOREIGN KEY (tag_id) REFERENCES transaction_tags(id) ON DELETE CASCADE
+)"#,
+    r#"CREATE INDEX IF NOT EXISTS idx_tag_links_tag ON transaction_tag_links(tag_id, transaction_id DESC)"#,
     "CREATE INDEX IF NOT EXISTS idx_transactions_date ON transactions(transaction_date DESC, id DESC)",
     "CREATE INDEX IF NOT EXISTS idx_transactions_order_id ON transactions(order_id)",
     "CREATE INDEX IF NOT EXISTS idx_transactions_bank_code ON transactions(bank_code)",
@@ -324,6 +339,13 @@ pub async fn ensure_schema(db: &dyn DbExecutor, now_iso: &str) -> Result<bool, D
         .map(|sql| DbStatement::new(*sql, Vec::new()))
         .collect();
     db.batch(&bootstrap_stmts).await?;
+
+    let columns = db.query_all("PRAGMA table_info(transactions)", &[]).await?;
+    if !columns.is_empty() && !columns.iter().any(|r| row_opt_str(r, "name").as_deref() == Some("exclude_from_report")) {
+        if let Err(e) = db.execute("ALTER TABLE transactions ADD COLUMN exclude_from_report INTEGER NOT NULL DEFAULT 0", &[]).await {
+            if !e.0.contains("duplicate column") { return Err(e); }
+        }
+    }
 
     let fts_stmts: Vec<DbStatement> = FTS_BOOTSTRAP_STATEMENTS
         .iter()

@@ -1861,6 +1861,8 @@ pub async fn post_admin_open_api_key_test_event(
         webhook_status: "success".to_string(),
         raw_data: None,
         created_at: iso.clone(),
+        tags: None,
+        exclude_from_report: false,
         deliveries: None,
     };
 

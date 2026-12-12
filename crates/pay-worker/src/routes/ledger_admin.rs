@@ -150,6 +150,8 @@ pub struct TxListQuery {
     to: Option<String>,
     date_from: Option<String>,
     date_to: Option<String>,
+    tag_id: Option<i64>,
+    report_visibility: Option<String>,
 }
 
 impl TxListQuery {
@@ -164,6 +166,8 @@ impl TxListQuery {
             webhook_status: self.webhook_status,
             date_from: self.from.or(self.date_from),
             date_to: self.to.or(self.date_to),
+            tag_id: self.tag_id,
+            report_visibility: self.report_visibility,
         }
     }
 }
@@ -1242,11 +1246,17 @@ pub async fn put_settings_route(
         Ok(c) => c,
         Err(r) => return r,
     };
-    let patch: Map<String, Value> =
+    let mut patch: Map<String, Value> =
         match read_bounded_json_body(&headers, body, MAX_ADMIN_JSON_BYTES).await {
             Ok(p) => p,
             Err(r) => return r,
         };
+    if let Some(rules) = patch.get_mut("report_exclude_rules") {
+        let Some((_, normalized)) = super::shared::invoke(&state.env.raw, "normalizeReportRules", rules).await else {
+            return error_json(StatusCode::BAD_REQUEST, "Quy tắc ẩn không hợp lệ");
+        };
+        *rules = normalized;
+    }
     let env_cfg = state.env.runtime_env_config();
     let iso = now_iso();
     let prev = match get_settings(&ctx.db, &env_cfg, &iso, &mut fill_random_bytes).await {
@@ -1471,6 +1481,8 @@ pub async fn post_settings_test_telegram(
             webhook_status: "success".to_string(),
             raw_data: None,
             created_at: iso,
+            tags: None,
+            exclude_from_report: false,
             deliveries: None,
         };
         send_telegram_transaction_alert(&settings, &sample_tx).await

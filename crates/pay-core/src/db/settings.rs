@@ -791,6 +791,7 @@ async fn get_settings_uncached(
             .get("qr_subtitle")
             .cloned()
             .unwrap_or_else(|| "Quét mã VietQR để thanh toán".to_string()),
+        report_exclude_rules: map.get("report_exclude_rules").and_then(|s| serde_json::from_str(s).ok()).unwrap_or_default(),
         qr_preset_tags: if map.contains_key("qr_preset_tags") {
             parse_json_string_array(map.get("qr_preset_tags").map(String::as_str))
         } else {
@@ -1224,6 +1225,11 @@ pub async fn update_settings(
     }
     if let Some(s) = str_slice("qr_subtitle", 120) {
         entries.push(("qr_subtitle", s));
+    }
+    if let Some(v) = patch.get("report_exclude_rules") {
+        let rules = serde_json::from_value::<Vec<crate::types::ReportExcludeRule>>(v.clone())
+            .map_err(|_| "Quy tắc ẩn không hợp lệ".to_string())?;
+        entries.push(("report_exclude_rules", serde_json::to_string(&rules).unwrap()));
     }
     if let Some(v) = patch.get("qr_preset_tags") {
         let Some(arr) = v.as_array() else {

@@ -82,7 +82,19 @@ pub struct WebhookDeliveryRecord {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TransactionTag {
+    pub id: i64,
+    pub name: String,
+    pub color: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TransactionRecord {
+    #[serde(default)]
+    pub exclude_from_report: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tags: Option<Vec<TransactionTag>>,
     pub id: i64,
     pub order_id: Option<String>,
     pub reference_code: Option<String>,
@@ -459,6 +471,8 @@ pub struct AppSettings {
     pub public_mask_customer_name: bool,
     pub receipt_footer: String,
     pub qr_subtitle: String,
+    #[serde(default)]
+    pub report_exclude_rules: Vec<ReportExcludeRule>,
     pub qr_preset_tags: Vec<String>,
     pub bill_prefix: String,
     pub bill_seq_mode: BillSeqMode,
@@ -1424,4 +1438,19 @@ pub struct AiGeneratedRuleOutcome {
     pub raw_reply: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReportExcludeRule {
+    pub id: String,
+    pub name: String,
+    pub enabled: bool,
+    #[serde(default)]
+    pub keyword: String,
+    #[serde(default)]
+    pub bank_code: String,
+    #[serde(default)]
+    pub account_number: String,
+    #[serde(default)]
+    pub transaction_type: String,
 }

@@ -144,6 +144,7 @@ function buildFallback7DaySeries(txs: TransactionRecord[]) {
     map.set(key, { date: key, credit: 0, debit: 0, count: 0 });
   }
   for (const tx of txs) {
+    if (tx.exclude_from_report) continue;
     const key = tx.transaction_date.slice(0, 10);
     const bucket = map.get(key);
     if (bucket) {

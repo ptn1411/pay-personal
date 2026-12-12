@@ -29,6 +29,8 @@ import type {
   ScannedMenuResult,
   SystemVersionStatus,
   TransactionRecord,
+  TransactionTagRecord,
+  ReportExcludeRule,
   UpdateTransactionInput,
   UniversalParsedTransaction,
   UniversalParserConfig,
@@ -219,6 +221,30 @@ export const api = {
       body: JSON.stringify(payload),
     }),
 
+  listTransactionTags: () =>
+    requestJson<{ data: TransactionTagRecord[] }>('/api/transaction-tags'),
+
+  createTransactionTag: (payload: { name: string; color?: string }) =>
+    requestJson<{ data: TransactionTagRecord }>('/api/transaction-tags', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  deleteTransactionTag: (id: number) =>
+    requestJson<{ ok: boolean }>(`/api/transaction-tags/${id}`, { method: 'DELETE' }),
+
+  setTransactionTags: (txId: number, tagIds: number[]) =>
+    requestJson<{ ok: boolean; data: TransactionTagRecord[] }>(`/api/transactions/${txId}/tags`, {
+      method: 'PUT',
+      body: JSON.stringify({ tag_ids: tagIds }),
+    }),
+
+  bulkTagTransactions: (ids: number[], tagId: number, action: 'add' | 'remove' = 'add') =>
+    requestJson<{ ok: boolean; updated: number }>('/api/transactions/bulk-tag', {
+      method: 'POST',
+      body: JSON.stringify({ ids, tag_id: tagId, action }),
+    }),
+
   deleteTransaction: (id: number) =>
     requestJson<{ ok: boolean }>(`/api/transactions/${id}`, { method: 'DELETE' }),
 
@@ -396,6 +422,15 @@ export const api = {
       method: 'PUT',
       body: JSON.stringify(patch),
     }),
+
+  applyReportExcludeRules: (rules: ReportExcludeRule[], before?: number) =>
+    requestJson<{ ok: boolean; data: { matched: number; updated: number; before: number | null } }>(
+      '/api/settings/report-exclude-apply',
+      {
+        method: 'POST',
+        body: JSON.stringify({ rules, before }),
+      },
+    ),
 
   rotateKeys: (target: 'api_key' | 'hmac' | 'both' | 'staff_token' | 'mcp_key') =>
     requestJson<{ data: AppSettingsWithOtter }>('/api/settings/rotate-keys', {

@@ -3,7 +3,7 @@ pub mod health_auth;
 pub mod ingest;
 pub mod ledger_admin;
 pub mod telegram;
-pub mod debts;
+pub mod ledger_shared;
 mod shared;
 pub mod mcp;
 pub mod oauth;

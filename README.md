@@ -27,6 +27,9 @@
   - Bộ lọc linh hoạt theo chiều tiền (`credit`/`debit`/`both`), ngân hàng, số tài khoản (hỗ trợ cả STK che dạng `xxxx4567890`), số tiền tối thiểu và tiền tố mã đơn (`DH`, `ORD`, `PAY`, `TT`...).
   - Tự động thử lại với khoảng chờ tăng dần. Cron `*/5 * * * *` xử lý tối đa 15 lượt gửi đến hạn mỗi lần.
   - Tích hợp gửi thông báo biến động tức thì qua **Telegram Bot**.
+  - **Thẻ giao dịch** ở trang Giao dịch cho phép tạo thẻ màu, gắn hoặc gỡ cho từng giao dịch hay cả nhóm đã chọn. Bộ lọc thẻ và trạng thái báo cáo áp dụng cho cả CSV. Công cụ MCP `list_transactions` nhận `tag_id` và `report_visibility` (`all`, `visible` hoặc `hidden`).
+  - **Tự động ẩn giao dịch khỏi báo cáo** trong Cài đặt → Mã đơn, Email & AI. Mỗi quy tắc kết hợp ngân hàng, số tài khoản đầy đủ, chiều thu chi và một trong các từ khóa đã nhập. Dùng dấu phẩy để tách từ khóa. Lưu cài đặt để xử lý giao dịch mới hoặc chọn **Lưu và áp dụng cho giao dịch cũ** để quét lại. Tắt quy tắc không tự hiện lại các giao dịch đã ẩn. Mở chi tiết giao dịch để hiện lại.
+  - Giao dịch ẩn không tính vào tổng thu chi trên Tổng quan và báo cáo Telegram. Sổ giao dịch, số dư, thông báo và đối soát thanh toán vẫn giữ nguyên. Trên Telegram, dùng `/the` để lọc, `/gd 12` để gắn thẻ hoặc ẩn, `/xuat visible` hay `/xuat hidden` để xuất CSV. Biểu đồ thu và chi theo thẻ tính mỗi giao dịch một lần theo thẻ có ID nhỏ nhất.
   - **Sổ vay nợ** theo dõi khoản phải thu và phải trả, hạn thanh toán, từng lần trả và số dư theo người. Số dư chỉ tính tiền gốc. Lãi hiển thị là ước tính theo dư nợ hiện tại và số ngày kể từ ngày bắt đầu. Sổ không tự cộng lãi. Báo cáo và tệp CSV áp dụng bộ lọc đang chọn. Hạn trả tính theo giờ Việt Nam.
   - Chọn ghi thêm vào sổ thu chi để tạo giao dịch tiền mặt. Nếu đã có giao dịch ngân hàng, mở chi tiết giao dịch để gắn vào khoản vay hoặc đợt thanh toán thay vì ghi thêm. Khi xóa khoản vay hoặc lần trả, chỉ giao dịch do sổ tự tạo bị xóa theo. Hủy theo dõi vẫn giữ lịch sử. QR thu nợ được tạo trong trình duyệt. Khi nhận tiền, gắn giao dịch vào sổ để cập nhật dư nợ.
   - Gửi `/no` trong Telegram để xem, tạo, thu/trả, tất toán, xuất CSV hoặc xem biểu đồ công nợ. Ví dụ khi bot hỏi khoản mới, nhập `cho_vay | An | 1,5tr | Học phí`. Dùng `/gd 12` để gắn giao dịch có sẵn. Chỉ cấp quyền cho người được phép xem và cập nhật toàn bộ sổ, kể cả thông tin liên hệ.
@@ -274,7 +277,7 @@ pay-personal/
 ├── crates/
 │   ├── pay-core/            # Thư viện domain thuần Rust (Parser, VietQR/PNG, Crypto, DB, OAuth, MCP) + native tests
 │   └── pay-worker/          # Cloudflare Worker WASM entrypoint (workers-rs 0.9 + Axum 0.8 + RealtimeHub DO)
-├── migrations/              # D1 SQLite schema migrations (0001..0009)
+├── migrations/              # D1 SQLite schema migrations
 ├── scripts/                 # check-wasm-size.mjs (<= 3 MiB gzip gate), mcp-stdio.mjs, setup-email-routing.mjs
 ├── src/
 │   ├── client/              # React 18 + Vite Admin UI

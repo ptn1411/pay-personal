@@ -1,3 +1,4 @@
+import { tagRequest } from './transaction-tags';
 import { debtRequest, linkedDebt } from './debts';
 import { finishTelegramQrSessions } from './telegram-transport';
 import { telegramRequest } from './telegram-api';
@@ -2012,6 +2013,15 @@ async function handleVisionVerifyReceipt(params: {
   }
 
   // Transactions
+  if (path === '/api/transaction-tags' || path.startsWith('/api/transaction-tags/') ||
+    path === '/api/transactions/bulk-tag' || /^\/api\/transactions\/\d+\/tags$/.test(path) ||
+    path === '/api/settings/report-exclude-apply') {
+    const [status, result] = await tagRequest(env.DB, {
+      method, path,
+      body: ['POST', 'PUT'].includes(method) ? await readJsonBody(request, 65536) : {},
+    });
+    return json(result, status);
+  }
   if (path === '/api/debts' || path.startsWith('/api/debts/')) {
     const [status, result] = await debtRequest(env.DB, {
       method, path, query: url.search,
@@ -2038,8 +2048,10 @@ async function handleVisionVerifyReceipt(params: {
       webhook_status: url.searchParams.get('webhook_status') || undefined,
       date_from: url.searchParams.get('date_from') || undefined,
       date_to: url.searchParams.get('date_to') || undefined,
+      tag_id: Number(url.searchParams.get('tag_id')) || undefined,
+      report_visibility: url.searchParams.get('report_visibility') || undefined,
     });
-    return json(result);
+    return json({ ...result, total_pages: Math.max(1, Math.ceil(result.total / result.limit)) });
   }
 
   if (method === 'GET' && path === '/api/transactions/export.csv') {
@@ -2051,6 +2063,8 @@ async function handleVisionVerifyReceipt(params: {
       webhook_status: url.searchParams.get('webhook_status') || undefined,
       date_from: url.searchParams.get('date_from') || undefined,
       date_to: url.searchParams.get('date_to') || undefined,
+      tag_id: Number(url.searchParams.get('tag_id')) || undefined,
+      report_visibility: url.searchParams.get('report_visibility') || undefined,
     });
     return new Response(csv, {
       status: 200,
