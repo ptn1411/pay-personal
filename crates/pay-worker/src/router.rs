@@ -70,6 +70,22 @@ impl AppState {
 pub fn build_router_inner() -> Router {
 
     Router::new()
+        .route(
+            "/api/telegram/webhook",
+            post(crate::routes::telegram::handle),
+        )
+        .route(
+            "/api/telegram/webhook-info",
+            get(crate::routes::telegram::handle),
+        )
+        .route(
+            "/api/telegram/setup-webhook",
+            post(crate::routes::telegram::handle),
+        )
+        .route(
+            "/api/telegram/remove-webhook",
+            post(crate::routes::telegram::handle),
+        )
         .route("/api/health", get(health_auth::get_health))
         .route("/api/auth/me", get(health_auth::get_auth_me))
         .route(

@@ -41,6 +41,7 @@ pub async fn handle_scheduled(_event: ScheduledEvent, env: Env, _ctx: ScheduleCo
         broadcast_realtime_payment_link(&app_env, link).await;
     }
 
+    let _ = crate::routes::telegram::invoke(&app_env.raw, &serde_json::json!({"sweepQr":true})).await;
     let _ = prune_expired_auth_artifacts(&db, now_ms()).await;
 
     sync_realtime_alarm_from_db(&app_env, &db).await;

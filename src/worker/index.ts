@@ -1,3 +1,5 @@
+import { finishTelegramQrSessions } from './telegram-transport';
+import { telegramRequest } from './telegram-api';
 import QRCode from 'qrcode';
 import { findBank, VIETQR_BANKS } from '../shared/banks';
 import { BANK_APP_DEEPLINKS } from '../shared/deeplinks';
@@ -866,6 +868,14 @@ async function handleApiRequest(
   const waitUntil = ctx ? (p: Promise<unknown>) => ctx.waitUntil(p) : undefined;
 
   // ─── Public Health & Auth Routes ─────────────────────────────────────────
+  if (method === 'POST' && path === '/api/telegram/webhook') {
+    const [status, result] = await telegramRequest(env, ctx, {
+      path, origin: url.origin, secret: request.headers.get('x-telegram-bot-api-secret-token') || '',
+      body: await readJsonBody(request, 65536),
+    });
+    return json(result, status);
+  }
+
   if (method === 'GET' && path === '/api/health') {
     const secrets = await resolveRuntimeSecrets(env.DB, env);
     return json({
@@ -2451,6 +2461,15 @@ async function handleVisionVerifyReceipt(params: {
     }
   }
 
+  if ((method === 'GET' && path === '/api/telegram/webhook-info') ||
+      (method === 'POST' && ['/api/telegram/setup-webhook', '/api/telegram/remove-webhook'].includes(path))) {
+    const [status, result] = await telegramRequest(env, ctx, {
+      path, origin: url.origin, secret: request.headers.get('x-telegram-bot-api-secret-token') || '',
+      body: method === 'GET' ? {} : await readJsonBody(request, 65536),
+    });
+    return json(result, status);
+  }
+
   // Settings
   if (path === '/api/settings') {
     if (method === 'GET') {
@@ -3822,6 +3841,7 @@ export default {
           await Promise.all(expired.map((link) => broadcastRealtimePaymentLink(env, link)));
         }
       }),
+      finishTelegramQrSessions(env.DB).catch(() => console.warn("[telegram] QR cleanup failed")),
       pruneExpiredAuthArtifacts(env.DB),
     ]).then(() => syncRealtimeAlarmFromDb(env));
     if (ctx?.waitUntil) ctx.waitUntil(work);

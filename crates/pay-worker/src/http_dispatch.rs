@@ -80,6 +80,27 @@ pub async fn send_telegram_message(
         );
     }
 
+    let mut chats = Vec::new();
+    for id in chat.split(|c: char| c.is_whitespace() || c == ',' || c == ';') {
+        if !id.is_empty() && !chats.contains(&id) {
+            chats.push(id);
+            if chats.len() > 10 {
+                return (false, Some("Tối đa 10 Chat ID".to_string()));
+            }
+        }
+    }
+    if chats.is_empty() {
+        return (false, Some("Thiếu Chat ID".to_string()));
+    }
+    let sends = chats.into_iter().map(|id| send_telegram_to_chat(token, id, html_text));
+    futures_util::future::join_all(sends)
+        .await
+        .into_iter()
+        .find(|(ok, _)| !ok)
+        .unwrap_or((true, None))
+}
+
+async fn send_telegram_to_chat(token: &str, chat: &str, html_text: &str) -> (bool, Option<String>) {
     let url = format!("https://api.telegram.org/bot{token}/sendMessage");
     let body_str = serde_json::json!({
         "chat_id": chat,
@@ -94,6 +115,7 @@ pub async fn send_telegram_message(
     let mut init = RequestInit::new();
     init.with_method(Method::Post);
     init.with_headers(headers);
+    init.with_redirect(RequestRedirect::Manual);
     init.with_body(Some(JsValue::from_str(&body_str)));
 
     let Ok(req) = Request::new_with_init(&url, &init) else {
@@ -217,6 +239,14 @@ pub async fn broadcast_realtime_transaction_update(env: &AppEnv, tx: &Transactio
 }
 
 pub async fn broadcast_realtime_payment_link(env: &AppEnv, link: &PaymentLinkRecord) {
+    if link.order_code.starts_with("PAYTG")
+        && matches!(
+            link.status,
+            pay_core::types::PaymentLinkStatus::Paid | pay_core::types::PaymentLinkStatus::Overpaid
+        )
+    {
+        let _ = crate::routes::telegram::invoke(&env.raw, &serde_json::json!({"sweepQr":true})).await;
+    }
     post_do_internal(env, "/_internal/broadcast-link", &BroadcastLinkBody { link }).await;
 }
 

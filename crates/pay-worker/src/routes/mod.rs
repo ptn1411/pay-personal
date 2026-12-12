@@ -2,6 +2,7 @@ pub mod ai_vision_catalog;
 pub mod health_auth;
 pub mod ingest;
 pub mod ledger_admin;
+pub mod telegram;
 pub mod mcp;
 pub mod oauth;
 pub mod open_api;

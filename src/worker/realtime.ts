@@ -1,3 +1,4 @@
+import { finishTelegramQrSessions } from './telegram-transport';
 import { DurableObject } from 'cloudflare:workers';
 import type {
   PaymentLinkRecord,
@@ -967,6 +968,9 @@ export async function broadcastRealtimePaymentLink(
   env: Env,
   link: PaymentLinkRecord,
 ): Promise<void> {
+  if (link.order_code.startsWith('PAYTG') && ['paid', 'overpaid'].includes(link.status)) {
+    await finishTelegramQrSessions(env.DB).catch(() => console.warn('[telegram] QR cleanup failed'));
+  }
   if (!env.REALTIME_HUB) return;
   try {
     const stub = env.REALTIME_HUB.getByName('default') as unknown as {

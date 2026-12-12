@@ -1,3 +1,4 @@
+import { parseTelegramChatIds } from './telegram-transport';
 import type {
   AppSettings,
   TransactionRecord,
@@ -747,12 +748,21 @@ export async function sendTelegramMessage(
   htmlText: string,
 ): Promise<{ ok: boolean; description?: string }> {
   const token = botToken.trim();
-  const chat = chatId.trim();
+  const chats = parseTelegramChatIds(chatId);
+  if (chats.length > 10) return { ok: false, description: 'Tối đa 10 Chat ID' };
+  const chat = chats[0];
   if (!token || !chat) return { ok: false, description: 'Thiếu Bot Token hoặc Chat ID' };
   if (!/^\d{5,20}:[A-Za-z0-9_-]{20,100}$/.test(token)) {
     return { ok: false, description: 'Telegram Bot Token không đúng định dạng' };
   }
+  const results = await Promise.all(chats.map(chat => sendTelegramToChat(token, chat, htmlText)
+    .catch(() => ({ ok: false, description: 'Không thể kết nối tới Telegram API' }))));
+  return results.find(result => !result.ok) || { ok: true };
+}
+
+async function sendTelegramToChat(token: string, chat: string, htmlText: string) {
   const resp = await fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
+    redirect: 'manual',
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({

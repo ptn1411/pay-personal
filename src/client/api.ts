@@ -506,6 +506,11 @@ export const api = {
       body: JSON.stringify({ url }),
     }),
 
+  telegramWebhook: (action: 'setup' | 'info' | 'remove', users: string) =>
+    requestJson<{ data: { active: boolean; users?: string[]; pending?: number } }>(
+      action === 'info' ? '/api/telegram/webhook-info' : `/api/telegram/${action}-webhook`,
+      action === 'info' ? {} : { method: 'POST', body: JSON.stringify({ allowed_users: users }) },
+    ),
   testTelegram: () =>
     requestJson<{ data: { ok: boolean; description?: string } }>('/api/settings/test-telegram', {
       method: 'POST',

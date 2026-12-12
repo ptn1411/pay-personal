@@ -1196,6 +1196,24 @@ export function SettingsView({
     }
   };
 
+  const [telegramUsers, setTelegramUsers] = useState('');
+  const [botStatus, setBotStatus] = useState('');
+  const manageBot = async (action: 'setup' | 'info' | 'remove') => {
+    setTestingTele(true);
+    setBotStatus('');
+    try {
+      const { data } = await api.telegramWebhook(action, telegramUsers);
+      if (data.users) setTelegramUsers(data.users.join(', '));
+      setBotStatus(data.active
+        ? `Bot đang hoạt động. Gửi /menu trong Telegram.${data.pending == null ? '' : ` Còn ${data.pending} tin chờ.`}`
+        : 'Webhook chưa hoạt động tại địa chỉ này.');
+    } catch (error) {
+      notify(error instanceof Error ? error.message : 'Lỗi kết nối Telegram', 'error');
+    } finally {
+      setTestingTele(false);
+    }
+  };
+
   const handleTestTelegram = async () => {
     setTestingTele(true);
     try {
@@ -2928,10 +2946,10 @@ export function SettingsView({
                   </div>
 
                   <label className="field">
-                    <span className="field-label">Chat ID người nhận (hoặc ID nhóm có dấu trừ -)</span>
+                    <span className="field-label">Chat ID nhận tin (tối đa 10, cách nhau bằng dấu phẩy)</span>
                     <input
                       className="input mono"
-                      placeholder="VD: 987654321 hoặc -100123456789"
+                      placeholder="VD: 987654321, -100123456789"
                       value={teleChatId}
                       onChange={(e) => setTeleChatId(e.target.value)}
                     />
@@ -2948,6 +2966,31 @@ export function SettingsView({
                     <Send size={13} aria-hidden="true" />
                     <span>{testingTele ? 'Đang gửi thử...' : 'Lưu & Gửi tin nhắn thử vào Telegram'}</span>
                   </button>
+                </div>
+                <div className="field">
+                  <strong>Điều khiển qua Telegram Bot</strong>
+                  <p className="muted">
+                    Lưu Bot Token và Chat ID trước khi kết nối. Gửi /ghinhanh 50k ăn trưa để ghi chi,
+                    /homnay hoặc /thang để xem báo cáo PNG. Nội dung trả lời hiển thị cho cả nhóm.
+                  </p>
+                  <label className="field-label" htmlFor="telegram-users">User ID được phép ra lệnh trong nhóm</label>
+                  <input id="telegram-users" className="input mono" value={telegramUsers}
+                    placeholder="123456789, 987654321" onChange={e => setTelegramUsers(e.target.value)} />
+                  <small className="muted">
+                    Chat riêng chỉ cho phép chính chủ. Với nhóm, nhập ít nhất một ID. Chọn Kiểm tra để tải danh sách đã lưu.
+                    Kết nối sẽ thay webhook và danh sách quyền hiện tại của bot.
+                  </small>
+                  <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
+                    <button type="button" className="btn btn-sm" disabled={testingTele || !settings?.telegram_enabled ||
+                      !settings.telegram_bot_token || !settings.telegram_chat_id || !teleEnabled ||
+                      teleToken.trim() !== settings.telegram_bot_token || teleChatId.trim() !== settings.telegram_chat_id}
+                      onClick={() => void manageBot('setup')}>Kết nối webhook</button>
+                    <button type="button" className="btn btn-sm" disabled={testingTele || !settings?.telegram_bot_token}
+                      onClick={() => void manageBot('info')}>Kiểm tra</button>
+                    <button type="button" className="btn btn-sm" disabled={testingTele || !settings?.telegram_bot_token}
+                      onClick={() => void manageBot('remove')}>Ngắt webhook</button>
+                  </div>
+                  {botStatus && <small role="status">{botStatus}</small>}
                 </div>
               </div>
             </section>

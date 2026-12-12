@@ -1,5 +1,5 @@
 import PostalMime from 'postal-mime';
-import { buildStoredMailPayload } from '../shared/mail';
+import { buildStoredMailPayload, parseStoredMail } from '../shared/mail';
 import type {
   AiTestMode,
   AppSettings,
@@ -38,6 +38,7 @@ import {
   readBankAccounts,
   getSettings,
   getTransactionDetail,
+  getInboundEvent,
   getUniversalParserConfig,
   mapTransactionRow,
   reconcilePaymentLinkForTransaction,
@@ -290,6 +291,7 @@ async function commitParsedTransaction(params: {
   db: D1Database;
   env: Env;
   channel: InboundChannel | string;
+  claimedEventId?: number;
   externalEventId: string;
   sender: string;
   recipient?: string | null;
@@ -352,7 +354,7 @@ async function commitParsedTransaction(params: {
       };
     }
     if (
-      existingEvent.status === 'pending' ||
+      (existingEvent.status === 'pending' && existingEvent.id !== params.claimedEventId) ||
       existingEvent.status === 'duplicate' ||
       existingEvent.status === 'skipped'
     ) {
@@ -1966,5 +1968,154 @@ export async function ingestUniversalPayload(params: {
     ...outcome,
     universal: evalRes.engine,
     stages: evalRes.stages,
+  };
+}
+
+export async function reparseInboundEventWithAi(params: {
+  db: D1Database;
+  env: Env;
+  eventId: number;
+  waitUntil?: (promise: Promise<unknown>) => void;
+}): Promise<{
+  ok: boolean;
+  status: 'processed' | 'skipped' | 'duplicate' | 'already_linked';
+  message: string;
+  used_ai: boolean;
+  transaction?: TransactionRecord | null;
+  parsed?: ParsedTransactionResult;
+}> {
+  const { db, env, eventId, waitUntil } = params;
+  await ensureSchema(db);
+  const row = await getInboundEvent(db, eventId);
+  if (!row) {
+    throw new Error('Không tìm thấy tin đến');
+  }
+  if (row.transaction_id) {
+    const tx = await getTransactionDetail(db, row.transaction_id);
+    return {
+      ok: true,
+      status: 'already_linked',
+      message: `Tin này đã gắn với giao dịch #${row.transaction_id}`,
+      used_ai: false,
+      transaction: tx,
+    };
+  }
+
+  if (row.status !== 'skipped') throw new Error('Chỉ phân tích lại tin bị bỏ qua');
+  const settings = await getSettings(db, env);
+  const effectivePrefixes = await resolveMergedOrderPrefixes(db, settings);
+  const sender = row.sender || '';
+  const subject = row.subject || '';
+  let text = row.preview || '';
+
+  if (row.channel === 'email') {
+    const mail = parseStoredMail(row.payload_json);
+    if (mail?.text?.trim()) {
+      text = mail.text;
+    }
+  } else if (row.payload_json) {
+    try {
+      const parsedJson = JSON.parse(row.payload_json) as Record<string, unknown>;
+      const unwrapped = unwrapNestedNotificationJson(parsedJson);
+      text = String(
+        unwrapped.message ||
+          unwrapped.text ||
+          unwrapped.body ||
+          unwrapped.content ||
+          unwrapped.description ||
+          row.payload_json,
+      );
+    } catch {
+      const macro = parseMacroDroidTextEnvelope(row.payload_json);
+      if (macro) {
+        text = String(macro.message || macro.text || row.payload_json);
+      } else {
+        text = row.payload_json;
+      }
+    }
+  }
+
+  const regexParsed = parseBankNotification({
+    sender,
+    subject,
+    text,
+    customPrefixes: effectivePrefixes,
+  });
+
+  let finalParsed = regexParsed;
+  let usedAi = false;
+  let aiReason: string | undefined;
+  let aiError: string | undefined;
+  const aiAvailable = settings.ai_fallback_enabled && isAiRuntimeAvailable(env, settings);
+
+  if (aiAvailable && (!regexParsed.is_transaction || shouldInvokeAiFallback(regexParsed, subject, text))) {
+    const aiOut = await classifyWithWorkersAi({
+      waitUntil,
+      ai: env.AI,
+      model: settings.ai_model,
+      settings,
+      allowLocal: env.ALLOW_LOCAL_WEBHOOKS === 'true',
+      sender,
+      subject,
+      text,
+      customPrefixes: effectivePrefixes,
+      fallback: regexParsed,
+    });
+    finalParsed = aiOut.result;
+    usedAi = aiOut.usedAi;
+    aiReason = aiOut.aiReason;
+    aiError = aiOut.aiError;
+  }
+
+  if (!finalParsed.is_transaction || finalParsed.amount <= 0) {
+    const msg = aiReason
+      ? `AI xác nhận không phải giao dịch: ${aiReason}`
+      : aiError
+        ? `Không nhận diện được giao dịch (AI lỗi: ${aiError})`
+        : !aiAvailable
+          ? 'Không nhận diện được bằng regex và AI chưa được kích hoạt trên Worker'
+          : 'Không nhận diện được biến động số dư hợp lệ từ nội dung tin này';
+    await db
+      .prepare("UPDATE inbound_events SET status = 'skipped', error_message = ?, processed_at = ? WHERE id = ? AND transaction_id IS NULL AND status = 'skipped'")
+      .bind(msg, new Date().toISOString(), eventId)
+      .run();
+    return {
+      ok: false,
+      status: 'skipped',
+      message: msg,
+      used_ai: usedAi,
+      parsed: finalParsed,
+    };
+  }
+
+  const claim = await db
+    .prepare("UPDATE inbound_events SET status = 'pending', error_message = NULL WHERE id = ? AND transaction_id IS NULL AND status = 'skipped'")
+    .bind(eventId)
+    .run();
+
+  if (!claim.meta.changes) throw new Error('Tin đến đã được xử lý');
+  const outcome = await commitParsedTransaction({
+    db,
+    env,
+    claimedEventId: eventId,
+    channel: row.channel,
+    externalEventId: row.external_event_id,
+    sender,
+    recipient: row.recipient,
+    subject: row.subject,
+    preview: row.preview || text.slice(0, 300),
+    rawData: row.payload_json || text,
+    parsed: finalParsed,
+    settings,
+    waitUntil,
+  });
+
+  return {
+    ok: outcome.status === 'processed',
+    status: outcome.status === 'duplicate' ? 'duplicate' : outcome.status === 'processed' ? 'processed' : 'skipped',
+    message: outcome.message,
+    used_ai: usedAi,
+    transaction: outcome.transaction || null,
+    parsed: finalParsed,
   };
 }

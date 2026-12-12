@@ -85,7 +85,7 @@ const cases = [
   ['delete_bank_account', { id: 2 }],
 ];
 
-async function runtime(rust, outboundUrls, alerts = []) {
+async function runtime(rust, outboundUrls, alerts = [], telegram) {
   const modules = [];
   const wrapper = `
     import impl from './worker.js';
@@ -95,7 +95,7 @@ async function runtime(rust, outboundUrls, alerts = []) {
       constructor(...args) { super(...(args.length ? args : ['2026-12-12T05:00:00.000Z'])); }
       static now() { return RealDate.parse('2026-12-12T05:00:00.000Z') + offset; }
     };
-    export default { fetch(request, env, ctx) {
+    export default { async fetch(request, env, ctx) {
       offset = Number(request.headers.get('x-fixture-offset') || 0);
       const bindings = { ...env, AI: { run: async (model, input) => {
         const prompt = input.messages.at(-1).content;
@@ -103,14 +103,24 @@ async function runtime(rust, outboundUrls, alerts = []) {
         const payload = amount ? { is_transaction: true, transaction_type: 'credit', amount } : ${JSON.stringify(receipt)};
         return { response: JSON.stringify(payload) };
       } } };
+      if (new URL(request.url).pathname === '/fixture-cron') {
+        const event = { cron: '*/5 * * * *', scheduledTime: Date.now() };
+        await ${rust ? 'new impl(ctx, bindings).scheduled(event)' : 'impl.scheduled(event, bindings, ctx)'};
+        return new Response('ok');
+      }
       return ${rust ? 'new impl(ctx, bindings).fetch(request)' : 'impl.fetch(request, bindings, ctx)'};
     }};
   `;
   modules.push({ type: 'ESModule', path: 'entry.js', contents: wrapper });
   if (rust) {
     const dir = join(rustRoot, 'crates/pay-worker/build');
+    const entry = await build({
+      entryPoints: [join(rustRoot, 'src/worker/rust-entry.js')],
+      platform: 'browser', format: 'esm', target: 'esnext', bundle: true, write: false,
+      external: ['cloudflare:*', 'node:*', '*.wasm'],
+    });
     modules.push(
-      { type: 'ESModule', path: 'worker.js', contents: await readFile(join(dir, 'index.js'), 'utf8') },
+      { type: 'ESModule', path: 'worker.js', contents: entry.outputFiles[0].text },
       { type: 'CompiledWasm', path: 'index_bg.wasm', contents: await readFile(join(dir, 'index_bg.wasm')) },
     );
   } else {
@@ -140,6 +150,20 @@ async function runtime(rust, outboundUrls, alerts = []) {
       outboundService: async (request) => {
         outboundUrls.push(request.url);
         if (request.url.startsWith('https://api.telegram.org/')) {
+          if (telegram.enabled) {
+            const method = request.url.split('/').at(-1);
+            if (method === 'sendPhoto' || method === 'sendDocument') {
+              const form = await request.formData();
+              const file = form.get(method === 'sendPhoto' ? 'photo' : 'document');
+              telegram.calls.push({ method, caption: form.get('caption'), file: Buffer.from(await file.arrayBuffer()) });
+              if (telegram.failPhoto) return Response.json({ ok: false }, { status: 400 });
+            } else {
+              const body = await request.json();
+              if (method === 'setWebhook') telegram.secret = body.secret_token;
+              telegram.calls.push({ method, ...body });
+            }
+            return Response.json({ ok: true, result: { message_id: telegram.calls.length, username: 'fixture_bot', url: 'https://parity.test/api/telegram/webhook' } });
+          }
           alerts.push(await request.json());
           return Response.json({ ok: false }, { status: 503 });
         }
@@ -236,7 +260,7 @@ async function checkAdminFeatures(mf, db, rpc, alerts) {
   const accounts = (await api(path)).data;
   assert.equal((await api('settings')).data.ai_fallback_telegram_notify, false);
   await api('settings', 'PUT', {
-    telegram_enabled: true, telegram_bot_token: '123456:testsecret_abcdefghijklmnop', telegram_chat_id: '-1234567',
+    telegram_enabled: true, telegram_bot_token: '123456:testsecret_abcdefghijklmnop', telegram_chat_id: '-1234567, 42, -1234567',
     ai_provider: 'openai_compatible', ai_custom_base_url: 'https://ai.example.com/v1',
     ai_custom_api_key: 'secret-key-1234', ai_custom_text_model: 'custom<model>', ai_workers_fallback: true,
   });
@@ -265,10 +289,123 @@ async function checkAdminFeatures(mf, db, rpc, alerts) {
   return { accounts, alerts };
 }
 
+async function checkBot(mf, db, tg) {
+  tg.enabled = true;
+  const origin = 'https://parity.test';
+  let cookie = '';
+  async function request(path, body, status = 200, secret = '') {
+    const res = await mf.dispatchFetch(origin + '/api/' + path, {
+      method: body ? 'POST' : 'GET',
+      headers: { origin, cookie, 'content-type': 'application/json', 'x-telegram-bot-api-secret-token': secret },
+      body: JSON.stringify(body),
+    });
+    const result = await res.text();
+    await res.waitUntil?.();
+    assert.equal(res.status, status, path + ' ' + result.slice(0, 250));
+    if (path === 'auth/login') cookie = res.headers.get('set-cookie').split(';')[0];
+    return JSON.parse(result);
+  }
+  await request('telegram/setup-webhook', {}, 401);
+  await request('auth/login', { password: 'fixture-admin' });
+  await request('telegram/setup-webhook', {}, 400);
+  const setup = await request('telegram/setup-webhook', { allowed_users: '42,43' });
+  assert.equal(setup.data.active, true);
+  assert.match(tg.secret, /^[a-f0-9]{64}$/);
+  assert.equal(JSON.stringify(await request('settings')).includes(tg.secret), false);
+  assert.equal((await request('telegram/webhook-info')).data.active, true);
+  const webhook = 'telegram/webhook';
+  const update = (id, text, user = 42, chat = -1234567) => {
+    const from = { id: user };
+    const message = { chat: { id: chat, type: chat > 0 ? 'private' : 'supergroup' }, text, from };
+    return text.startsWith('callback:') ? { update_id: id, callback_query: { message, from, id: 'cb'+id, data: text.slice(9) } }
+      : { update_id: id, message };
+  };
+  const send = async (...args) => {
+    await request(webhook, update(...args), 200, tg.secret);
+    return tg.calls.at(-1);
+  };
+  const firstAlert = tg.calls.length;
+  await request('settings/test-telegram', {});
+  assert.deepEqual(tg.calls.slice(firstAlert).map(c => c.chat_id).sort(), ['-1234567', '42']);
+  const n = tg.calls.length;
+  await request(webhook, update(1, '/menu'), 403, 'wrong');
+  await send(2, '/thang', 44);
+  await send(3, '/menu', 42, -9876);
+  await send(4, 'callback:rptchart:today:bar', 44);
+  await send(5, '/menu@otherbot');
+  assert.equal(tg.calls.length, n);
+  const before = await db.prepare('SELECT count(*) AS n FROM transactions').first('n');
+  const saved = await send(6, '/ghinhanh@fixture_bot +1,5tr nhận lương Quỹ chung');
+  assert.match(saved.text, /Đã ghi/);
+  await send(6, '/ghinhanh +1,5tr nhận lương Quỹ chung');
+  const tx = await db.prepare('SELECT * FROM transactions ORDER BY id DESC LIMIT 1').first();
+  assert.equal(tx.amount, 1500000);
+  assert.equal(tx.account_number, account);
+  assert.equal(tx.transaction_type, 'credit');
+  assert.equal(await db.prepare('SELECT count(*) AS n FROM transactions').first('n'), before + 1);
+  await send(7, 'callback:quick:0');
+  const calls = tg.calls.length;
+  await send(8, '185k không phải của tôi', 43);
+  assert.equal(tg.calls.length, calls);
+  assert.match((await send(9, '185k ăn tối hôm qua lúc 8h tối')).text, /Đã ghi/);
+  assert.equal(await db.prepare('SELECT transaction_date FROM transactions ORDER BY id DESC LIMIT 1').first('transaction_date'), '2026-12-11T13:00:00.000Z');
+  assert.match((await send(10, '/sua ' + tx.id + ' 500k | Lương')).text, /Đã sửa/);
+  assert.match((await send(11, '/gd ' + tx.id)).text, /500\.000/);
+  assert.match((await send(12, '/tim Lương')).text, /Lương/);
+  const charts = [];
+  for (const command of ['/homnay', '/thang', 'callback:rptchart:7d:pie_bank']) {
+    const photo = await send(20 + charts.length, command);
+    assert.equal(photo.method, 'sendPhoto', photo.text);
+    const { width, height, data } = pngjs.PNG.sync.read(photo.file);
+    assert.deepEqual([width, height], [640, 360]);
+    charts.push({ caption: photo.caption, digest: createHash('sha256').update(data).digest('hex') });
+  }
+  assert.equal(new Set(charts.map(c => c.digest)).size, 3);
+  tg.failPhoto = true;
+  assert.equal((await send(25, '/homnay')).text, charts[0].caption);
+  tg.failPhoto = false;
+  assert.equal((await send(26, '/xuat all')).method, 'sendDocument');
+  await db.prepare('UPDATE bank_accounts SET is_default = (id = 1)').run();
+  const qr = await send(27, '/qr 125k Test');
+  assert.equal(qr.method, 'sendPhoto', qr.text);
+  assert.match(summarizeQr('data:image/png;base64,' + qr.file.toString('base64')).payload, /125000/);
+  const qrId = await db.prepare('SELECT link_id FROM telegram_qr_sessions').first('link_id');
+  assert.ok(qrId);
+  assert.match((await send(28, 'callback:qr:cancel:' + qrId)).text, /Đã hủy/);
+  assert.equal(await db.prepare('SELECT status FROM payment_links WHERE id=?').bind(qrId).first('status'), 'cancelled');
+  assert.equal(await db.prepare('SELECT count(*) AS n FROM telegram_qr_sessions').first('n'), 0);
+  await send(29, '/qr 150k Test paid');
+  await send(30, '/qr 180k Test expired');
+  await db.prepare("UPDATE payment_links SET status='paid', paid_amount=expected_amount WHERE title='Test paid'").run();
+  await db.prepare("UPDATE telegram_qr_sessions SET expires_at='2026-12-11T00:00:00Z'").run();
+  const cron = await mf.dispatchFetch(origin + '/fixture-cron');
+  assert.equal(cron.status, 200, await cron.text());
+  await cron.waitUntil?.();
+  assert.equal(await db.prepare('SELECT count(*) AS n FROM telegram_qr_sessions').first('n'), 0);
+  assert.ok(tg.calls.some(c => c.text?.includes('Đã nhận thanh toán')));
+  assert.ok(tg.calls.some(c => c.text?.includes('Hết thời gian chờ')));
+  assert.match((await send(31, '50k bữa trưa', 42, 42)).text, /Đã ghi/);
+  const event = await db.prepare(`INSERT INTO inbound_events
+    (channel,external_event_id,status,sender,preview,received_at) VALUES
+    ('webhook','telegram-fixture','skipped','VCB',?,'2026-12-12T05:00:00Z')`)
+    .bind('VCB: So du TK 0071001234567 +250,000VND. ND: Mua banh sinh nhat cake ORD5566').run();
+  const eventId = event.meta.last_row_id;
+  const reparse = 'callback:reparse:' + eventId;
+  assert.match((await send(32, reparse)).text, /250\.000/);
+  const linked = await db.prepare('SELECT transaction_id FROM inbound_events WHERE id=?').bind(eventId).first('transaction_id');
+  assert.ok(linked);
+  await send(33, reparse);
+  assert.equal(await db.prepare('SELECT transaction_id FROM inbound_events WHERE id=?').bind(eventId).first('transaction_id'), linked);
+  await request('telegram/remove-webhook', {});
+  await request(webhook, update(30, '/menu'), 403, tg.secret);
+  return charts;
+}
+
 async function run(rust) {
   const outboundUrls = [];
   const alerts = [];
-  const mf = await runtime(rust, outboundUrls, alerts);
+  const telegram = { enabled: false, calls: [] };
+  const mf = await runtime(rust, outboundUrls, alerts, telegram);
   try {
     const db = await mf.getD1Database('DB');
     const migrations = join(rust ? rustRoot : mainRoot, 'migrations');
@@ -351,6 +488,7 @@ async function run(rust) {
     ]) {
       state[table] = (await db.prepare(`SELECT * FROM ${table} ORDER BY 1`).all()).results;
     }
+    outputs.push({ name: 'Telegram Bot & PNG', data: await checkBot(mf, db, telegram) });
     return { outputs, state };
   } finally {
     await mf.dispose();
@@ -401,6 +539,7 @@ function comparable({ outputs, state }) {
 }
 
 const [main, rust] = await Promise.all([run(false), run(true)]);
+console.log('Matched Telegram commands, authorization, QR lifecycle and three decoded PNG reports.');
 console.log('Both workers parsed 500k and 1,5tr and rejected a 307 without following it.');
 
 const expected = comparable(main);
