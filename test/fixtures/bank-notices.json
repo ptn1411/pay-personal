@@ -1,0 +1,128 @@
+[
+  {
+    "sender": "SHB SAHA",
+    "text": "⚡ Flash sale thứ Sáu, săn vé máy bay giá mê ly Giảm đến 1.000.000 đồng/đơn",
+    "expected": {
+      "is_transaction": false
+    }
+  },
+  {
+    "sender": "MB Bank",
+    "text": "🔑 Mở khóa vận mệnh với Thần số học! Ngày sinh, tên gọi của bạn ẩn chứa điều gì? Xem ngay báo cáo Thần số học",
+    "expected": {
+      "is_transaction": false
+    }
+  },
+  {
+    "sender": "MB Bank",
+    "text": "⭐ Vào App, nhận quà khi chuyển khoản từ 100.000 VNĐ để nhận tới 50K điểm Starpoint. 👉 Chuyển khoản ngay",
+    "expected": {
+      "is_transaction": false
+    }
+  },
+  {
+    "sender": "SHB SAHA",
+    "text": "SHB THÔNG BÁO NÂNG CẤP HỆ THỐNG! Quý khách vui lòng đọc kỹ thông tin để không bị gián đoạn giao dịch!",
+    "expected": {
+      "is_transaction": false
+    }
+  },
+  {
+    "sender": "MB Bank",
+    "text": "TK 0912345678|GD: +100,000VND 10/12/26 08:40|SD: 5,100,000VND|ND: DH1024 nhan qua flash sale",
+    "expected": {
+      "is_transaction": true,
+      "amount": 100000,
+      "order_id": "DH1024",
+      "transaction_type": "credit"
+    }
+  },
+  {
+    "sender": "HSBC",
+    "text": "Mã OTP 123456 cho giao dịch VND1234000",
+    "expected": {
+      "is_transaction": false
+    }
+  },
+  {
+    "sender": "HSBC",
+    "text": "Giao dịch VND1234000 tại LOTTE bị từ chối",
+    "expected": {
+      "is_transaction": false
+    }
+  },
+  {
+    "sender": "HSBC Vietnam",
+    "subject": "Giao dịch thẻ tín dụng",
+    "text": "Thẻ tín dụng X9999 đã thực hiện giao dịch VND1,234,000 tại Demo Merchant  Ha ngày 01/01/2026. Dư nợ hiện tại trên thẻ là VND5,000,000 và hạn mức khả dụng là VND45,000,000",
+    "expected": {
+      "bank_code": "HSBC",
+      "is_transaction": true,
+      "amount": 1234000,
+      "transaction_type": "debit",
+      "account_number": "X9999",
+      "description": "Demo Merchant",
+      "transaction_date": "2026-01-01T00:00:00+07:00",
+      "order_id": null
+    }
+  },
+  {
+    "sender": "HSBC Vietnam",
+    "subject": "Giao dịch thẻ tín dụng",
+    "text": "Thẻ tín dụng X9999 đã thực hiện giao dịch VND250,000 tại Sample Shop     HA ngày 02/01/2026. Dư nợ hiện tại trên thẻ là VND5,250,000 và hạn mức khả dụng là VND44,750,000",
+    "expected": {
+      "bank_code": "HSBC",
+      "is_transaction": true,
+      "amount": 250000,
+      "transaction_type": "debit",
+      "account_number": "X9999",
+      "description": "Sample Shop",
+      "transaction_date": "2026-01-02T00:00:00+07:00",
+      "order_id": null
+    }
+  },
+  {
+    "sender": "HSBC Vietnam",
+    "subject": "Giao dịch thẻ tín dụng",
+    "text": "Thẻ tín dụng XXXX6789 của Quý khách đã thực hiện giao dịch VND1,234,000 tại LOTTE ngày 06/12/2026.",
+    "expected": {
+      "bank_code": "HSBC",
+      "is_transaction": true,
+      "amount": 1234000,
+      "transaction_type": "debit",
+      "account_number": "XXXX6789",
+      "description": "LOTTE",
+      "transaction_date": "2026-12-06T00:00:00+07:00",
+      "order_id": null
+    }
+  },
+  {
+    "sender": "HSBC Vietnam",
+    "subject": "Giao dịch thẻ tín dụng",
+    "text": "The 4123****9876 da thanh toan VND 120000 tai SHOP ngay 31-02-2026 |ND: DH1024",
+    "expected": {
+      "bank_code": "HSBC",
+      "is_transaction": true,
+      "amount": 120000,
+      "transaction_type": "debit",
+      "account_number": "4123****9876",
+      "description": "DH1024",
+      "transaction_date": null,
+      "order_id": "DH1024"
+    }
+  },
+  {
+    "sender": "HSBC",
+    "text": "Thẻ XXXX1234 giao dịch VND200,000 đang chờ xác nhận",
+    "expected": {
+      "is_transaction": false
+    }
+  },
+  {
+    "sender": "HSBC",
+    "text": "OTP: 123456 cho giao dịch VND200,000 thẻ XXXX1234",
+    "expected": {
+      "is_transaction": false
+    }
+  }
+]

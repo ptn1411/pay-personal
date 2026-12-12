@@ -46,7 +46,7 @@ pub fn is_bank_ref(s: &str) -> bool {
     static RE: OnceLock<Regex> = OnceLock::new();
     let re = RE.get_or_init(|| {
         Regex::new(
-            r"(?i)^(?:ft[0-9a-z]{6,}|zp\d{8,}|o5[0-9a-z]{6,}|mbvcb\b.*|ibft\w*|napas\w*|trace\d+|vqrq[0-9a-z]+|\d{4}[0-9a-z]*bftvg[0-9a-z]+)$",
+            r"(?i)^(?:(?:[0-9]{0,8}[X*]{1,16}[0-9]{3,6}|[X*]{2,16}[-_ ]?[0-9]{2,12})|ft[0-9a-z]{6,}|zp\d{8,}|o5[0-9a-z]{6,}|mbvcb\b.*|ibft\w*|napas\w*|trace\d+|vqrq[0-9a-z]+|\d{4}[0-9a-z]*bftvg[0-9a-z]+)$",
         )
         .unwrap()
     });
@@ -413,7 +413,22 @@ pub fn parse_vn_date_time_to_iso(val: Option<&str>) -> Option<String> {
         ));
     }
 
-    None
+    // Date-only card notices use midnight in Vietnam. Ignore dates in transfer notes.
+    static NOTE_RE: OnceLock<Regex> = OnceLock::new();
+    static DATE_ONLY_RE: OnceLock<Regex> = OnceLock::new();
+    let header = NOTE_RE
+        .get_or_init(|| Regex::new(r"(?i)(?:\bND|N[oộ]i dung|M[oô] t[aả])\s*:").unwrap())
+        .split(val)
+        .next()?;
+    let caps = DATE_ONLY_RE
+        .get_or_init(|| Regex::new(r"\b([0-9]{1,2})[/-]([0-9]{1,2})[/-](20[0-9]{2})\b").unwrap())
+        .captures(header)?;
+    let date = chrono::NaiveDate::from_ymd_opt(
+        caps[3].parse().ok()?,
+        caps[2].parse().ok()?,
+        caps[1].parse().ok()?,
+    )?;
+    Some(format!("{date}T00:00:00+07:00"))
 }
 
 fn replace_agribank_prefix(input: &str, replacement: &str) -> String {
@@ -674,8 +689,13 @@ pub fn extract_order_id(
     static PURE_DIGITS_RE: OnceLock<Regex> = OnceLock::new();
     let pure_digits = PURE_DIGITS_RE.get_or_init(|| Regex::new(r"^\d{5,30}$").unwrap());
 
+    static SKIP_BANK_TOKENS_RE: OnceLock<Regex> = OnceLock::new();
+    let skip_re = SKIP_BANK_TOKENS_RE.get_or_init(|| {
+        Regex::new(r"(?i)^(?:VND|VNĐ|USD|EUR|JPY|GBP|SGD|AUD|CAD|CHF|CNY|KRW|THB|ACB|VCB|TCB|TPB|VPB|BIDV|TIMO|CAKE|MBB|CTG|STB|VIB|MSB|HDB|HSBC)[0-9]*$")
+            .unwrap()
+    });
     if let Some(hint) = parser_hint.map(str::trim).filter(|s| !s.is_empty()) {
-        if !is_bank_ref(hint) && !pure_digits.is_match(hint) {
+        if !is_bank_ref(hint) && !skip_re.is_match(hint) && !pure_digits.is_match(hint) {
             return Some(hint.to_string());
         }
     }
@@ -735,13 +755,8 @@ pub fn extract_order_id(
 
     // 3. Alphanumeric merchant order token starting with 2-8 letters and containing digits
     static GENERIC_TOKEN_RE: OnceLock<Regex> = OnceLock::new();
-    static SKIP_BANK_TOKENS_RE: OnceLock<Regex> = OnceLock::new();
     let tok_re = GENERIC_TOKEN_RE
         .get_or_init(|| Regex::new(r"\b([A-Za-z]{2,8}[-_]?(?:[0-9]{2,12}|[0-9][A-Za-z0-9]{2,20}))\b").unwrap());
-    let skip_re = SKIP_BANK_TOKENS_RE.get_or_init(|| {
-        Regex::new(r"(?i)^(?:VND|USD|ACB|VCB|TCB|TPB|VPB|BIDV|TIMO|CAKE|MBB|CTG|STB|VIB|MSB|HDB)$")
-            .unwrap()
-    });
     for caps in tok_re.captures_iter(&cleaned) {
         let candidate = &caps[1];
         let ends_with_3d = candidate.len() >= 3 && candidate[candidate.len() - 3..].eq_ignore_ascii_case("-3d");
@@ -837,7 +852,7 @@ pub fn is_explicit_non_transaction_notice(subject: &str, text: &str) -> bool {
 
     let non_tx_re = NON_TX_RE.get_or_init(|| {
         Regex::new(
-            r"(?i)uu dai|khuyen mai|mo the|hoan tien len den|khong phai giao dich|(?:duoc\s+)?hoan(?:\s+tien)?\s+\d{1,3}\s*%|(?:hoan(?:\s+tien)?|giam(?:\s+gia)?|thuong|tang)\s+(?:toi\s+da|len\s+den)\b|(?:-\s*)?\b(?:toi\s+da|len\s+den)\s+[0-9]{1,3}(?:[.,][0-9]{3})*\s*(?:d|vnd)\b|[0-9]{1,3}(?:[.,][0-9]{3})+\s*(?:d|vnd)\s*/\s*(?:thang|tuan|ngay|nam|ky|luot|hoa\s+don|don)\b|\b(?:kham\s+pha|dang\s+ky|tham\s+gia|mo|san|trai\s+nghiem)\s+ngay\b|\b(?:xem\s+)?chi\s+tiet\s+tai\b|\b(?:xai|chi\s+tieu|dung|quet)\s+the\b[^.\n]{0,80}\b(?:de\s+duoc\s+hoan|nhan\s+hoan|moi\s+ngay)\b|\bcho\s+(?:hoa\s+don|don(?:\s+hang)?)\s+tu\s+[0-9]{1,3}(?:[.,][0-9]{3})*\s*(?:d|vnd)\b|tang ban|nhan ngay|giam ngay|\bvoucher\b|the qua|ma giam gia|co hoi trung|han muc vay|vay nhanh|mo vi tra sau|den (?:ky|han) thanh toan|(?:sap|qua) (?:den )?han(?: thanh toan)?|han thanh toan|chua thanh toan|(?:cham|nhan|bam|click) de thanh toan|thanh toan ngay|dong tien ngay|vui long thanh toan|hay thanh toan|nhac (?:nho )?(?:thanh toan|dong tien|tra no|lich thanh toan|ban tra)|(?:yeu cau|de nghi) (?:chuyen tien|thanh toan)|thong bao (?:hoa don|cuoc|tien (?:dien|nuoc|mang|internet))|hoa don\b[^.\n]{0,80}\b(?:thang nay|ky nay|da co|can thanh toan|phai thanh toan|cua ban la)|so tien (?:can|phai) thanh toan|ky sao ke|sao ke the|du no (?:cuoi ky|toi thieu|the)|thanh toan toi thieu|(?:giao dich|thanh toan|chuyen tien|chuyen khoan) (?:that bai|khong thanh cong|bi huy|bi tu choi)|khong du so du|so du khong du",
+            r"(?i)uu dai|khuyen mai|mo the|hoan tien len den|khong phai giao dich|flash\s+sale|san\s+ve|than\s+so\s+hoc|mo\s+khoa\s+van\s+menh|(?:duoc\s+)?hoan(?:\s+tien)?\s+\d{1,3}\s*%|(?:hoan(?:\s+tien)?|giam(?:\s+gia)?|thuong|tang|nhan)\s+(?:toi\s+da|len\s+den|toi|den)\b|(?:-\s*)?\b(?:toi\s+da|len\s+den|giam\s+den)\s+[0-9]{1,3}(?:[.,][0-9]{3})*\s*(?:dong|d|vnd)\b|[0-9]{1,3}(?:[.,][0-9]{3})+\s*(?:dong|d|vnd)\s*\/\s*(?:thang|tuan|ngay|nam|ky|luot|hoa\s+don|don)\b|\b(?:kham\s+pha|dang\s+ky|tham\s+gia|mo|san|trai\s+nghiem|xem|chuyen\s+khoan)\s+ngay\b|\b(?:xem\s+)?chi\s+tiet\s+tai\b|\b(?:xai|chi\s+tieu|dung|quet)\s+the\b[^.\n]{0,80}\b(?:de\s+duoc\s+hoan|nhan\s+hoan|moi\s+ngay)\b|\bcho\s+(?:hoa\s+don|don(?:\s+hang)?)\s+tu\s+[0-9]{1,3}(?:[.,][0-9]{3})*\s*(?:dong|d|vnd)\b|tang ban|nhan ngay|giam ngay|nhan qua (?:khi|ngay|tu)|vao app (?:de|nhan)|starpoint|tich diem|doi qua|\bvoucher\b|the qua|ma giam gia|co hoi trung|han muc vay|vay nhanh|mo vi tra sau|nang\s+cap\s+he\s+thong|bao\s+tri(?:\s+he\s+thong)?|gian\s+doan\s+giao\s+dich|(?:giao dich|thanh toan).*dang cho (?:xu ly|xac nhan|xac thuc)|ma otp|\botp(?: (?:cua|cho)|[: ]+\d{4,8}\b)|ma xac thuc|bi tu choi|khong thanh cong|bi huy|that bai|\b(?:declined|unsuccessful)\b|den (?:ky|han) thanh toan|(?:sap|qua) (?:den )?han(?: thanh toan)?|han thanh toan|chua thanh toan|(?:cham|nhan|bam|click) de thanh toan|thanh toan ngay|dong tien ngay|vui long thanh toan|hay thanh toan|nhac (?:nho )?(?:thanh toan|dong tien|tra no|lich thanh toan|ban tra)|(?:yeu cau|de nghi) (?:chuyen tien|thanh toan)|thong bao (?:hoa don|cuoc|tien (?:dien|nuoc|mang|internet))|hoa don\b[^.\n]{0,80}\b(?:thang nay|ky nay|da co|can thanh toan|phai thanh toan|cua ban la)|so tien (?:can|phai) thanh toan|ky sao ke|sao ke the|du no (?:cuoi ky|toi thieu|the)|thanh toan toi thieu|(?:giao dich|thanh toan|chuyen tien|chuyen khoan) (?:that bai|khong thanh cong|bi huy|bi tu choi)|khong du so du|so du khong du",
         )
         .unwrap()
     });

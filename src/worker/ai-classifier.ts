@@ -1,3 +1,4 @@
+import { DEFAULT_AI_MODEL } from '../shared/ai-model';
 import { escapeHtml, sendTelegramMessage } from './dispatcher';
 import { findBank } from '../shared/banks';
 import type { AiGeneratedRuleOutcome, AppSettings, ParsedTransactionResult, ParserAiStatus } from '../shared/types';
@@ -15,9 +16,10 @@ export type AiClassifierProviderUsed =
   | 'workers_ai_fallback'
   | 'none';
 
-export const DEFAULT_AI_MODEL = '@cf/meta/llama-3.1-8b-instruct-fp8';
+export { DEFAULT_AI_MODEL };
 
 export const RECOMMENDED_WORKERS_AI_MODELS = [
+  DEFAULT_AI_MODEL,
   '@cf/meta/llama-3.1-8b-instruct-fp8',
   '@cf/meta/llama-3.3-70b-instruct-fp8-fast',
   '@cf/qwen/qwen2.5-coder-32b-instruct',
@@ -118,9 +120,9 @@ export function shouldInvokeAiFallback(
   // Regex rejected, but text contains currency/payment cues -> let AI rescue novel app/wallet formats
   const hasMoneyOrPaymentCue =
     /\d[\d.,]*\s*(?:k|nghìn|nghin|ngàn|triệu|trieu|tr|đ|₫|d|vnd|vnđ)(?![A-Za-z0-9_])/i.test(cleanText) ||
-    /(?:nhận|nhan|chuyển|chuyen|thanh toán|thanh toan|nạp|nap|tiền|tien|số dư|so du|thu hộ|thu ho|giao dịch|giao dich|balance|credit|debit)/i.test(
-      cleanText,
-    );
+    /\b(?:vnd|vnđ)\s*[0-9]|[+-]\s*[0-9]{1,3}(?:[.,][0-9]{3})+|nhận|nhan|chuyển|chuyen|thanh toán|thanh toan|nạp|nap|rút|rut|tiền|tien|số dư|so du|biến động|bien dong|thu hộ|thu ho|giao dịch|giao dich|balance|credit|debit|transfer|payment|received/i.test(cleanText) ||
+    (/[0-9]/.test(cleanText) &&
+      /tài khoản|tai khoan|\btk\s*[0-9]|\b(?:ck|momo|zalopay|vnpay|vietcombank|vcb|techcombank|tcb|mbbank|mb|acb|bidv|vietinbank|tpbank|vpbank|sacombank|vib|hdbank|msb|ocb|seabank|cake|timo|hsbc)\b/i.test(cleanText));
   return hasMoneyOrPaymentCue;
 }
 
@@ -192,7 +194,8 @@ function applyClassifiedPayload(params: {
     params.fallback.description ||
     params.text.replace(/\s+/g, ' ').trim().slice(0, 240);
   const rawOrderId = typeof data.order_id === 'string' && data.order_id.trim() ? data.order_id.trim() : null;
-  const resolvedOrderId = extractOrderId(desc || params.text, params.customPrefixes, rawOrderId);
+  const resolvedOrderId =
+    extractOrderId(desc || params.text, params.customPrefixes, rawOrderId) || params.fallback.order_id;
 
   return {
     usedAi: true,

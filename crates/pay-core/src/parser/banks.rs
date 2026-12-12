@@ -701,6 +701,7 @@ fn bank_patterns() -> &'static [(Regex, &'static str, &'static str)] {
             (Regex::new(r"(?i)\b(LPB|LPBANK|LIENVIETPOSTBANK)\b").unwrap(), "LPB", "LPBank"),
             (Regex::new(r"(?i)\b(SEAB|SEABANK)\b").unwrap(), "SEAB", "SeABank"),
             (Regex::new(r"(?i)\b(EIB|EXIMBANK)\b").unwrap(), "EIB", "Eximbank"),
+            (Regex::new(r"(?i)\bHSBC\b").unwrap(), "HSBC", "HSBC"),
             (Regex::new(r"(?i)\b(MOMO)\b").unwrap(), "MOMO", "MoMo"),
             (Regex::new(r"(?i)\b(VIETTEL\s*MONEY)\b").unwrap(), "VTLMONEY", "ViettelMoney"),
             (Regex::new(r"(?i)\b(VNPT\s*MONEY)\b").unwrap(), "VNPTMONEY", "VNPTMoney"),
@@ -820,6 +821,7 @@ pub fn parse_generic_bank_content(
         }
     }
 
+    let mut card_payment = false;
     if raw_amount.is_none() {
         static UNSIGNED_CTX_RE: OnceLock<Regex> = OnceLock::new();
         let has_unsigned_tx_context = UNSIGNED_CTX_RE
@@ -871,7 +873,21 @@ pub fn parse_generic_bank_content(
             Regex::new(r"([+-]\s*[0-9]{1,3}(?:[.,][0-9]{3})+(?:[.,][0-9]{1,2})?)").unwrap()
         });
 
-        let match_amount_in = |probe: &str| -> Option<String> {
+        static PREFIX_AMOUNT_RE: OnceLock<Regex> = OnceLock::new();
+        // A reference such as "Mã giao dịch VND123456" alone is not a charge.
+        static PAYMENT_CONTEXT_RE: OnceLock<Regex> = OnceLock::new();
+        let has_payment_context = PAYMENT_CONTEXT_RE
+            .get_or_init(|| {
+                Regex::new(r"(?i)thuc hien giao dich|(?:da|vua) (?:thanh toan|chi tieu)|thanh cong|\b(?:the|card)\b").unwrap()
+            })
+            .is_match(folded_notice_probe);
+        let prefix_amount = PREFIX_AMOUNT_RE
+            .get_or_init(|| {
+                Regex::new(r"(?i)(?:giao\s+d[iị]ch|thanh\s+to[aá]n|chi\s+ti[eê]u)(?:\s+th[aà]nh\s+c[oô]ng)?[\s:]*(?:VND|VNĐ)\s*([0-9]{1,3}(?:[.,][0-9]{3})+(?:[.,][0-9]{1,2})?|[0-9]{4,12})(?:$|[\s|;]|[.,](?:\s|$))").unwrap()
+            })
+            .captures(pre_desc_raw)
+            .filter(|_| has_payment_context);
+        let mut match_amount_in = |probe: &str| -> Option<String> {
             for re in [re1, re1_gd] {
                 for c in re.captures_iter(probe) {
                     let m = c.get(0).unwrap();
@@ -899,6 +915,10 @@ pub fn parse_generic_bank_content(
                 if !is_order_boundary_byte(prev_byte_at(probe, m.start())) && !next_forbidden {
                     return Some(c[1].to_string());
                 }
+            }
+            if let Some(c) = &prefix_amount {
+                card_payment = true;
+                return Some(c[1].to_string());
             }
             if has_unsigned_tx_context {
                 extract_unsigned_vnd_amount(probe)
@@ -964,6 +984,16 @@ pub fn parse_generic_bank_content(
                 res.account_number = Some(pot.to_string());
             }
         }
+    }
+
+    if res.account_number.is_none() {
+        static CARD_RE: OnceLock<Regex> = OnceLock::new();
+        res.account_number = CARD_RE
+            .get_or_init(|| {
+                Regex::new(r"(?i)(?:th[eẻ](?:\s+t[ií]n\s+d[uụ]ng)?|card)[\s:]+([0-9]{0,8}[X*]{1,16}[0-9]{3,6})\b").unwrap()
+            })
+            .captures(&clean)
+            .map(|c| c[1].to_ascii_uppercase());
     }
 
     // VCB Napas envelope with (?m)\r?$ end-of-line anchor
@@ -1056,6 +1086,16 @@ pub fn parse_generic_bank_content(
         }
     }
 
+    if card_payment && res.description.is_none() {
+        static MERCHANT_RE: OnceLock<Regex> = OnceLock::new();
+        res.description = MERCHANT_RE
+            .get_or_init(|| {
+                Regex::new(r"(?i)\bt[aạ]i\s+([^\n\r.|]{2,80}?)(?:\s+(?:v[aà]o|ng[aà]y|HA)\b|\s*[.,|]|$)").unwrap()
+            })
+            .captures(&clean)
+            .map(|c| c[1].trim().to_string());
+    }
+
     if res.reference_code.is_none() {
         static RM1: OnceLock<Regex> = OnceLock::new();
         static RM2: OnceLock<Regex> = OnceLock::new();
@@ -1118,7 +1158,7 @@ pub fn parse_generic_bank_content(
 
     if let Some(d) = amt_dir {
         res.transaction_type = d;
-    } else if has_debit_cue && !has_credit_cue && !clean.contains('+') {
+    } else if !has_credit_cue && (card_payment || (has_debit_cue && !clean.contains('+'))) {
         res.transaction_type = TransactionDirection::Debit;
     } else {
         res.transaction_type = TransactionDirection::Credit;

@@ -1,3 +1,4 @@
+import { DEFAULT_AI_MODEL } from '../shared/ai-model';
 import { normalizeReportExcludeRules } from '../shared/report-exclude';
 import type {
   AccountBalanceSummary,
@@ -1104,7 +1105,7 @@ export async function getSettings(db: D1Database, env: Env): Promise<AppSettings
     ai_fallback_enabled: map.has('ai_fallback_enabled')
       ? map.get('ai_fallback_enabled') === 'true'
       : true,
-    ai_model: map.get('ai_model')?.trim() || '@cf/meta/llama-3.1-8b-instruct-fp8',
+    ai_model: map.get('ai_model')?.trim() || DEFAULT_AI_MODEL,
     ai_provider: map.get('ai_provider') === 'openai_compatible' ? 'openai_compatible' : 'workers_ai',
     ai_custom_base_url: map.get('ai_custom_base_url') ?? '',
     ai_custom_api_key: map.get('ai_custom_api_key') ?? '',

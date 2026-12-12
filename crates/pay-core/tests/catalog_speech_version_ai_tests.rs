@@ -524,6 +524,25 @@ fn vn_compliance_customer_masking_and_settings_redaction() {
 }
 
 #[test]
+fn card_and_non_transaction_notices_do_not_need_ai() {
+    let notices: Vec<Value> = serde_json::from_str(include_str!(
+        "../../../test/fixtures/bank-notices.json"
+    ))
+    .unwrap();
+    for notice in notices {
+        let sender = notice["sender"].as_str().unwrap();
+        let subject = notice["subject"].as_str().unwrap_or_default();
+        let text = notice["text"].as_str().unwrap();
+        let parsed = parse_bank_notification(sender, Some(subject), text, None);
+        assert!(!should_invoke_ai_fallback(&parsed, subject, text), "{text}");
+        let actual = serde_json::to_value(parsed).unwrap();
+        for (field, expected) in notice["expected"].as_object().unwrap() {
+            assert_eq!(&actual[field], expected, "{field}: {text}");
+        }
+    }
+}
+
+#[test]
 fn ai_amount_shorthand_and_currency_cues() {
     let fallback = parse_bank_notification("Fixture", None, "Unknown", None);
     for text in ["500k", "1,5tr", "1.5TR", "2 triệu"] {
@@ -665,7 +684,7 @@ fn openai_compat_endpoints_origin_bound_secrets_think_strip_and_classifier_gate(
     .contains("***"));
 
     // AI classifier anchor gate
-    assert_eq!(DEFAULT_AI_MODEL, "@cf/meta/llama-3.1-8b-instruct-fp8");
+    assert_eq!(DEFAULT_AI_MODEL, "@cf/meta/llama-3.2-3b-instruct");
     let ambiguous_text = "TPBank thông báo hạn mức chi tiêu thẻ của bạn là 130.000đ";
     let ambiguous_res = ParsedTransactionResult {
         is_transaction: true,

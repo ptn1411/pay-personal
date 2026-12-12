@@ -101,6 +101,12 @@ async function runtime(rust, outboundUrls, alerts = [], telegram) {
         const prompt = input.messages.at(-1).content;
         const amount = typeof prompt === 'string' && prompt.match(/Fixture (500k|1,5tr)/)?.[1];
         const payload = amount ? { is_transaction: true, transaction_type: 'credit', amount } : ${JSON.stringify(receipt)};
+        if (typeof prompt === 'string' && prompt.includes('XXXX6789')) {
+          Object.assign(payload, {
+            is_transaction: true, transaction_type: 'debit', amount: 1234000,
+            description: 'LOTTE', order_id: 'XXXX6789',
+          });
+        }
         return { response: JSON.stringify(payload) };
       } } };
       if (new URL(request.url).pathname === '/fixture-cron') {
@@ -199,6 +205,41 @@ async function checkAdminFeatures(mf, db, rpc, alerts) {
   await api('transaction-tags', 'GET', undefined, 401);
   await api('debts', 'GET', undefined, 401);
   await api('auth/login', 'POST', { password: 'fixture-admin' });
+  const notices = JSON.parse(await readFile(join(rustRoot, 'test/fixtures/bank-notices.json'), 'utf8'));
+  assert.equal((await api('settings')).data.ai_model, '@cf/meta/llama-3.2-3b-instruct');
+  const savedModel = '@cf/meta/llama-3.1-8b-instruct-fp8';
+  await api('settings', 'PUT', { ai_fallback_enabled: true, ai_model: savedModel });
+  assert.equal((await api('settings')).data.ai_model, savedModel);
+  for (const { expected, ...notice } of notices) {
+    const result = await rpc('tools/call', {
+      name: 'parse_bank_message',
+      arguments: { ...notice, ai_mode: 'auto', source: 'iphone' },
+    });
+    const { parsed, stages } = result.structuredContent;
+    assert.equal(stages.workers_ai.invoked, false, notice.text);
+    for (const [field, value] of Object.entries(expected)) {
+      assert.equal(parsed[field], value, `${field}: ${notice.text}`);
+    }
+  }
+  for (const text of ['VND1234000', 'ZaloPay 123000', 'Payment received 50000']) {
+    const result = await rpc('tools/call', {
+      name: 'parse_bank_message',
+      arguments: { text, ai_mode: 'auto', source: 'iphone' },
+    });
+    assert.equal(result.structuredContent.stages.workers_ai.invoked, true, text);
+  }
+  // Run forced AI samples in the next simulated minute, outside the auto-parser rate window.
+  for (const orderId of [null, 'DH1024']) {
+    const text = 'Thẻ XXXX6789 đã thực hiện giao dịch VND1,234,000 tại LOTTE' + (orderId ? ' |ND: ' + orderId : '');
+    const result = await rpc('tools/call', {
+      name: 'parse_bank_message',
+      arguments: { sender: 'HSBC', text, ai_mode: 'force', source: 'iphone' },
+    }, 61_000);
+    assert.ok(!result.isError, result.content[0].text);
+    assert.equal(result.structuredContent.used_ai, true);
+    assert.equal(result.structuredContent.parsed.order_id, orderId);
+  }
+  await api('settings', 'PUT', { ai_fallback_enabled: false });
   const path = 'bank-accounts';
   const first = await api(path + '/1', 'PUT', { aliases: 'Quỹ chung; quy-chung, Đi chợ' });
   assert.deepEqual(first.data[0].aliases, ['Quỹ chung', 'Đi chợ']);
@@ -576,10 +617,10 @@ async function run(rust) {
         .bind(i - 30, i === 0 ? 'TT DH_7101' : 'TT DHX7101'),
     );
     await db.batch(payments);
-    async function rpc(method, params) {
+    async function rpc(method, params, clockOffset = 0) {
       const res = await mf.dispatchFetch('https://parity.test/mcp', {
         method: 'POST',
-        headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' },
+        headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json', 'x-fixture-offset': String(clockOffset) },
         body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
       });
       const text = await res.text();
@@ -689,7 +730,7 @@ function comparable({ outputs, state }) {
 
 const [main, rust] = await Promise.all([run(false), run(true)]);
 console.log('Matched Telegram commands, authorization, QR lifecycle, debt ledger, transaction tags, report rules and five decoded PNG reports.');
-console.log('Both workers parsed 500k and 1,5tr and rejected a 307 without following it.');
+console.log('Matched card payments, ignored notices, masked order IDs and AI fallback decisions. Both workers parsed 500k and 1,5tr and rejected a 307 without following it.');
 
 const expected = comparable(main);
 const actual = comparable(rust);

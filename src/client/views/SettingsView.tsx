@@ -1,3 +1,4 @@
+import { DEFAULT_AI_MODEL } from '../../shared/ai-model';
 import { ReportRules } from '../components/ReportRules';
 import type { ReportExcludeRule } from '../../shared/types';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
@@ -100,7 +101,7 @@ export type SettingsSection = 'accounts' | 'receipt' | 'alerts' | 'parser' | 'se
 
 const AI_MODEL_OPTIONS = [
   { value: '@cf/meta/llama-3.1-8b-instruct-fp8', label: 'Tiêu chuẩn (Nhanh, nhẹ)' },
-  { value: '@cf/meta/llama-3.2-3b-instruct', label: 'Gọn nhẹ (Tốc độ cao)' },
+  { value: DEFAULT_AI_MODEL, label: 'Gọn nhẹ (Tốc độ cao)' },
   { value: '@cf/google/gemma-3-12b-it', label: 'Hiểu tiếng Việt chi tiết' },
   { value: '@cf/qwen/qwen3-30b-a3b-fp8', label: 'Độ chính xác cao nhất' },
 ] as const;
@@ -356,7 +357,7 @@ export function SettingsView({
   const [teleToken, setTeleToken] = useState('');
   const [teleChatId, setTeleChatId] = useState('');
   const [aiFallbackEnabled, setAiFallbackEnabled] = useState(true);
-  const [aiModel, setAiModel] = useState('@cf/meta/llama-3.1-8b-instruct-fp8');
+  const [aiModel, setAiModel] = useState<string>(DEFAULT_AI_MODEL);
   const [aiProvider, setAiProvider] = useState<AiProviderMode>('workers_ai');
   const [aiCustomBaseUrl, setAiCustomBaseUrl] = useState('');
   const [aiCustomApiKey, setAiCustomApiKey] = useState('');
@@ -473,7 +474,7 @@ export function SettingsView({
     setTeleToken(s.telegram_bot_token);
     setTeleChatId(s.telegram_chat_id);
     setAiFallbackEnabled(s.ai_fallback_enabled);
-    setAiModel(s.ai_model || '@cf/meta/llama-3.1-8b-instruct-fp8');
+    setAiModel(s.ai_model || DEFAULT_AI_MODEL);
     setAiProvider(s.ai_provider === 'openai_compatible' ? 'openai_compatible' : 'workers_ai');
     setAiCustomBaseUrl(s.ai_custom_base_url || '');
     setAiCustomApiKey(s.ai_custom_api_key || '');

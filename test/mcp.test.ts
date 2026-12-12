@@ -1113,6 +1113,7 @@ describe('Pay Personal Streamable HTTP MCP Server (/mcp)', () => {
       result: { structuredContent: { workers_ai_models: string[]; ai_status: { ai_bound: boolean } } };
     }).result.structuredContent;
     expect(modelsData.ai_status.ai_bound).toBe(true);
+    expect(modelsData.workers_ai_models).toContain('@cf/meta/llama-3.2-3b-instruct');
     expect(modelsData.workers_ai_models).toContain('@cf/meta/llama-3.1-8b-instruct-fp8');
 
     const cfgAiRes = await callMcp(env, mcpKey, {

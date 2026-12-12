@@ -742,7 +742,7 @@ async fn get_settings_uncached(
             .get("ai_model")
             .map(|s| s.trim())
             .filter(|s| !s.is_empty())
-            .unwrap_or("@cf/meta/llama-3.1-8b-instruct-fp8")
+            .unwrap_or(crate::ai_classifier::DEFAULT_AI_MODEL)
             .to_string(),
         ai_provider: if map.get("ai_provider").is_some_and(|v| v == "openai_compatible") {
             AiProviderMode::OpenaiCompatible

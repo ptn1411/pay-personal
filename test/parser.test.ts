@@ -3,6 +3,8 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import PostalMime from 'postal-mime';
 import { describe, expect, it } from 'vitest';
+import { shouldInvokeAiFallback } from '../src/worker/ai-classifier';
+import notices from './fixtures/bank-notices.json';
 import { matchWebhookRule } from '../src/worker/dispatcher';
 import type { WebhookRule } from '../src/shared/types';
 import {
@@ -10,6 +12,7 @@ import {
   parseBankNotification,
   splitNotificationBatch,
   extractForwardConfirmation,
+  isExplicitNonTransactionNotice,
   extractOrderId,
 } from '../src/worker/parser';
 
@@ -807,5 +810,40 @@ describe('Unified Bank Email & Notification Parser', () => {
     expect(genericNoAcb.balance_after).toBe(43914325);
     expect(genericNoAcb.order_id).toBe('AUTO8B3A8C4886');
     expect(extractOrderId(expectedDesc)).toBe('AUTO8B3A8C4886');
+  });
+});
+
+describe('Card payments and AI fallback gating', () => {
+  it.each(notices)('parses $sender notice without AI — $text', ({ sender, subject, text, expected }) => {
+    const parsed = parseBankNotification({ sender, subject, text });
+    expect(parsed).toMatchObject(expected);
+    expect(isExplicitNonTransactionNotice(subject || '', text)).toBe(!expected.is_transaction);
+    expect(shouldInvokeAiFallback(parsed, subject || '', text)).toBe(false);
+  });
+
+  it('does not parse a reference as a card payment', () => {
+    const parsed = parseBankNotification({ sender: 'HSBC', text: 'Mã giao dịch VND123456' });
+    expect(parsed.is_transaction).toBe(false);
+    expect(parsed.order_id).toBeNull();
+  });
+
+  it('keeps an explicitly configured X_ merchant prefix', () => {
+    expect(extractOrderId('XXXX6789 X_99881', ['X_'])).toBe('X_99881');
+  });
+
+  it.each(['X9999', 'XXXX6789', 'xx1234', '1234XXXX6789', '****6789', 'VND1234000', 'USD1234', 'HSBC1234'])(
+    'ignores %s as an order token and AI hint', (token) => {
+      expect(extractOrderId(token)).toBeNull();
+      expect(extractOrderId('LOTTE', [], token)).toBeNull();
+      expect(extractOrderId(`${token} SHOP1234`, [], token)).toBe('SHOP1234');
+    },
+  );
+
+  it('sends unfamiliar amounts and payment formats to AI but skips bare brand names', () => {
+    const empty = parseBankNotification({ sender: '', text: '' });
+    for (const cue of ['VND1234000', '+100,000', 'Payment received 50000', 'ZaloPay 123000']) {
+      expect(shouldInvokeAiFallback(empty, '', cue)).toBe(true);
+    }
+    expect(shouldInvokeAiFallback(empty, '', 'Welcome to ZaloPay')).toBe(false);
   });
 });

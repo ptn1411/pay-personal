@@ -7,9 +7,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::sync::OnceLock;
 
-pub const DEFAULT_AI_MODEL: &str = "@cf/meta/llama-3.1-8b-instruct-fp8";
+pub const DEFAULT_AI_MODEL: &str = "@cf/meta/llama-3.2-3b-instruct";
 
 pub const RECOMMENDED_WORKERS_AI_MODELS: &[&str] = &[
+    DEFAULT_AI_MODEL,
     "@cf/meta/llama-3.1-8b-instruct-fp8",
     "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
     "@cf/qwen/qwen2.5-coder-32b-instruct",
@@ -111,11 +112,18 @@ pub fn should_invoke_ai_fallback(
 
     let pay_re = PAYMENT_CUE_RE.get_or_init(|| {
         Regex::new(
-            r"(?i)(?:nhận|nhan|chuyển|chuyen|thanh toán|thanh toan|nạp|nap|tiền|tien|số dư|so du|thu hộ|thu ho|giao dịch|giao dich|balance|credit|debit)",
+            r"(?i)\b(?:vnd|vnđ)\s*[0-9]|[+-]\s*[0-9]{1,3}(?:[.,][0-9]{3})+|nhận|nhan|chuyển|chuyen|thanh toán|thanh toan|nạp|nap|rút|rut|tiền|tien|số dư|so du|biến động|bien dong|thu hộ|thu ho|giao dịch|giao dich|balance|credit|debit|transfer|payment|received",
         )
         .unwrap()
     });
+    static BANK_CUE_RE: OnceLock<Regex> = OnceLock::new();
     pay_re.is_match(clean_text)
+        || (clean_text.bytes().any(|b| b.is_ascii_digit())
+            && BANK_CUE_RE
+                .get_or_init(|| {
+                    Regex::new(r"(?i)tài khoản|tai khoan|\btk\s*[0-9]|\b(?:ck|momo|zalopay|vnpay|vietcombank|vcb|techcombank|tcb|mbbank|mb|acb|bidv|vietinbank|tpbank|vpbank|sacombank|vib|hdbank|msb|ocb|seabank|cake|timo|hsbc)\b").unwrap()
+                })
+                .is_match(clean_text))
 }
 
 pub fn build_classifier_prompts(sender: &str, subject: &str, text: &str) -> (String, String) {
@@ -259,7 +267,8 @@ pub fn apply_classified_payload(
     let raw_order_id = opt_non_empty_str(data, "order_id");
     let order_probe = if desc.is_empty() { text } else { desc.as_str() };
     let resolved_order_id =
-        extract_order_id(Some(order_probe), custom_prefixes, raw_order_id.as_deref());
+        extract_order_id(Some(order_probe), custom_prefixes, raw_order_id.as_deref())
+            .or_else(|| fallback.order_id.clone());
 
     let mut res = fallback.clone();
     res.is_transaction = true;
