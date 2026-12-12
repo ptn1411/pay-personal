@@ -4,7 +4,9 @@ import { debtRequest, linkedDebt } from './debts';
 import { finishTelegramQrSessions } from './telegram-transport';
 import { telegramRequest } from './telegram-api';
 import QRCode from 'qrcode';
+import { isRequestHostAllowed, parseAllowedDomains, validateDomainLockConfig } from '../shared/allowed-domains';
 import { findBank, VIETQR_BANKS } from '../shared/banks';
+import { handleExtraAdminRoutes, runExtraScheduledTasks } from './extra-routes';
 import { BANK_APP_DEEPLINKS } from '../shared/deeplinks';
 import { bytesToBase64, sanitizeHalftonePreset } from '../shared/halftone';
 import type {
@@ -85,6 +87,7 @@ import {
   isFtsAvailable,
   listActiveAdminSessions,
   invalidateDashboardCache,
+  deleteBankAccountWithOptions,
   listBankAccounts,
   listDeliveries,
   listInboundEvents,
@@ -2430,7 +2433,7 @@ async function handleVisionVerifyReceipt(params: {
     return json({ data: updated });
   }
 
-  // Bank Accounts (for VietQR)
+  // Bank Accounts (for VietQR, E-Wallets & Credit Cards)
   if (path === '/api/bank-accounts') {
     if (method === 'GET') {
       return json({ data: await listBankAccounts(env.DB) });
@@ -2439,30 +2442,75 @@ async function handleVisionVerifyReceipt(params: {
       const body = await readJsonBody<{
         aliases?: string | string[];
         bank_code?: string;
+        bank_name?: string;
+        bank_bin?: string;
         account_number?: string;
         account_holder?: string;
         default_prefix?: string;
+        account_type?: string;
+        credit_limit?: number;
+        statement_day?: number | null;
+        payment_due_day?: number | null;
+        cashback_rate_pct?: number;
+        cashback_cap_monthly?: number;
+        due_reminder_enabled?: boolean;
+        due_reminder_days_before?: number;
         is_default?: boolean;
       }>(request);
-      const bank = findBank(body.bank_code);
+      const matchedBank = findBank(body.bank_code);
+      const customCode = String(body.bank_code || '')
+        .trim()
+        .toUpperCase()
+        .replace(/[^A-Z0-9_-]/g, '');
+      const bank = matchedBank || (customCode ? {
+        code: customCode,
+        bin: String(body.bank_bin || '').trim(),
+        shortName: String(body.bank_name || '').trim() || customCode,
+      } : null);
       const accNum = normalizeAccountNumber(body.account_number);
       if (!bank || !accNum || !body.account_holder?.trim()) {
         return json({ error: 'Vui lòng chọn ngân hàng, số tài khoản và tên chủ tài khoản' }, 400);
       }
+      const accType =
+        body.account_type === 'credit_card' || body.account_type === 'ewallet' ? body.account_type : 'bank';
+      const clampDay = (val: unknown): number | null => {
+        if (val === null || val === undefined || val === '') return null;
+        const n = Math.trunc(Number(val));
+        return Number.isFinite(n) && n >= 1 && n <= 31 ? n : null;
+      };
+      const creditLimit = accType === 'credit_card' ? Math.max(0, Math.round(Number(body.credit_limit || 0))) : 0;
+      const stmtDay = accType === 'credit_card' ? clampDay(body.statement_day) ?? 25 : null;
+      const dueDay = accType === 'credit_card' ? clampDay(body.payment_due_day) ?? 10 : null;
+      const cashbackRate = accType === 'credit_card' ? Math.max(0, Math.min(100, Number(body.cashback_rate_pct || 0))) : 0;
+      const cashbackCap = accType === 'credit_card' ? Math.max(0, Math.round(Number(body.cashback_cap_monthly || 0))) : 0;
+      const dueRemEnabled = accType === 'credit_card' && Boolean(body.due_reminder_enabled) ? 1 : 0;
+      const dueRemDays = accType === 'credit_card' && body.due_reminder_days_before !== undefined
+        ? Math.max(0, Math.min(30, Math.round(Number(body.due_reminder_days_before))))
+        : 3;
       const nowIso = new Date().toISOString();
       const insertStmt = env.DB
         .prepare(
           `INSERT INTO bank_accounts (
-            bank_code, bank_bin, bank_name, account_number, account_holder, default_prefix, is_default, created_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+            bank_code, bank_bin, bank_name, account_number, account_holder, default_prefix,
+            account_type, credit_limit, statement_day, payment_due_day, cashback_rate_pct,
+            cashback_cap_monthly, due_reminder_enabled, due_reminder_days_before, is_default, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .bind(
           bank.code,
           bank.bin,
-          bank.shortName,
+          body.bank_name?.trim() || bank.shortName,
           accNum,
           body.account_holder.trim().toUpperCase(),
           (body.default_prefix || 'DH').trim().toUpperCase(),
+          accType,
+          creditLimit,
+          stmtDay,
+          dueDay,
+          cashbackRate,
+          cashbackCap,
+          dueRemEnabled,
+          dueRemDays,
           body.is_default ? 1 : 0,
           nowIso,
         );
@@ -2475,11 +2523,111 @@ async function handleVisionVerifyReceipt(params: {
   const bankAccMatch = path.match(/^\/api\/bank-accounts\/(\d+)(?:\/(default))?$/);
   if (bankAccMatch && !bankAccMatch[2] && method === 'PUT') {
     const id = Number(bankAccMatch[1]);
-    const body = await readJsonBody<{ aliases: string | string[] }>(request);
-    const exists = await env.DB.prepare('SELECT id FROM bank_accounts WHERE id = ?').bind(id).first();
-    if (!exists) return json({ error: 'Không tìm thấy tài khoản' }, 404);
-    const clear = env.DB.prepare('DELETE FROM bank_account_aliases WHERE account_id = ?').bind(id);
-    return saveBankAccount(env.DB, [clear], id, body.aliases);
+    const existing = await env.DB
+      .prepare(
+        'SELECT id, account_holder, default_prefix, account_type, credit_limit, statement_day, payment_due_day, cashback_rate_pct, cashback_cap_monthly, due_reminder_enabled, due_reminder_days_before FROM bank_accounts WHERE id = ?',
+      )
+      .bind(id)
+      .first<Record<string, unknown>>();
+    if (!existing) return json({ error: 'Không tìm thấy tài khoản' }, 404);
+    const body = await readJsonBody<{
+      aliases?: string | string[];
+      account_holder?: string;
+      default_prefix?: string;
+      account_type?: string;
+      credit_limit?: number;
+      statement_day?: number | null;
+      payment_due_day?: number | null;
+      cashback_rate_pct?: number;
+      cashback_cap_monthly?: number;
+      due_reminder_enabled?: boolean;
+      due_reminder_days_before?: number;
+    }>(request);
+    const nextHolder =
+      body.account_holder !== undefined && body.account_holder.trim()
+        ? body.account_holder.trim().toUpperCase()
+        : String(existing.account_holder || '');
+    const nextPrefix =
+      body.default_prefix !== undefined && body.default_prefix.trim()
+        ? body.default_prefix.trim().toUpperCase()
+        : String(existing.default_prefix || 'DH');
+    const nextType =
+      body.account_type !== undefined
+        ? body.account_type === 'credit_card' || body.account_type === 'ewallet'
+          ? body.account_type
+          : 'bank'
+        : String(existing.account_type || 'bank');
+    const clampDay = (val: unknown): number | null => {
+      if (val === null || val === undefined || val === '') return null;
+      const n = Math.trunc(Number(val));
+      return Number.isFinite(n) && n >= 1 && n <= 31 ? n : null;
+    };
+    const nextLimit =
+      nextType === 'credit_card'
+        ? body.credit_limit !== undefined
+          ? Math.max(0, Math.round(Number(body.credit_limit || 0)))
+          : Math.max(0, Number(existing.credit_limit || 0))
+        : 0;
+    const nextStmtDay =
+      nextType === 'credit_card'
+        ? body.statement_day !== undefined
+          ? clampDay(body.statement_day)
+          : (existing.statement_day as number | null) ?? 25
+        : null;
+    const nextDueDay =
+      nextType === 'credit_card'
+        ? body.payment_due_day !== undefined
+          ? clampDay(body.payment_due_day)
+          : (existing.payment_due_day as number | null) ?? 10
+        : null;
+    const nextCashbackRate =
+      nextType === 'credit_card'
+        ? body.cashback_rate_pct !== undefined
+          ? Math.max(0, Math.min(100, Number(body.cashback_rate_pct || 0)))
+          : Math.max(0, Number(existing.cashback_rate_pct || 0))
+        : 0;
+    const nextCashbackCap =
+      nextType === 'credit_card'
+        ? body.cashback_cap_monthly !== undefined
+          ? Math.max(0, Math.round(Number(body.cashback_cap_monthly || 0)))
+          : Math.max(0, Number(existing.cashback_cap_monthly || 0))
+        : 0;
+    const nextDueRemEnabled =
+      nextType === 'credit_card'
+        ? body.due_reminder_enabled !== undefined
+          ? body.due_reminder_enabled ? 1 : 0
+          : Number(existing.due_reminder_enabled || 0)
+        : 0;
+    const nextDueRemDays =
+      nextType === 'credit_card'
+        ? body.due_reminder_days_before !== undefined
+          ? Math.max(0, Math.min(30, Math.round(Number(body.due_reminder_days_before))))
+          : Number(existing.due_reminder_days_before ?? 3)
+        : 3;
+    const updateStmt = env.DB
+      .prepare(
+        'UPDATE bank_accounts SET account_holder = ?, default_prefix = ?, account_type = ?, credit_limit = ?, statement_day = ?, payment_due_day = ?, cashback_rate_pct = ?, cashback_cap_monthly = ?, due_reminder_enabled = ?, due_reminder_days_before = ? WHERE id = ?',
+      )
+      .bind(
+        nextHolder,
+        nextPrefix,
+        nextType,
+        nextLimit,
+        nextStmtDay,
+        nextDueDay,
+        nextCashbackRate,
+        nextCashbackCap,
+        nextDueRemEnabled,
+        nextDueRemDays,
+        id,
+      );
+    if (body.aliases !== undefined) {
+      const clear = env.DB.prepare('DELETE FROM bank_account_aliases WHERE account_id = ?').bind(id);
+      return saveBankAccount(env.DB, [updateStmt, clear], id, body.aliases);
+    }
+    await updateStmt.run();
+    invalidateBankAccountsCache(env.DB);
+    return json({ data: await listBankAccounts(env.DB) });
   }
   if (bankAccMatch && bankAccMatch[2] === 'default' && method === 'POST') {
     const id = Number(bankAccMatch[1]);
@@ -2493,9 +2641,16 @@ async function handleVisionVerifyReceipt(params: {
     return json({ data: await listBankAccounts(env.DB) });
   }
   if (method === 'DELETE' && bankAccMatch && !bankAccMatch[2]) {
-    await env.DB.prepare('DELETE FROM bank_accounts WHERE id = ?').bind(Number(bankAccMatch[1])).run();
-    invalidateBankAccountsCache(env.DB);
-    return json({ ok: true });
+    const qDelTx = url.searchParams.get('delete_transactions');
+    let deleteTransactions = qDelTx === '1' || qDelTx === 'true';
+    if (!deleteTransactions) {
+      const body = await readJsonBody<{ delete_transactions?: boolean }>(request).catch(() => ({}));
+      if (body && typeof body === 'object' && 'delete_transactions' in body && body.delete_transactions) {
+        deleteTransactions = true;
+      }
+    }
+    const out = await deleteBankAccountWithOptions(env.DB, Number(bankAccMatch[1]), { deleteTransactions });
+    return json({ ok: true, data: out });
   }
 
   // Payment Links & Order Reconciliation
@@ -2601,6 +2756,25 @@ async function handleVisionVerifyReceipt(params: {
     if (method === 'PUT') {
       const body = await readJsonBody<Record<string, unknown>>(request);
       try {
+        if (body.domain_lock_enabled !== undefined || body.allowed_domains !== undefined) {
+          const current = await getSettings(env.DB, env);
+          const nextEnabled =
+            body.domain_lock_enabled !== undefined
+              ? Boolean(body.domain_lock_enabled)
+              : current.domain_lock_enabled;
+          const nextDomains =
+            body.allowed_domains !== undefined
+              ? parseAllowedDomains(body.allowed_domains)
+              : current.allowed_domains;
+          const check = validateDomainLockConfig({
+            enabled: nextEnabled,
+            allowedDomains: nextDomains,
+            currentHost: url.hostname,
+          });
+          if (!check.ok) {
+            return json({ error: check.error }, 400);
+          }
+        }
         const updated = await updateSettings(env.DB, body, env);
         if (
           body.staff_viewer_enabled === false ||
@@ -2632,6 +2806,16 @@ async function handleVisionVerifyReceipt(params: {
       }
     }
   }
+
+  const extraRes = await handleExtraAdminRoutes(request, env, url, path, method, {
+    json,
+    readJsonBody,
+    isSameOriginMutation,
+    getClientIp,
+    verifyAdminPasswordInput,
+    generateRandomSecret,
+  });
+  if (extraRes) return extraRes;
 
   if (method === 'POST' && path === '/api/settings/rotate-keys') {
     const body = await readJsonBody<{ target?: 'api_key' | 'hmac' | 'both' | 'staff_token' | 'mcp_key' }>(request);
@@ -3843,6 +4027,23 @@ const worker = {
   async fetch(request: Request, env: Env, ctx?: ExecutionContext): Promise<Response> {
     const url = new URL(request.url);
     const waitUntil = ctx ? (p: Promise<unknown>) => ctx.waitUntil(p) : undefined;
+    if (env?.DB) {
+      try {
+        const domainSettings = await getSettings(env.DB, env);
+        if (!isRequestHostAllowed(url.hostname, domainSettings.allowed_domains, domainSettings.domain_lock_enabled)) {
+          return new Response('Forbidden: Host not allowed', {
+            status: 403,
+            headers: {
+              'Content-Type': 'text/plain; charset=utf-8',
+              'Cache-Control': 'no-store',
+              'X-Robots-Tag': 'noindex, nofollow',
+            },
+          });
+        }
+      } catch {
+        // Allow request to proceed if D1 is temporarily unavailable during bootstrap
+      }
+    }
     if (url.pathname === '/openapi.json') {
       const reqMethod = request.method.toUpperCase();
       const openApiCorsHeaders = {
@@ -4000,8 +4201,10 @@ const worker = {
     }
   },
 
-  async scheduled(_controller: ScheduledController, env: Env, ctx: ExecutionContext): Promise<void> {
+  async scheduled(controller: ScheduledController, env: Env, ctx: ExecutionContext): Promise<void> {
+    await ensureSchema(env.DB);
     const allowLocal = env.ALLOW_LOCAL_WEBHOOKS === 'true';
+    const schedDate = new Date(controller?.scheduledTime || Date.now());
     const work = Promise.all([
       retryDueDeliveries(env.DB, allowLocal, async (txId) => {
         const row = await env.DB
@@ -4019,6 +4222,7 @@ const worker = {
       }),
       finishTelegramQrSessions(env.DB).catch(() => console.warn("[telegram] QR cleanup failed")),
       pruneExpiredAuthArtifacts(env.DB),
+      runExtraScheduledTasks(env, schedDate),
     ]).then(() => syncRealtimeAlarmFromDb(env));
     if (ctx?.waitUntil) ctx.waitUntil(work);
     await work;

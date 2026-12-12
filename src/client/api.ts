@@ -15,6 +15,19 @@ import type {
   AiTestMode,
   AppSettings,
   BankAccountRecord,
+  BankAccountType,
+  CreditCardInstallmentRecord,
+  CreditCardSummary,
+  FullBackupPayload,
+  PreciousAssetType,
+  PreciousHoldingRecord,
+  PreciousOverviewResponse,
+  PreciousPriceSourceConfig,
+  PreciousPriceSourceRecord,
+  PreciousQuoteRecord,
+  PreciousTradeAction,
+  RestoreBackupResult,
+  S3BackupItem,
   KnownAccountOption,
   CatalogFieldMapping,
   CatalogItem,
@@ -519,14 +532,190 @@ export const api = {
       },
     ),
 
+  listCreditCards: () =>
+    requestJson<{ data: { cards: CreditCardSummary[]; payment_accounts: BankAccountRecord[] } }>('/api/credit-cards'),
+
+  repayCreditCard: (
+    cardId: number,
+    payload: { amount: number; from_account_id?: number | null; note?: string; paid_at?: string },
+  ) =>
+    requestJson<{ data: { ok: boolean; card_id: number; amount: number } }>(
+      `/api/credit-cards/${cardId}/repay`,
+      { method: 'POST', body: JSON.stringify(payload) },
+    ),
+
+  createCreditCardInstallment: (
+    cardId: number,
+    payload: {
+      title: string;
+      total_amount: number;
+      total_months: number;
+      paid_months?: number;
+      start_date?: string;
+      note?: string;
+    },
+  ) =>
+    requestJson<{ data: CreditCardInstallmentRecord }>(`/api/credit-cards/${cardId}/installments`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  advanceCreditCardInstallment: (planId: number, recordTransaction = false) =>
+    requestJson<{ data: { ok: boolean; paid_months: number; status: 'active' | 'completed' } }>(
+      `/api/credit-cards/installments/${planId}/advance`,
+      { method: 'POST', body: JSON.stringify({ record_transaction: recordTransaction }) },
+    ),
+
+  deleteCreditCardInstallment: (planId: number) =>
+    requestJson<{ ok: boolean }>(`/api/credit-cards/installments/${planId}`, {
+      method: 'DELETE',
+    }),
+
+  getPreciousOverview: () => requestJson<{ data: PreciousOverviewResponse }>('/api/precious/overview'),
+
+  testPreciousTelegramAlert: () =>
+    requestJson<{ data: { sent: boolean; chats?: number; reason?: string } }>(
+      '/api/precious/telegram-test',
+      { method: 'POST' },
+    ),
+
+  syncPreciousPrices: () =>
+    requestJson<{
+      data: PreciousOverviewResponse & {
+        sync_result: { synced_quotes: number; errors: Array<{ source: string; error: string }> };
+      };
+    }>('/api/precious/sync', { method: 'POST' }),
+
+  upsertPreciousQuote: (payload: {
+    code?: string;
+    asset_type: PreciousAssetType;
+    name: string;
+    unit: string;
+    buy_price: number;
+    sell_price: number;
+  }) =>
+    requestJson<{ data: PreciousQuoteRecord }>('/api/precious/quotes', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  deletePreciousQuote: (code: string) =>
+    requestJson<{ data: { ok: boolean } }>(`/api/precious/quotes/${encodeURIComponent(code)}`, {
+      method: 'DELETE',
+    }),
+
+  createPreciousHolding: (payload: {
+    asset_type: 'gold' | 'silver' | 'fx';
+    action?: PreciousTradeAction;
+    quote_code: string;
+    brand_name: string;
+    quantity: number;
+    unit: string;
+    unit_price: number;
+    trade_date: string;
+    note?: string | null;
+    image_data_url?: string | null;
+    is_hidden?: boolean;
+  }) =>
+    requestJson<{ data: PreciousHoldingRecord }>('/api/precious/holdings', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  updatePreciousHolding: (
+    id: number,
+    patch: Partial<{
+      action: PreciousTradeAction;
+      quote_code: string;
+      brand_name: string;
+      quantity: number;
+      unit: string;
+      unit_price: number;
+      trade_date: string;
+      note: string | null;
+      image_data_url: string | null;
+      is_hidden: boolean;
+    }>,
+  ) =>
+    requestJson<{ data: PreciousHoldingRecord }>(`/api/precious/holdings/${id}`, {
+      method: 'PATCH',
+      body: JSON.stringify(patch),
+    }),
+
+  getTransactionPreciousHolding: (txId: number) =>
+    requestJson<{ data: PreciousHoldingRecord | null }>(`/api/transactions/${txId}/precious`),
+
+  importTransactionsCsv: (csv: string) =>
+    requestJson<{ data: { imported: number; skipped: number; errors: string[] } }>('/api/transactions/import.csv', {
+      method: 'POST',
+      body: JSON.stringify({ csv }),
+    }),
+
+  importDebtsCsv: (csv: string) =>
+    requestJson<{ data: { imported: number; skipped: number; errors: string[] } }>('/api/debts/import.csv', {
+      method: 'POST',
+      body: JSON.stringify({ csv }),
+    }),
+
+  importPreciousHoldingsCsv: (csv: string) =>
+    requestJson<{ data: { imported: number; skipped: number; errors: string[] } }>('/api/precious/holdings/import.csv', {
+      method: 'POST',
+      body: JSON.stringify({ csv }),
+    }),
+
+  deletePreciousHolding: (id: number) =>
+    requestJson<{ data: { ok: boolean } }>(`/api/precious/holdings/${id}`, {
+      method: 'DELETE',
+    }),
+
+  createPreciousSource: (payload: {
+    name: string;
+    asset_type: PreciousAssetType;
+    url: string;
+    config?: PreciousPriceSourceConfig;
+  }) =>
+    requestJson<{ data: PreciousPriceSourceRecord }>('/api/precious/sources', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  updatePreciousSource: (
+    id: number,
+    patch: { enabled?: boolean; name?: string; url?: string; config?: PreciousPriceSourceConfig },
+  ) =>
+    requestJson<{ data: PreciousPriceSourceRecord }>(`/api/precious/sources/${id}`, {
+      method: 'PATCH',
+      body: JSON.stringify(patch),
+    }),
+
+  deletePreciousSource: (id: number) =>
+    requestJson<{ data: { ok: boolean } }>(`/api/precious/sources/${id}`, {
+      method: 'DELETE',
+    }),
+
+  testPreciousSource: (id: number) =>
+    requestJson<{ data: { quotes: PreciousQuoteRecord[] } }>(`/api/precious/sources/${id}/test`, {
+      method: 'POST',
+    }),
+
   listBankAccounts: () => requestJson<{ data: BankAccountRecord[] }>('/api/bank-accounts'),
 
   createBankAccount: (payload: {
     bank_code: string;
+    bank_name?: string;
+    bank_bin?: string;
     account_number: string;
     account_holder: string;
     default_prefix?: string;
     aliases?: string[] | string;
+    account_type?: BankAccountType;
+    credit_limit?: number;
+    statement_day?: number | null;
+    payment_due_day?: number | null;
+    cashback_rate_pct?: number;
+    cashback_cap_monthly?: number;
+    due_reminder_enabled?: boolean;
+    due_reminder_days_before?: number;
     is_default?: boolean;
   }) =>
     requestJson<{ data: BankAccountRecord[] }>('/api/bank-accounts', {
@@ -537,7 +726,17 @@ export const api = {
   updateBankAccount: (
     id: number,
     payload: {
-      aliases: string[] | string;
+      aliases?: string[] | string;
+      account_holder?: string;
+      default_prefix?: string;
+      account_type?: BankAccountType;
+      credit_limit?: number;
+      statement_day?: number | null;
+      payment_due_day?: number | null;
+      cashback_rate_pct?: number;
+      cashback_cap_monthly?: number;
+      due_reminder_enabled?: boolean;
+      due_reminder_days_before?: number;
     },
   ) =>
     requestJson<{ data: BankAccountRecord[] }>(`/api/bank-accounts/${id}`, {
@@ -547,10 +746,59 @@ export const api = {
 
   setDefaultBankAccount: (id: number) =>
     requestJson<{ data: BankAccountRecord[] }>(`/api/bank-accounts/${id}/default`, { method: 'POST' }),
-  deleteBankAccount: (id: number) =>
-    requestJson<{ ok: boolean }>(`/api/bank-accounts/${id}`, { method: 'DELETE' }),
+
+  deleteBankAccount: (id: number, deleteTransactions = false) =>
+    requestJson<{ ok: boolean; data?: { ok: boolean; deleted_transactions: number } }>(
+      `/api/bank-accounts/${id}${deleteTransactions ? '?delete_transactions=true' : ''}`,
+      { method: 'DELETE' },
+    ),
 
   getSettings: () => requestJson<{ data: AppSettingsWithOtter }>('/api/settings'),
+
+  revealAiKey: () =>
+    requestJson<{ ok: boolean; data: { ai_custom_api_key: string; catalog_api_key?: string } }>(
+      '/api/settings/reveal-ai-key',
+    ),
+
+  revealTelegramWebhookSecret: () =>
+    requestJson<{ ok: boolean; data: { telegram_webhook_secret: string } }>(
+      '/api/settings/reveal-telegram-webhook-secret',
+    ),
+
+  resetSelectedData: (payload: { scopes: string[]; reset_sequence: boolean; password: string }) =>
+    requestJson<{
+      ok: boolean;
+      data: { cleared_scopes: string[]; cleared_tables: string[]; reset_sequence: boolean };
+    }>('/api/settings/reset-data', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  exportBackup: (includeSecrets = true) =>
+    requestJson<{ data: FullBackupPayload }>(`/api/backup?include_secrets=${includeSecrets ? '1' : '0'}`),
+
+  listS3Backups: () => requestJson<{ data: S3BackupItem[] }>('/api/backup/s3/list'),
+
+  uploadS3Backup: (includeSecrets = true, password?: string) =>
+    requestJson<{
+      ok: boolean;
+      data: { key: string; size: number; encrypted?: boolean; exported_at: string; counts: Record<string, number> };
+    }>('/api/backup/s3/upload', {
+      method: 'POST',
+      body: JSON.stringify({ include_secrets: includeSecrets, password: password || undefined }),
+    }),
+
+  restoreS3Backup: (key: string, password?: string) =>
+    requestJson<{ ok: boolean; data: RestoreBackupResult }>('/api/backup/s3/restore', {
+      method: 'POST',
+      body: JSON.stringify({ key, password: password || undefined }),
+    }),
+
+  restoreBackup: (backup: FullBackupPayload | Record<string, unknown>, password?: string) =>
+    requestJson<{ ok: boolean; data: RestoreBackupResult }>('/api/restore', {
+      method: 'POST',
+      body: JSON.stringify({ backup, password: password || undefined }),
+    }),
 
   updateSettings: (patch: Partial<AppSettingsWithOtter>) =>
     requestJson<{ data: AppSettingsWithOtter }>('/api/settings', {

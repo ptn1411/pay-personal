@@ -1,4 +1,7 @@
 import { DEFAULT_AI_MODEL } from '../shared/ai-model';
+import { findInvalidDomainTokens, parseAllowedDomains } from '../shared/allowed-domains';
+import { normalizeDashboardLayout } from '../shared/dashboard-layout';
+import { normalizeMobileQuickNav } from '../shared/mobile-quick-nav';
 import { normalizeReportExcludeRules } from '../shared/report-exclude';
 import type {
   AccountBalanceSummary,
@@ -65,6 +68,10 @@ export function redactSettingsForClient(settings: AppSettings): AppSettings {
     ai_custom_api_key: maskSecretPreview(settings.ai_custom_api_key),
     catalog_api_key: maskSecretPreview(settings.catalog_api_key),
     telegram_bot_token: maskSecretPreview(settings.telegram_bot_token),
+    telegram_webhook_has_secret: Boolean(settings.telegram_webhook_secret),
+    telegram_webhook_secret: maskSecretPreview(settings.telegram_webhook_secret),
+    backup_s3_has_secret: Boolean(settings.backup_s3_secret_key),
+    backup_s3_secret_key: maskSecretPreview(settings.backup_s3_secret_key),
   };
 }
 
@@ -74,6 +81,10 @@ const dashboardCache = new WeakMap<D1Database, { value?: DashboardSummary; expir
 
 export function invalidateDashboardCache(db: D1Database): void {
   dashboardCache.delete(db);
+}
+
+export function invalidateTransactionCaches(db: D1Database): void {
+  invalidateDashboardCache(db);
 }
 
 const ftsAvailableDbs = new WeakSet<object>();
@@ -619,6 +630,148 @@ async function runEnsureSchema(db: D1Database, dbKey: object): Promise<void> {
   }
   if (initFollowups.length > 0) {
     await db.batch(initFollowups);
+  }
+
+
+  // Migrate bank_accounts with credit-card columns if missing
+  const bankAccInfo = await db.prepare('PRAGMA table_info(bank_accounts)').all<{ name: string }>();
+  if (bankAccInfo.results.length > 0) {
+    const baCols = new Set(bankAccInfo.results.map((r) => String(r.name)));
+    if (!baCols.has('account_type')) {
+      await db.prepare("ALTER TABLE bank_accounts ADD COLUMN account_type TEXT NOT NULL DEFAULT 'bank'").run();
+    }
+    if (!baCols.has('credit_limit')) {
+      await db.prepare('ALTER TABLE bank_accounts ADD COLUMN credit_limit INTEGER NOT NULL DEFAULT 0').run();
+    }
+    if (!baCols.has('statement_day')) {
+      await db.prepare('ALTER TABLE bank_accounts ADD COLUMN statement_day INTEGER').run();
+    }
+    if (!baCols.has('payment_due_day')) {
+      await db.prepare('ALTER TABLE bank_accounts ADD COLUMN payment_due_day INTEGER').run();
+    }
+    if (!baCols.has('last_due_notified_cycle')) {
+      await db.prepare('ALTER TABLE bank_accounts ADD COLUMN last_due_notified_cycle TEXT').run();
+    }
+    if (!baCols.has('cashback_rate_pct')) {
+      await db.prepare('ALTER TABLE bank_accounts ADD COLUMN cashback_rate_pct REAL NOT NULL DEFAULT 0').run();
+    }
+    if (!baCols.has('cashback_cap_monthly')) {
+      await db.prepare('ALTER TABLE bank_accounts ADD COLUMN cashback_cap_monthly INTEGER NOT NULL DEFAULT 0').run();
+    }
+    if (!baCols.has('due_reminder_enabled')) {
+      await db.prepare('ALTER TABLE bank_accounts ADD COLUMN due_reminder_enabled INTEGER NOT NULL DEFAULT 0').run();
+    }
+    if (!baCols.has('due_reminder_days_before')) {
+      await db.prepare('ALTER TABLE bank_accounts ADD COLUMN due_reminder_days_before INTEGER NOT NULL DEFAULT 3').run();
+    }
+  }
+
+  await db.batch([
+    db.prepare(`CREATE TABLE IF NOT EXISTS credit_card_installments (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      card_id INTEGER NOT NULL,
+      title TEXT NOT NULL,
+      total_amount INTEGER NOT NULL,
+      total_months INTEGER NOT NULL,
+      monthly_amount INTEGER NOT NULL,
+      paid_months INTEGER NOT NULL DEFAULT 0,
+      start_date TEXT NOT NULL,
+      note TEXT NOT NULL DEFAULT '',
+      status TEXT NOT NULL DEFAULT 'active',
+      created_at TEXT NOT NULL
+    )`),
+    db.prepare('CREATE INDEX IF NOT EXISTS idx_cc_installments_card ON credit_card_installments(card_id, status)'),
+    db.prepare(`CREATE TABLE IF NOT EXISTS precious_price_sources (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      code TEXT NOT NULL UNIQUE,
+      name TEXT NOT NULL,
+      asset_type TEXT NOT NULL DEFAULT 'gold',
+      source_kind TEXT NOT NULL DEFAULT 'builtin',
+      url TEXT NOT NULL,
+      enabled INTEGER NOT NULL DEFAULT 1,
+      config_json TEXT NOT NULL DEFAULT '{}',
+      last_status TEXT,
+      last_error TEXT,
+      last_fetched_at TEXT,
+      created_at TEXT NOT NULL
+    )`),
+    db.prepare(`CREATE TABLE IF NOT EXISTS precious_quotes (
+      code TEXT PRIMARY KEY,
+      asset_type TEXT NOT NULL,
+      name TEXT NOT NULL,
+      unit TEXT NOT NULL,
+      buy_price REAL NOT NULL DEFAULT 0,
+      sell_price REAL NOT NULL DEFAULT 0,
+      change_buy REAL NOT NULL DEFAULT 0,
+      change_sell REAL NOT NULL DEFAULT 0,
+      source_name TEXT NOT NULL,
+      source_code TEXT,
+      sync_status TEXT NOT NULL DEFAULT 'ok',
+      sync_error TEXT,
+      is_manual INTEGER NOT NULL DEFAULT 0,
+      updated_at TEXT NOT NULL
+    )`),
+    db.prepare(`CREATE TABLE IF NOT EXISTS precious_holdings (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      asset_type TEXT NOT NULL,
+      action TEXT NOT NULL DEFAULT 'buy',
+      quote_code TEXT NOT NULL,
+      brand_name TEXT NOT NULL,
+      quantity REAL NOT NULL,
+      unit TEXT NOT NULL,
+      unit_price REAL NOT NULL,
+      total_amount REAL NOT NULL,
+      trade_date TEXT NOT NULL,
+      note TEXT,
+      image_data_url TEXT,
+      linked_transaction_id INTEGER,
+      is_hidden INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    )`),
+    db.prepare('CREATE INDEX IF NOT EXISTS idx_precious_holdings_type_date ON precious_holdings (asset_type, trade_date DESC, id DESC)'),
+    db.prepare(`CREATE TABLE IF NOT EXISTS telegram_qr_sessions (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      chat_id TEXT NOT NULL,
+      message_id INTEGER NOT NULL,
+      order_code TEXT NOT NULL,
+      expected_amount INTEGER NOT NULL DEFAULT 0,
+      bank_code TEXT NOT NULL DEFAULT '',
+      account_number TEXT NOT NULL DEFAULT '',
+      account_holder TEXT NOT NULL DEFAULT '',
+      status TEXT NOT NULL DEFAULT 'pending',
+      expires_at TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    )`),
+    db.prepare('CREATE INDEX IF NOT EXISTS idx_tg_qr_sessions_status ON telegram_qr_sessions(status, expires_at)'),
+  ]);
+
+  const pqInfo = await db.prepare('PRAGMA table_info(precious_quotes)').all<Record<string, unknown>>();
+  if (pqInfo.results.length > 0) {
+    const pqCols = new Set(pqInfo.results.map((r) => String(r.name)));
+    if (!pqCols.has('source_code')) {
+      await db.prepare('ALTER TABLE precious_quotes ADD COLUMN source_code TEXT').run();
+    }
+    if (!pqCols.has('sync_status')) {
+      await db.prepare("ALTER TABLE precious_quotes ADD COLUMN sync_status TEXT NOT NULL DEFAULT 'ok'").run();
+    }
+    if (!pqCols.has('sync_error')) {
+      await db.prepare('ALTER TABLE precious_quotes ADD COLUMN sync_error TEXT').run();
+    }
+  }
+
+  const phInfo = await db.prepare('PRAGMA table_info(precious_holdings)').all<Record<string, unknown>>();
+  if (phInfo.results.length > 0) {
+    const phCols = new Set(phInfo.results.map((r) => String(r.name)));
+    if (!phCols.has('image_data_url')) {
+      await db.prepare('ALTER TABLE precious_holdings ADD COLUMN image_data_url TEXT').run();
+    }
+    if (!phCols.has('linked_transaction_id')) {
+      await db.prepare('ALTER TABLE precious_holdings ADD COLUMN linked_transaction_id INTEGER').run();
+    }
+    if (!phCols.has('is_hidden')) {
+      await db.prepare('ALTER TABLE precious_holdings ADD COLUMN is_hidden INTEGER NOT NULL DEFAULT 0').run();
+    }
   }
 
   initializedDbs.add(dbKey);
@@ -1184,6 +1337,120 @@ export async function getSettings(db: D1Database, env: Env): Promise<AppSettings
     admin_allowed_emails: adminAllowedEmails,
     inbound_email_address: map.get('inbound_email_address') ?? '',
     email_backup_forward_to: map.get('email_backup_forward_to') ?? '',
+    telegram_allowed_users: parseJsonArray(map.get('telegram_allowed_users')),
+    telegram_webhook_secret: map.get('telegram_webhook_secret') || '',
+    telegram_webhook_has_secret: Boolean(map.get('telegram_webhook_secret')),
+    telegram_qr_ttl_minutes: Math.min(1440, Math.max(1, Number(map.get('telegram_qr_ttl_minutes') || 10) || 10)),
+    telegram_hidden_chat_id: map.get('telegram_hidden_chat_id') || '',
+    telegram_hidden_mode:
+      map.get('telegram_hidden_mode') === 'parallel' || map.get('telegram_hidden_mode') === 'only_hidden'
+        ? (map.get('telegram_hidden_mode') as 'parallel' | 'only_hidden')
+        : 'same',
+    credit_card_reminder_time: map.get('credit_card_reminder_time') || '08:00',
+    auto_create_credit_cards: map.get('auto_create_credit_cards') === 'true',
+    search_debounce_ms: (() => {
+      const raw = map.has('search_debounce_ms') ? Number(map.get('search_debounce_ms')) : 250;
+      return Number.isFinite(raw) ? Math.min(5000, Math.max(0, Math.round(raw))) : 250;
+    })(),
+    dedupe_window_seconds: (() => {
+      const raw = map.has('dedupe_window_seconds') ? Number(map.get('dedupe_window_seconds')) : 600;
+      return Number.isFinite(raw) ? Math.min(86400, Math.max(0, Math.round(raw))) : 600;
+    })(),
+    precious_cron_minutes: (() => {
+      const raw = map.has('precious_cron_minutes') ? Number(map.get('precious_cron_minutes')) : 30;
+      return Number.isFinite(raw) ? Math.min(1440, Math.max(0, Math.round(raw))) : 30;
+    })(),
+    precious_last_sync_at: map.get('precious_last_sync_at') || '',
+    precious_telegram_enabled: map.get('precious_telegram_enabled') === 'true',
+    precious_telegram_start_hour: (() => {
+      const raw = map.has('precious_telegram_start_hour') ? Number(map.get('precious_telegram_start_hour')) : 8;
+      return Number.isFinite(raw) ? Math.min(23, Math.max(0, Math.trunc(raw))) : 8;
+    })(),
+    precious_telegram_end_hour: (() => {
+      const raw = map.has('precious_telegram_end_hour') ? Number(map.get('precious_telegram_end_hour')) : 21;
+      return Number.isFinite(raw) ? Math.min(23, Math.max(0, Math.trunc(raw))) : 21;
+    })(),
+    precious_telegram_interval_minutes: (() => {
+      const raw = map.has('precious_telegram_interval_minutes') ? Number(map.get('precious_telegram_interval_minutes')) : 60;
+      return Number.isFinite(raw) ? Math.min(1440, Math.max(5, Math.round(raw))) : 60;
+    })(),
+    precious_telegram_min_change_pct: (() => {
+      const raw = map.has('precious_telegram_min_change_pct') ? Number(map.get('precious_telegram_min_change_pct')) : 0;
+      return Number.isFinite(raw) ? Math.min(50, Math.max(0, raw)) : 0;
+    })(),
+    precious_telegram_schedule_mode: (() => {
+      const m = map.get('precious_telegram_schedule_mode');
+      return m === 'hourly' || m === 'daily' || m === 'weekly' || m === 'monthly' ? m : 'interval';
+    })(),
+    precious_telegram_minute: (() => {
+      const raw = map.has('precious_telegram_minute') ? Number(map.get('precious_telegram_minute')) : 0;
+      return Number.isFinite(raw) ? Math.min(59, Math.max(0, Math.trunc(raw))) : 0;
+    })(),
+    precious_telegram_hour: (() => {
+      const raw = map.has('precious_telegram_hour') ? Number(map.get('precious_telegram_hour')) : 8;
+      return Number.isFinite(raw) ? Math.min(23, Math.max(0, Math.trunc(raw))) : 8;
+    })(),
+    precious_telegram_weekday: (() => {
+      const raw = map.has('precious_telegram_weekday') ? Number(map.get('precious_telegram_weekday')) : 1;
+      return Number.isFinite(raw) ? Math.min(6, Math.max(0, Math.trunc(raw))) : 1;
+    })(),
+    precious_telegram_monthday: (() => {
+      const raw = map.has('precious_telegram_monthday') ? Number(map.get('precious_telegram_monthday')) : 1;
+      return Number.isFinite(raw) ? Math.min(31, Math.max(1, Math.trunc(raw))) : 1;
+    })(),
+    precious_telegram_last_sent_at: map.get('precious_telegram_last_sent_at') || '',
+    precious_telegram_last_snapshot: map.get('precious_telegram_last_snapshot') || '',
+    precious_telegram_quote_codes: (() => {
+      const raw = map.get('precious_telegram_quote_codes');
+      if (!raw) return [];
+      try {
+        const parsed = JSON.parse(raw);
+        return Array.isArray(parsed) ? parsed.map((x) => String(x || '').trim()).filter(Boolean) : [];
+      } catch {
+        return [];
+      }
+    })(),
+    precious_pinned_quote_codes: (() => {
+      const raw = map.get('precious_pinned_quote_codes');
+      if (!raw) return [];
+      try {
+        const parsed = JSON.parse(raw);
+        return Array.isArray(parsed) ? parsed.map((x) => String(x || '').trim()).filter(Boolean).slice(0, 5) : [];
+      } catch {
+        return [];
+      }
+    })(),
+    dashboard_layout: (() => {
+      const raw = map.get('dashboard_layout');
+      if (!raw) return normalizeDashboardLayout(null);
+      try {
+        return normalizeDashboardLayout(JSON.parse(raw));
+      } catch {
+        return normalizeDashboardLayout(null);
+      }
+    })(),
+    mobile_quick_nav: (() => {
+      const raw = map.get('mobile_quick_nav');
+      if (!raw) return normalizeMobileQuickNav(null);
+      try {
+        return normalizeMobileQuickNav(JSON.parse(raw));
+      } catch {
+        return normalizeMobileQuickNav(null);
+      }
+    })(),
+    chart_image_scale: (() => {
+      const raw = map.has('chart_image_scale') ? Number(map.get('chart_image_scale')) : 2;
+      return Number.isFinite(raw) ? Math.min(4, Math.max(1, Math.round(raw))) : 2;
+    })(),
+    backup_s3_endpoint: map.get('backup_s3_endpoint') ?? '',
+    backup_s3_region: map.get('backup_s3_region') || 'auto',
+    backup_s3_bucket: map.get('backup_s3_bucket') ?? '',
+    backup_s3_prefix: map.get('backup_s3_prefix') ?? '',
+    backup_s3_access_key: map.get('backup_s3_access_key') ?? '',
+    backup_s3_secret_key: map.get('backup_s3_secret_key') ?? '',
+    backup_s3_has_secret: Boolean(map.get('backup_s3_secret_key')),
+    domain_lock_enabled: map.get('domain_lock_enabled') === 'true',
+    allowed_domains: parseAllowedDomains(map.get('allowed_domains') ?? ''),
   };
 
   let mapForDb = cachedByEnv;
@@ -1582,6 +1849,173 @@ export async function updateSettings(
     nextBackupForward = cleanFwd;
     entries.push(['email_backup_forward_to', cleanFwd]);
   }
+  if (patch.telegram_allowed_users !== undefined) {
+    const rawList = Array.isArray(patch.telegram_allowed_users)
+      ? patch.telegram_allowed_users
+      : String(patch.telegram_allowed_users || '').split(/[\s,;]+/);
+    const cleanUsers = Array.from(
+      new Set(rawList.map((u) => String(u).trim()).filter((u) => /^-?\d{4,20}$/.test(u))),
+    );
+    entries.push(['telegram_allowed_users', JSON.stringify(cleanUsers)]);
+  }
+  if (patch.telegram_webhook_secret !== undefined) {
+    const cleanSec = String(patch.telegram_webhook_secret || '').trim();
+    if (cleanSec) entries.push(['telegram_webhook_secret', cleanSec]);
+  }
+  if (patch.telegram_qr_ttl_minutes !== undefined) {
+    const ttl = Math.min(1440, Math.max(1, Math.round(Number(patch.telegram_qr_ttl_minutes) || 10)));
+    entries.push(['telegram_qr_ttl_minutes', String(ttl)]);
+  }
+  if (patch.telegram_hidden_chat_id !== undefined) {
+    entries.push(['telegram_hidden_chat_id', String(patch.telegram_hidden_chat_id || '').trim()]);
+  }
+  if (patch.telegram_hidden_mode !== undefined) {
+    const rawMode = String(patch.telegram_hidden_mode || '').trim();
+    const cleanMode = rawMode === 'parallel' || rawMode === 'only_hidden' ? rawMode : 'same';
+    entries.push(['telegram_hidden_mode', cleanMode]);
+  }
+  if (patch.credit_card_reminder_time !== undefined) {
+    const m = String(patch.credit_card_reminder_time || '').trim().match(/^(\d{1,2}):(\d{2})$/);
+    const hh = m ? Math.min(23, Math.max(0, Number(m[1]))) : 8;
+    const mm = m ? Math.min(59, Math.max(0, Number(m[2]))) : 0;
+    entries.push(['credit_card_reminder_time', `${String(hh).padStart(2, '0')}:${String(mm).padStart(2, '0')}`]);
+  }
+  if (patch.auto_create_credit_cards !== undefined) {
+    entries.push(['auto_create_credit_cards', patch.auto_create_credit_cards ? 'true' : 'false']);
+  }
+  if (patch.search_debounce_ms !== undefined) {
+    const n = Number(patch.search_debounce_ms);
+    if (!Number.isFinite(n) || n < 0 || n > 5000) {
+      throw new Error('Độ trễ tìm kiếm tự động phải từ 0 đến 5000 ms');
+    }
+    entries.push(['search_debounce_ms', String(Math.round(n))]);
+  }
+  if (patch.dedupe_window_seconds !== undefined) {
+    const n = Number(patch.dedupe_window_seconds);
+    if (!Number.isFinite(n) || n < 0 || n > 86400) {
+      throw new Error('Thời gian cửa sổ chống trùng phải từ 0 giây đến 24 giờ (86400 giây)');
+    }
+    entries.push(['dedupe_window_seconds', String(Math.round(n))]);
+  }
+  if (patch.precious_cron_minutes !== undefined) {
+    const n = Number(patch.precious_cron_minutes);
+    if (!Number.isFinite(n) || n < 0 || n > 1440) {
+      throw new Error('Tần suất cập nhật giá vàng/bạc/ngoại tệ phải từ 0 đến 1440 phút');
+    }
+    entries.push(['precious_cron_minutes', String(Math.round(n))]);
+  }
+  if (patch.precious_last_sync_at !== undefined) {
+    entries.push(['precious_last_sync_at', String(patch.precious_last_sync_at || '').slice(0, 64)]);
+  }
+  if (patch.precious_telegram_enabled !== undefined) {
+    entries.push(['precious_telegram_enabled', patch.precious_telegram_enabled ? 'true' : 'false']);
+  }
+  if (patch.precious_telegram_start_hour !== undefined) {
+    const h = Math.min(23, Math.max(0, Math.trunc(Number(patch.precious_telegram_start_hour) || 0)));
+    entries.push(['precious_telegram_start_hour', String(h)]);
+  }
+  if (patch.precious_telegram_end_hour !== undefined) {
+    const h = Math.min(23, Math.max(0, Math.trunc(Number(patch.precious_telegram_end_hour) || 0)));
+    entries.push(['precious_telegram_end_hour', String(h)]);
+  }
+  if (patch.precious_telegram_interval_minutes !== undefined) {
+    const m = Math.min(1440, Math.max(5, Math.round(Number(patch.precious_telegram_interval_minutes) || 60)));
+    entries.push(['precious_telegram_interval_minutes', String(m)]);
+  }
+  if (patch.precious_telegram_min_change_pct !== undefined) {
+    const pct = Math.min(50, Math.max(0, Number(patch.precious_telegram_min_change_pct) || 0));
+    entries.push(['precious_telegram_min_change_pct', String(pct)]);
+  }
+  if (patch.precious_telegram_schedule_mode !== undefined) {
+    const m = patch.precious_telegram_schedule_mode;
+    const valid = m === 'hourly' || m === 'daily' || m === 'weekly' || m === 'monthly' ? m : 'interval';
+    entries.push(['precious_telegram_schedule_mode', valid]);
+  }
+  if (patch.precious_telegram_minute !== undefined) {
+    const m = Math.min(59, Math.max(0, Math.trunc(Number(patch.precious_telegram_minute) || 0)));
+    entries.push(['precious_telegram_minute', String(m)]);
+  }
+  if (patch.precious_telegram_hour !== undefined) {
+    const h = Math.min(23, Math.max(0, Math.trunc(Number(patch.precious_telegram_hour) || 0)));
+    entries.push(['precious_telegram_hour', String(h)]);
+  }
+  if (patch.precious_telegram_weekday !== undefined) {
+    const w = Math.min(6, Math.max(0, Math.trunc(Number(patch.precious_telegram_weekday) || 0)));
+    entries.push(['precious_telegram_weekday', String(w)]);
+  }
+  if (patch.precious_telegram_monthday !== undefined) {
+    const md = Math.min(31, Math.max(1, Math.trunc(Number(patch.precious_telegram_monthday) || 1)));
+    entries.push(['precious_telegram_monthday', String(md)]);
+  }
+  if (patch.precious_telegram_last_sent_at !== undefined) {
+    entries.push(['precious_telegram_last_sent_at', String(patch.precious_telegram_last_sent_at || '').slice(0, 64)]);
+  }
+  if (patch.precious_telegram_last_snapshot !== undefined) {
+    entries.push(['precious_telegram_last_snapshot', String(patch.precious_telegram_last_snapshot || '').slice(0, 16000)]);
+  }
+  if (patch.precious_telegram_quote_codes !== undefined) {
+    const clean = Array.isArray(patch.precious_telegram_quote_codes)
+      ? Array.from(new Set(patch.precious_telegram_quote_codes.map((x) => String(x || '').trim()).filter(Boolean))).slice(0, 60)
+      : [];
+    entries.push(['precious_telegram_quote_codes', JSON.stringify(clean)]);
+  }
+  if (patch.precious_pinned_quote_codes !== undefined) {
+    const clean = Array.isArray(patch.precious_pinned_quote_codes)
+      ? Array.from(new Set(patch.precious_pinned_quote_codes.map((x) => String(x || '').trim()).filter(Boolean))).slice(0, 5)
+      : [];
+    entries.push(['precious_pinned_quote_codes', JSON.stringify(clean)]);
+  }
+  if (patch.dashboard_layout !== undefined) {
+    entries.push(['dashboard_layout', JSON.stringify(normalizeDashboardLayout(patch.dashboard_layout))]);
+  }
+  if (patch.mobile_quick_nav !== undefined) {
+    entries.push(['mobile_quick_nav', JSON.stringify(normalizeMobileQuickNav(patch.mobile_quick_nav))]);
+  }
+  if (patch.chart_image_scale !== undefined) {
+    const n = Number(patch.chart_image_scale);
+    if (!Number.isFinite(n) || n < 1 || n > 4) {
+      throw new Error('Chất lượng ảnh biểu đồ phải từ 1x đến 4x');
+    }
+    entries.push(['chart_image_scale', String(Math.min(4, Math.max(1, Math.round(n))))]);
+  }
+  if (patch.backup_s3_endpoint !== undefined) {
+    const ep = String(patch.backup_s3_endpoint || '').trim().replace(/\/+$/, '').slice(0, 300);
+    if (ep && !/^https?:\/\//i.test(ep)) {
+      throw new Error('Endpoint S3 / R2 phải bắt đầu bằng https://');
+    }
+    entries.push(['backup_s3_endpoint', ep]);
+  }
+  if (patch.backup_s3_region !== undefined) {
+    entries.push(['backup_s3_region', (String(patch.backup_s3_region || '').trim() || 'auto').slice(0, 60)]);
+  }
+  if (patch.backup_s3_bucket !== undefined) {
+    entries.push(['backup_s3_bucket', String(patch.backup_s3_bucket || '').trim().slice(0, 120)]);
+  }
+  if (patch.backup_s3_prefix !== undefined) {
+    entries.push(['backup_s3_prefix', String(patch.backup_s3_prefix || '').trim().replace(/^\/+/, '').slice(0, 120)]);
+  }
+  if (patch.backup_s3_access_key !== undefined) {
+    entries.push(['backup_s3_access_key', String(patch.backup_s3_access_key || '').trim().slice(0, 200)]);
+  }
+  if (patch.backup_s3_secret_key !== undefined) {
+    const rawSecret = String(patch.backup_s3_secret_key || '').trim();
+    if (rawSecret && !isMaskedSecretPlaceholder(rawSecret)) {
+      entries.push(['backup_s3_secret_key', rawSecret.slice(0, 300)]);
+    } else if (rawSecret === '') {
+      entries.push(['backup_s3_secret_key', '']);
+    }
+  }
+  if (patch.allowed_domains !== undefined) {
+    const invalidDomains = findInvalidDomainTokens(patch.allowed_domains);
+    if (invalidDomains.length > 0) {
+      throw new Error(`Tên miền không hợp lệ: ${invalidDomains.slice(0, 3).join(', ')}`);
+    }
+    const cleanDomains = parseAllowedDomains(patch.allowed_domains);
+    entries.push(['allowed_domains', JSON.stringify(cleanDomains)]);
+  }
+  if (patch.domain_lock_enabled !== undefined) {
+    entries.push(['domain_lock_enabled', patch.domain_lock_enabled ? 'true' : 'false']);
+  }
 
   if (nextInboundEmail !== undefined || nextBackupForward !== undefined) {
     const currentSettings = await getSettings(db, env);
@@ -1656,6 +2090,7 @@ export async function saveUniversalParserConfig(
 
 export interface TransactionQueryFilters {
   tag_id?: number;
+  tag_ids?: number[];
   report_visibility?: string;
   page?: number;
   limit?: number;
@@ -1748,7 +2183,15 @@ export function buildTransactionWhere(
     }
   }
 
-  if (filters.tag_id && Number.isSafeInteger(filters.tag_id) && filters.tag_id > 0) {
+  const cleanTagIds = Array.isArray(filters.tag_ids)
+    ? Array.from(new Set(filters.tag_ids.filter((id) => Number.isSafeInteger(id) && id > 0)))
+    : [];
+  if (cleanTagIds.length > 0) {
+    clauses.push(
+      `id IN (SELECT transaction_id FROM transaction_tag_links WHERE tag_id IN (${cleanTagIds.map(() => '?').join(', ')}))`,
+    );
+    params.push(...cleanTagIds);
+  } else if (filters.tag_id && Number.isSafeInteger(filters.tag_id) && filters.tag_id > 0) {
     clauses.push('id IN (SELECT transaction_id FROM transaction_tag_links WHERE tag_id = ?)');
     params.push(filters.tag_id);
   }
@@ -2130,7 +2573,7 @@ const BANK_ACCOUNTS_SQL = `SELECT b.*, (SELECT json_group_array(alias) FROM
     (SELECT alias FROM bank_account_aliases WHERE account_id = b.id ORDER BY position)
   ) AS aliases_json FROM bank_accounts b ORDER BY is_default DESC, id ASC`;
 
-function mapBankAccountRow(r: Record<string, unknown>): BankAccountRecord {
+export function mapBankAccountRow(r: Record<string, unknown>): BankAccountRecord {
   return {
     id: Number(r.id),
     bank_code: String(r.bank_code),
@@ -2140,6 +2583,16 @@ function mapBankAccountRow(r: Record<string, unknown>): BankAccountRecord {
     account_holder: String(r.account_holder),
     aliases: JSON.parse(String(r.aliases_json || '[]')),
     default_prefix: String(r.default_prefix || 'DH'),
+    account_type: (r.account_type === 'credit_card' || r.account_type === 'ewallet' ? r.account_type : 'bank'),
+    credit_limit: Math.max(0, Number(r.credit_limit || 0)),
+    statement_day: r.statement_day !== null && r.statement_day !== undefined ? Number(r.statement_day) : null,
+    payment_due_day: r.payment_due_day !== null && r.payment_due_day !== undefined ? Number(r.payment_due_day) : null,
+    cashback_rate_pct: Math.max(0, Number(r.cashback_rate_pct || 0)),
+    cashback_cap_monthly: Math.max(0, Number(r.cashback_cap_monthly || 0)),
+    due_reminder_enabled: Boolean(Number(r.due_reminder_enabled || 0)),
+    due_reminder_days_before: r.due_reminder_days_before !== null && r.due_reminder_days_before !== undefined
+      ? Math.max(0, Math.min(30, Number(r.due_reminder_days_before)))
+      : 3,
     is_default: Boolean(Number(r.is_default)),
     created_at: String(r.created_at || ''),
   };
@@ -3585,3 +4038,5 @@ export async function deleteMcpOauthClient(db: D1Database, clientId: string): Pr
 }
 
 export { mapDeliveryRow, mapTransactionRow, mapWebhookRow };
+export * from './db-maintenance';
+export * from './credit-cards-db';

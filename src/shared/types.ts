@@ -1,3 +1,5 @@
+import type { MobileQuickNavItem } from './mobile-quick-nav';
+import type { DashboardLayoutConfig } from './dashboard-layout';
 export type TransactionDirection = 'credit' | 'debit';
 export type WebhookPayloadFormat = 'sepay' | 'standard' | 'custom';
 export type WebhookAuthType = 'hmac' | 'api_key' | 'bearer' | 'none';
@@ -36,19 +38,7 @@ export interface TransactionTagRecord {
   created_at: string;
 }
 
-export interface ReportExcludeRule {
-  id: string;
-  name: string;
-  enabled: boolean;
-  keyword?: string;
-  bank_code?: string;
-  account_number?: string;
-  transaction_type?: 'all' | 'credit' | 'debit';
-}
-
 export interface TransactionRecord {
-  exclude_from_report?: boolean;
-  tags?: TransactionTagRecord[];
   id: number;
   order_id: string | null;
   reference_code: string | null;
@@ -63,9 +53,11 @@ export interface TransactionRecord {
   balance_after: number | null;
   source: string;
   webhook_status: string;
+  exclude_from_report?: boolean;
   raw_data: string | null;
   created_at: string;
   deliveries?: WebhookDeliveryRecord[];
+  tags?: TransactionTagRecord[];
   linked_debt?: {
     id: number;
     direction: DebtDirection;
@@ -78,7 +70,6 @@ export interface TransactionRecord {
 }
 
 export interface UpdateTransactionInput {
-  exclude_from_report?: boolean;
   amount?: number;
   transaction_type?: TransactionDirection;
   bank_code?: string;
@@ -90,7 +81,9 @@ export interface UpdateTransactionInput {
   description?: string | null;
   balance_after?: number | null;
   transaction_date?: string;
+  exclude_from_report?: boolean;
   resend_webhooks?: boolean;
+  tag_ids?: number[];
 }
 
 export interface InboundEventRecord {
@@ -153,19 +146,9 @@ export interface WebhookDeliveryRecord {
   created_at: string;
 }
 
-export interface KnownAccountOption {
-  id: string;
-  bank_code: string;
-  bank_name: string;
-  account_number: string;
-  account_holder: string | null;
-  aliases?: string[];
-  is_saved: boolean;
-  is_default: boolean;
-}
+export type BankAccountType = 'bank' | 'credit_card' | 'ewallet';
 
 export interface BankAccountRecord {
-  aliases?: string[];
   id: number;
   bank_code: string;
   bank_bin: string;
@@ -173,8 +156,57 @@ export interface BankAccountRecord {
   account_number: string;
   account_holder: string;
   default_prefix: string;
+  aliases?: string[];
+  account_type?: BankAccountType;
+  credit_limit?: number;
+  statement_day?: number | null;
+  payment_due_day?: number | null;
+  cashback_rate_pct?: number;
+  cashback_cap_monthly?: number;
+  due_reminder_enabled?: boolean;
+  due_reminder_days_before?: number;
   is_default: boolean;
   created_at: string;
+}
+
+export interface CreditCardInstallmentRecord {
+  id: number;
+  card_id: number;
+  title: string;
+  total_amount: number;
+  total_months: number;
+  monthly_amount: number;
+  paid_months: number;
+  start_date: string;
+  note: string;
+  status: 'active' | 'completed';
+  created_at: string;
+}
+
+export interface CreditCardSummary {
+  card: BankAccountRecord;
+  credit_limit: number;
+  statement_day: number;
+  payment_due_day: number | null;
+  cashback_rate_pct: number;
+  cashback_cap_monthly: number;
+  estimated_cashback: number;
+  billed_amount: number;
+  unbilled_amount: number;
+  total_debt: number;
+  available_credit: number;
+  utilization_pct: number;
+  installment_monthly_due: number;
+  installment_remaining_total: number;
+  installments: CreditCardInstallmentRecord[];
+  statement_date: string;
+  next_statement_date: string;
+  due_date: string;
+  days_until_due: number;
+  due_reminder_enabled: boolean;
+  due_reminder_days_before: number;
+  cycle_key: string;
+  recent_transactions: TransactionRecord[];
 }
 
 export type PaymentLinkStatus = 'pending' | 'underpaid' | 'paid' | 'overpaid' | 'expired' | 'cancelled';
@@ -366,6 +398,7 @@ export interface AdminPasskey {
 export type AdminPasswordSource = 'env' | 'custom' | 'generated';
 export type McpToolGroupId = 'ledger' | 'pos_qr' | 'studio' | 'ops';
 export type AiProviderMode = 'workers_ai' | 'openai_compatible';
+export type TelegramHiddenRoutingMode = 'same' | 'parallel' | 'only_hidden';
 
 export interface AdminSessionRecord {
   id: number;
@@ -399,6 +432,13 @@ export interface AppSettings {
   telegram_bot_token: string;
   telegram_chat_id: string;
   telegram_enabled: boolean;
+  telegram_allowed_users: string[];
+  telegram_webhook_secret?: string;
+  telegram_webhook_has_secret?: boolean;
+  telegram_qr_ttl_minutes: number;
+  telegram_hidden_chat_id?: string;
+  telegram_hidden_mode?: TelegramHiddenRoutingMode;
+  report_exclude_rules?: ReportExcludeRule[];
   ai_fallback_enabled: boolean;
   ai_model: string;
   ai_provider: AiProviderMode;
@@ -409,6 +449,36 @@ export interface AppSettings {
   ai_custom_vision_model: string;
   ai_workers_fallback: boolean;
   ai_fallback_telegram_notify?: boolean;
+  credit_card_reminder_time?: string;
+  auto_create_credit_cards?: boolean;
+  search_debounce_ms?: number;
+  dedupe_window_seconds?: number;
+  precious_cron_minutes?: number;
+  precious_last_sync_at?: string;
+  precious_telegram_enabled?: boolean;
+  precious_telegram_start_hour?: number;
+  precious_telegram_end_hour?: number;
+  precious_telegram_interval_minutes?: number;
+  precious_telegram_min_change_pct?: number;
+  precious_telegram_schedule_mode?: 'interval' | 'hourly' | 'daily' | 'weekly' | 'monthly';
+  precious_telegram_minute?: number;
+  precious_telegram_hour?: number;
+  precious_telegram_weekday?: number;
+  precious_telegram_monthday?: number;
+  precious_telegram_last_sent_at?: string;
+  precious_telegram_last_snapshot?: string;
+  precious_telegram_quote_codes?: string[];
+  precious_pinned_quote_codes?: string[];
+  dashboard_layout?: DashboardLayoutConfig;
+  mobile_quick_nav?: MobileQuickNavItem[];
+  chart_image_scale?: number;
+  backup_s3_endpoint?: string;
+  backup_s3_region?: string;
+  backup_s3_bucket?: string;
+  backup_s3_prefix?: string;
+  backup_s3_access_key?: string;
+  backup_s3_secret_key?: string;
+  backup_s3_has_secret?: boolean;
   staff_viewer_enabled: boolean;
   staff_viewer_token: string;
   staff_allowed_banks: string[];
@@ -422,7 +492,6 @@ export interface AppSettings {
   public_mask_customer_name: boolean;
   receipt_footer: string;
   qr_subtitle: string;
-  report_exclude_rules?: ReportExcludeRule[];
   qr_preset_tags: string[];
   bill_prefix: string;
   bill_seq_mode: BillSeqMode;
@@ -443,6 +512,8 @@ export interface AppSettings {
   admin_allowed_emails: string[];
   inbound_email_address: string;
   email_backup_forward_to: string;
+  domain_lock_enabled: boolean;
+  allowed_domains: string[];
 }
 
 export interface EdgeCapabilities {
@@ -742,6 +813,116 @@ export interface BugReportInitialContext {
   activeTab?: string;
 }
 
+export interface ReportExcludeRule {
+  id: string;
+  name: string;
+  enabled: boolean;
+  keyword?: string;
+  bank_code?: string;
+  account_number?: string;
+  transaction_type?: 'all' | 'credit' | 'debit';
+}
+
+export type DebtDirection = 'lend' | 'borrow';
+
+export type DebtStatus = 'open' | 'partial' | 'settled' | 'cancelled';
+
+export interface DebtPaymentRecord {
+  id: number;
+  debt_id: number;
+  amount: number;
+  paid_at: string;
+  note: string;
+  linked_transaction_id: number | null;
+  created_at: string;
+}
+
+export interface DebtRecord {
+  id: number;
+  direction: DebtDirection;
+  counterparty_name: string;
+  counterparty_phone: string;
+  title: string;
+  principal_amount: number;
+  paid_amount: number;
+  remaining_amount: number;
+  interest_rate: number;
+  status: DebtStatus;
+  started_at: string;
+  due_date: string | null;
+  settled_at: string | null;
+  linked_transaction_id: number | null;
+  note: string;
+  created_at: string;
+  updated_at: string;
+  is_overdue: boolean;
+  is_due_soon: boolean;
+  payments_count?: number;
+  payments?: DebtPaymentRecord[];
+}
+
+export interface DebtSummary {
+  total_lend_principal: number;
+  total_lend_remaining: number;
+  total_borrow_principal: number;
+  total_borrow_remaining: number;
+  net_balance: number;
+  open_lend_count: number;
+  open_borrow_count: number;
+  overdue_count: number;
+  due_soon_count: number;
+  settled_count: number;
+}
+
+export interface CreateDebtInput {
+  request_id?: string | null;
+  direction: DebtDirection;
+  counterparty_name: string;
+  counterparty_phone?: string;
+  title: string;
+  principal_amount: number;
+  interest_rate?: number;
+  started_at?: string;
+  due_date?: string | null;
+  note?: string;
+  linked_transaction_id?: number | null;
+  create_transaction?: boolean;
+}
+
+export interface UpdateDebtInput {
+  direction?: DebtDirection;
+  counterparty_name?: string;
+  counterparty_phone?: string;
+  title?: string;
+  principal_amount?: number;
+  interest_rate?: number;
+  started_at?: string;
+  due_date?: string | null;
+  note?: string;
+  status?: DebtStatus;
+}
+
+export interface CreateDebtPaymentInput {
+  request_id?: string | null;
+  amount: number;
+  paid_at?: string;
+  note?: string;
+  linked_transaction_id?: number | null;
+  create_transaction?: boolean;
+}
+
+export interface KnownAccountOption {
+  id: string;
+  bank_code: string;
+  bank_name: string;
+  account_number: string;
+  account_holder: string | null;
+  aliases?: string[];
+  account_type?: BankAccountType;
+  is_saved: boolean;
+  is_default: boolean;
+}
+
 export type AiTestMode = 'auto' | 'force' | 'off';
 
 export interface ParserAiStatus {
@@ -756,7 +937,7 @@ export interface ParserAiStatus {
 
 export interface DuplicateCheckPreview {
   would_be_duplicate: boolean;
-  reason: 'idempotency_key' | 'reference_code' | 'order_window_10m' | null;
+  reason: 'idempotency_key' | 'reference_code' | 'order_window_10m' | 'balance_window' | 'cross_channel_window' | null;
   matched_transaction_id: number | null;
   derived_event_key: string;
 }
@@ -824,90 +1005,108 @@ export interface AiGeneratedRuleOutcome {
   error?: string;
 }
 
-export type DebtDirection = 'lend' | 'borrow';
+export interface FullBackupPayload {
+  format: 'pay-personal-backup';
+  version: 1;
+  exported_at: string;
+  include_secrets: boolean;
+  counts: Record<string, number>;
+  tables: Record<string, Array<Record<string, unknown>>>;
+}
 
-export type DebtStatus = 'open' | 'partial' | 'settled' | 'cancelled';
+export interface S3BackupItem {
+  key: string;
+  lastModified: string;
+  size: number;
+}
 
-export interface DebtPaymentRecord {
+export interface RestoreBackupResult {
+  restored_at: string;
+  counts: Record<string, number>;
+}
+
+
+export type PreciousAssetType = 'gold' | 'silver' | 'fx' | 'world';
+export type PreciousTradeAction = 'buy' | 'sell';
+
+export interface PreciousQuoteRecord {
+  code: string;
+  asset_type: PreciousAssetType;
+  name: string;
+  unit: string;
+  buy_price: number;
+  sell_price: number;
+  change_buy: number;
+  change_sell: number;
+  source_name: string;
+  source_code?: string | null;
+  sync_status?: 'ok' | 'error';
+  sync_error?: string | null;
+  is_manual: boolean;
+  updated_at: string;
+}
+
+export interface PreciousPriceSourceConfig {
+  item_code?: string;
+  item_name?: string;
+  unit?: string;
+  buy_path?: string;
+  sell_path?: string;
+  scale_multiplier?: number;
+}
+
+export interface PreciousPriceSourceRecord {
   id: number;
-  debt_id: number;
-  amount: number;
-  paid_at: string;
-  note: string;
-  linked_transaction_id: number | null;
+  code: string;
+  name: string;
+  asset_type: PreciousAssetType;
+  source_kind: 'builtin' | 'custom_json';
+  url: string;
+  enabled: boolean;
+  config: PreciousPriceSourceConfig;
+  last_status: string | null;
+  last_error: string | null;
+  last_fetched_at: string | null;
   created_at: string;
 }
 
-export interface DebtRecord {
+export interface PreciousHoldingRecord {
   id: number;
-  direction: DebtDirection;
-  counterparty_name: string;
-  counterparty_phone: string;
-  title: string;
-  principal_amount: number;
-  paid_amount: number;
-  remaining_amount: number;
-  interest_rate: number;
-  status: DebtStatus;
-  started_at: string;
-  due_date: string | null;
-  settled_at: string | null;
-  linked_transaction_id: number | null;
-  note: string;
+  asset_type: 'gold' | 'silver' | 'fx';
+  action: PreciousTradeAction;
+  quote_code: string;
+  brand_name: string;
+  quantity: number;
+  unit: string;
+  unit_price: number;
+  total_amount: number;
+  trade_date: string;
+  note: string | null;
+  image_data_url?: string | null;
+  is_hidden?: boolean;
+  linked_transaction_id?: number | null;
   created_at: string;
   updated_at: string;
-  is_overdue: boolean;
-  is_due_soon: boolean;
-  payments_count?: number;
-  payments?: DebtPaymentRecord[];
 }
 
-export interface DebtSummary {
-  total_lend_principal: number;
-  total_lend_remaining: number;
-  total_borrow_principal: number;
-  total_borrow_remaining: number;
-  net_balance: number;
-  open_lend_count: number;
-  open_borrow_count: number;
-  overdue_count: number;
-  due_soon_count: number;
-  settled_count: number;
+export interface PreciousAssetSummary {
+  asset_type: 'gold' | 'silver' | 'fx';
+  total_cost: number;
+  current_value: number;
+  total_quantity: number;
+  buy_count: number;
+  sell_count: number;
+  avg_cost_price: number;
+  avg_market_price: number;
+  pnl_amount: number;
+  pnl_pct: number;
 }
 
-export interface CreateDebtInput {
-  direction: DebtDirection;
-  counterparty_name: string;
-  counterparty_phone?: string;
-  title: string;
-  principal_amount: number;
-  interest_rate?: number;
-  started_at?: string;
-  due_date?: string | null;
-  note?: string;
-  linked_transaction_id?: number | null;
-  create_transaction?: boolean;
-  request_id?: string;
-}
-
-export interface UpdateDebtInput {
-  direction?: DebtDirection;
-  counterparty_name?: string;
-  counterparty_phone?: string;
-  title?: string;
-  principal_amount?: number;
-  interest_rate?: number;
-  started_at?: string;
-  due_date?: string | null;
-  note?: string;
-  status?: DebtStatus;
-}
-
-export interface CreateDebtPaymentInput {
-  amount: number;
-  paid_at?: string;
-  note?: string;
-  linked_transaction_id?: number | null;
-  create_transaction?: boolean;
-  request_id?: string;
+export interface PreciousOverviewResponse {
+  quotes: PreciousQuoteRecord[];
+  holdings: PreciousHoldingRecord[];
+  sources: PreciousPriceSourceRecord[];
+  summaries: Record<'gold' | 'silver' | 'fx', PreciousAssetSummary>;
+  cron_minutes: number;
+  last_sync_at: string | null;
 }
