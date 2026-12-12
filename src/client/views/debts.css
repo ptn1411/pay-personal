@@ -1,0 +1,38 @@
+dialog.modal-box.debt-dialog {
+  padding: clamp(16px, 4vw, 24px);
+  width: min(600px, calc(100vw - 24px));
+  max-height: calc(100dvh - 32px);
+  overflow: auto;
+}
+
+.debt-view .segmented {
+  flex-wrap: wrap;
+  max-width: 100%;
+}
+
+.debt-view .segmented button {
+  display: inline-flex;
+  gap: 6px;
+  align-items: center;
+  justify-content: center;
+  min-height: 32px;
+}
+
+.debt-view .panel,
+.debt-view .metric-cell,
+.debt-dialog {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+@media (max-width: 560px) {
+  .debt-dialog .form-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .debt-view .segmented {
+    width: 100%;
+  }
+  .debt-view .segmented button {
+    flex: 1 1 auto;
+  }
+}

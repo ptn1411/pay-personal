@@ -284,7 +284,17 @@ pub async fn get_transaction_by_id(
         return error_json(StatusCode::BAD_REQUEST, "ID giao dịch không hợp lệ");
     }
     match get_transaction_detail(&ctx.db, id, &now_iso()).await {
-        Ok(Some(tx)) => json_response(&serde_json::json!({ "data": tx }), StatusCode::OK, &[]),
+        Ok(Some(tx)) => {
+            let mut data = serde_json::json!(tx);
+            if let Some((StatusCode::OK, link)) = super::shared::invoke(
+                &state.env.raw,
+                "runDebts",
+                &serde_json::json!({"transactionId": id}),
+            ).await {
+                data["linked_debt"] = link;
+            }
+            json_response(&serde_json::json!({ "data": data }), StatusCode::OK, &[])
+        }
         Ok(None) => error_json(StatusCode::NOT_FOUND, "Không tìm thấy giao dịch"),
         Err(e) => error_json(StatusCode::INTERNAL_SERVER_ERROR, &e.0),
     }
@@ -320,6 +330,9 @@ pub async fn patch_transaction_by_id(
         }
         Err(UpdateTransactionError::Validation(msg)) => {
             return error_json(StatusCode::BAD_REQUEST, &msg);
+        }
+        Err(UpdateTransactionError::Db(e)) if e.0.contains("debt_link_invalid") => {
+            return error_json(StatusCode::BAD_REQUEST, "Không thể đổi số tiền hoặc chiều thu chi khi đã gắn với sổ vay nợ");
         }
         Err(UpdateTransactionError::Db(e)) => {
             return error_json(StatusCode::INTERNAL_SERVER_ERROR, &e.0);

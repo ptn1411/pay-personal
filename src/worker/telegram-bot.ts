@@ -1,3 +1,5 @@
+import { handleDebtCommand } from './telegram-debts';
+import { linkedDebt } from './debts';
 import type { TransactionRecord } from '../shared/types';
 import { generateVietQRPayload } from '../shared/vietqr';
 import { buildDailyBarSeries, buildPieBreakdown, reportRange, type ReportRow, type ReportChartPeriod, type ReportChartMode } from '../shared/report-charts';
@@ -13,6 +15,7 @@ import { generateRandomSecret } from './crypto';
 import { parseMoney, parseQuickNaturalExpense } from './telegram-input';
 
 export const TELEGRAM_BOT_COMMANDS = [
+  { command: 'no', description: 'Sổ vay nợ, thanh toán và biểu đồ' },
   { command: 'menu', description: 'Mở bảng điều khiển nhanh' },
   { command: 'homnay', description: 'Báo cáo thu chi hôm nay' },
   { command: 'thang', description: 'Báo cáo thu chi tháng này' },
@@ -47,6 +50,7 @@ type Buttons = ReturnType<typeof button>[][];
 const menu = [
   [button('➕ Ghi thu / chi', '/ghinhanh'), button('🧾 Gần nhất', '/ganday')],
   [button('📊 Hôm nay', '/homnay'), button('📅 Tháng này', '/thang'), button('Biểu đồ', '/bieudo')],
+  [button('📒 Sổ vay nợ', '/no')],
   [button('VietQR', '/qr'), button('Link', '/link'), button('CSV', '/xuat')],
   [button('Hộp thư', '/hopthu'), button('Tìm kiếm', '/tim'), button('Trợ giúp', '/help')],
 ];
@@ -154,6 +158,12 @@ export async function handleTelegramWebhookUpdate(
     } else {
       await db.prepare('DELETE FROM settings WHERE key = ?').bind(key).run();
     }
+    if (cmd === '/no' || cmd.startsWith('debt:')) {
+      return await handleDebtCommand(db, cmd, args, {
+        send, prompt, file: upload,
+        html: message => telegramCall(token, 'sendMessage', { chat_id: chat, parse_mode: 'HTML', ...message }),
+      });
+    }
     if (cmd === '/cancel') return send('Đã hủy thao tác.', menu);
     if (cmd === '/id') return send(`User ID ${user}\nChat ID ${chat}`);
     if (cmd === '/start' || cmd === '/menu') return send('Pay Personal · Chọn thao tác', menu);
@@ -183,8 +193,9 @@ export async function handleTelegramWebhookUpdate(
       if (!args) return prompt('/gd', 'Nhập ID giao dịch.');
       const tx = await getTransactionDetail(db, Number(args) || 0);
       if (!tx) return send('Không tìm thấy giao dịch.');
+      const debt = await linkedDebt(db, tx.id);
       return send(`${line(tx)}\n${tx.transaction_date} · ${tx.account_number || 'Tiền mặt'}\n${tx.order_id || ''}`,
-        [[button('Sửa', `edit:${tx.id}`), button('Gần nhất', '/ganday')]]);
+        [[debt ? button(`Sổ nợ #${debt.id}`, `debt:view:${debt.id}`) : button('Gắn vay nợ', `debt:tx:${tx.id}`), button('Sửa', `edit:${tx.id}`), button('Gần nhất', '/ganday')]]);
     }
     if (/^edit:\d+$/.test(cmd)) {
       if (!args) return prompt(cmd, 'Nhập số tiền và mô tả, ví dụ 200k | Ăn sáng');

@@ -46,6 +46,15 @@ export interface TransactionRecord {
   raw_data: string | null;
   created_at: string;
   deliveries?: WebhookDeliveryRecord[];
+  linked_debt?: {
+    id: number;
+    direction: DebtDirection;
+    counterparty_name: string;
+    title: string;
+    status: DebtStatus;
+    remaining_amount: number;
+    link_role: 'origin' | 'payment';
+  } | null;
 }
 
 export interface UpdateTransactionInput {
@@ -726,4 +735,92 @@ export interface AiGeneratedRuleOutcome {
   prompt_used: string;
   raw_reply: string;
   error?: string;
+}
+
+export type DebtDirection = 'lend' | 'borrow';
+
+export type DebtStatus = 'open' | 'partial' | 'settled' | 'cancelled';
+
+export interface DebtPaymentRecord {
+  id: number;
+  debt_id: number;
+  amount: number;
+  paid_at: string;
+  note: string;
+  linked_transaction_id: number | null;
+  created_at: string;
+}
+
+export interface DebtRecord {
+  id: number;
+  direction: DebtDirection;
+  counterparty_name: string;
+  counterparty_phone: string;
+  title: string;
+  principal_amount: number;
+  paid_amount: number;
+  remaining_amount: number;
+  interest_rate: number;
+  status: DebtStatus;
+  started_at: string;
+  due_date: string | null;
+  settled_at: string | null;
+  linked_transaction_id: number | null;
+  note: string;
+  created_at: string;
+  updated_at: string;
+  is_overdue: boolean;
+  is_due_soon: boolean;
+  payments_count?: number;
+  payments?: DebtPaymentRecord[];
+}
+
+export interface DebtSummary {
+  total_lend_principal: number;
+  total_lend_remaining: number;
+  total_borrow_principal: number;
+  total_borrow_remaining: number;
+  net_balance: number;
+  open_lend_count: number;
+  open_borrow_count: number;
+  overdue_count: number;
+  due_soon_count: number;
+  settled_count: number;
+}
+
+export interface CreateDebtInput {
+  direction: DebtDirection;
+  counterparty_name: string;
+  counterparty_phone?: string;
+  title: string;
+  principal_amount: number;
+  interest_rate?: number;
+  started_at?: string;
+  due_date?: string | null;
+  note?: string;
+  linked_transaction_id?: number | null;
+  create_transaction?: boolean;
+  request_id?: string;
+}
+
+export interface UpdateDebtInput {
+  direction?: DebtDirection;
+  counterparty_name?: string;
+  counterparty_phone?: string;
+  title?: string;
+  principal_amount?: number;
+  interest_rate?: number;
+  started_at?: string;
+  due_date?: string | null;
+  note?: string;
+  status?: DebtStatus;
+}
+
+export interface CreateDebtPaymentInput {
+  amount: number;
+  paid_at?: string;
+  note?: string;
+  linked_transaction_id?: number | null;
+  create_transaction?: boolean;
+  request_id?: string;
 }

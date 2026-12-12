@@ -330,6 +330,7 @@ export function TransactionsView({ onInspectTransaction, refreshTrigger }: Trans
               >
                 <option value="">Mọi nguồn</option>
                 <option value="webhook">Điện thoại</option>
+                <option value="debt">Sổ vay nợ</option>
                 <option value="email">Email ngân hàng</option>
               </select>
             </label>
@@ -682,7 +683,7 @@ export function TransactionsView({ onInspectTransaction, refreshTrigger }: Trans
                         </td>
                         <td>
                           <span className="badge badge-neutral">
-                            {tx.source === 'email' ? 'Email' : 'Điện thoại'}
+                            {tx.source === 'debt' ? 'Sổ vay nợ' : tx.source === 'email' ? 'Email' : 'Điện thoại'}
                           </span>
                         </td>
                         <td>

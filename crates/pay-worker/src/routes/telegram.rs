@@ -1,9 +1,7 @@
 use axum::body::Body;
 use axum::response::Response;
 use http::{HeaderMap, Method, StatusCode, Uri};
-use js_sys::{futures::JsFuture, Function, Promise, Reflect};
 use serde_json::{json, Value};
-use wasm_bindgen::JsCast;
 
 use super::ledger_admin::require_admin;
 use crate::middleware::{error_json, json_response, read_bounded_json_body, request_origin};
@@ -51,16 +49,5 @@ pub async fn handle(
 }
 
 pub(crate) async fn invoke(env: &worker::Env, input: &Value) -> Option<(StatusCode, Value)> {
-    let callback = Reflect::get(env.as_ref(), &"runTelegram".into())
-        .ok()?
-        .dyn_into::<Function>()
-        .ok()?;
-    let promise = callback
-        .call1(&wasm_bindgen::JsValue::NULL, &input.to_string().into())
-        .ok()?
-        .dyn_into::<Promise>()
-        .ok()?;
-    let output = JsFuture::from(promise).await.ok()?.as_string()?;
-    let (code, data): (u16, Value) = serde_json::from_str(&output).ok()?;
-    Some((StatusCode::from_u16(code).ok()?, data))
+    super::shared::invoke(env, "runTelegram", input).await
 }

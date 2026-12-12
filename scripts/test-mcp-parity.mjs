@@ -195,6 +195,7 @@ async function checkAdminFeatures(mf, db, rpc, alerts) {
     if (path === 'auth/login') cookie = res.headers.get('set-cookie').split(';')[0];
     return JSON.parse(text);
   }
+  await api('debts', 'GET', undefined, 401);
   await api('auth/login', 'POST', { password: 'fixture-admin' });
   const path = 'bank-accounts';
   const first = await api(path + '/1', 'PUT', { aliases: 'Quỹ chung; quy-chung, Đi chợ' });
@@ -287,6 +288,72 @@ async function checkAdminFeatures(mf, db, rpc, alerts) {
   assert.match(alerts[1].text, /Không thể dùng Workers AI/);
   assert.doesNotMatch(JSON.stringify(alerts), /secret-key|testsecret|PRIVATE_TX/);
   return { accounts, alerts };
+}
+
+async function checkDebtApi(mf, db) {
+  const origin = 'https://parity.test';
+  let cookie = '';
+  async function api(path, method = 'GET', body, expected = 200) {
+    const res = await mf.dispatchFetch(origin + '/api/' + path, {
+      method, headers: { origin, cookie, 'content-type': 'application/json' }, body: JSON.stringify(body),
+    });
+    const text = await res.text();
+    assert.equal(res.status, expected, method + ' ' + path + ' ' + text.slice(0, 220));
+    if (path === 'auth/login') cookie = res.headers.get('set-cookie').split(';')[0];
+    if (path.includes('export.csv')) {
+      assert.match(res.headers.get('content-type'), /text\/csv/);
+      return text;
+    }
+    return JSON.parse(text);
+  }
+  await api('auth/login', 'POST', { password: 'fixture-admin' });
+  const input = {
+    direction: 'lend', counterparty_name: 'Nguyễn Minh', principal_amount: 1500000,
+    started_at: '2026-12-01', due_date: '2026-12-11', title: 'Khoản vay', create_transaction: true, request_id: 'orig1',
+  };
+  const debt = await api('debts', 'POST', input, 201);
+  assert.equal(debt.is_overdue, true);
+  await api('debts', 'POST', input, 400);
+  const url = 'debts/' + debt.id;
+  const tx = (await api('transactions/' + debt.linked_transaction_id)).data;
+  assert.equal(tx.linked_debt.link_role, 'origin');
+  assert.equal(tx.transaction_type, 'debit');
+  await api('transactions/' + tx.id, 'PUT', { amount: tx.amount + 1 }, 400);
+  await api(url, 'PATCH', { principal_amount: 2 }, 400);
+  const due = await api(url, 'PATCH', { due_date: '2026-12-19' });
+  assert.ok(due.is_due_soon);
+  const payments = url + '/payments';
+  const pay = { amount: 500000, request_id: 'retry1', create_transaction: true };
+  const partial = await api(payments, 'POST', pay);
+  assert.equal(partial.remaining_amount, 1000000);
+  await api(payments, 'POST', pay, 400);
+  await api(payments, 'POST', { amount: 1000001 }, 400);
+  const paid = await api(payments, 'POST', { amount: 1000000, paid_at: '2026-12-12' });
+  assert.equal(paid.status, 'settled');
+  const undone = await api(payments + '/' + paid.payments[0].id, 'DELETE');
+  assert.equal(undone.status, 'partial');
+  const cancelled = await api(url, 'PATCH', { status: 'cancelled' });
+  assert.equal(cancelled.status, 'cancelled');
+  await api(payments, 'POST', { amount: 100 }, 400);
+  await api(url, 'PATCH', { status: 'open' });
+  const filtered = await api('debts?status=due_soon&q=Minh');
+  assert.equal(filtered.items.length, 1);
+  assert.equal(filtered.summary.net_balance, 1000000);
+  const csv = await api('debts/export.csv?direction=lend');
+  assert.match(csv, /Nguyễn Minh/);
+  await api(url, 'DELETE');
+  await api(url, 'GET', undefined, 404);
+  assert.equal(await db.prepare('SELECT COUNT(*) AS n FROM transactions WHERE source=?').bind('debt').first('n'), 0);
+  const external = (await api('transactions/1')).data;
+  const attached = await api('debts', 'POST', {
+    direction: external.transaction_type === 'debit' ? 'lend' : 'borrow',
+    title: 'Đã liên kết', principal_amount: external.amount, linked_transaction_id: 1, counterparty_name: 'Hà',
+  }, 201);
+  assert.equal((await api('transactions/1')).data.linked_debt.id, attached.id);
+  // SQLite's deletion trigger uses the D1 wall clock, independent of the fixture's JS Date.
+  assert.ok(Number.isFinite(Date.parse(undone.updated_at)));
+  const { updated_at, ...undoState } = undone;
+  return { debt, partial, paid, undoState, filtered, csv, attached };
 }
 
 async function checkBot(mf, db, tg) {
@@ -396,6 +463,20 @@ async function checkBot(mf, db, tg) {
   assert.ok(linked);
   await send(33, reparse);
   assert.equal(await db.prepare('SELECT transaction_id FROM inbound_events WHERE id=?').bind(eventId).first('transaction_id'), linked);
+  await send(34, '/no');
+  await send(35, 'callback:debt:new');
+  assert.match((await send(36, 'đi vay | An & Hà | 1,5tr | Tiền nhà')).text, /An &amp; Hà/);
+  const debtId = await db.prepare('SELECT MAX(id) AS id FROM debts').first('id');
+  await send(37, 'callback:debt:pay:' + debtId);
+  await send(38, '500k | Chuyển khoản');
+  await send(38, '500k | Chuyển khoản');
+  assert.equal(await db.prepare('SELECT paid_amount FROM debts WHERE id=?').bind(debtId).first('paid_amount'), 500000);
+  const chart = await send(39, 'callback:debt:chart');
+  assert.equal(chart.method, 'sendPhoto', chart.text);
+  const debtPng = pngjs.PNG.sync.read(chart.file);
+  charts.push({ caption: chart.caption, digest: createHash('sha256').update(debtPng.data).digest('hex') });
+  assert.match((await send(40, 'callback:debt:settle:' + debtId)).text, /Đã tất toán/);
+  assert.equal((await send(41, 'callback:debt:csv')).method, 'sendDocument');
   await request('telegram/remove-webhook', {});
   await request(webhook, update(30, '/menu'), 403, tg.secret);
   return charts;
@@ -475,9 +556,12 @@ async function run(rust) {
     assert.match(redirect.structuredContent.error, /chuyển hướng HTTP 307/);
     assert.deepEqual(outboundUrls.slice(previousRequests), ['https://ai.example.com/v1/models']);
     outputs.push({ name: 'account aliases and AI fallback alerts', data: await checkAdminFeatures(mf, db, rpc, alerts) });
+    outputs.push({ name: 'Debts ledger', data: await checkDebtApi(mf, db) });
     const state = {};
     for (const table of [
       'transactions',
+      'debts',
+      'debt_payments',
       'inbound_events',
       'payment_links',
       'bank_accounts',
@@ -539,7 +623,7 @@ function comparable({ outputs, state }) {
 }
 
 const [main, rust] = await Promise.all([run(false), run(true)]);
-console.log('Matched Telegram commands, authorization, QR lifecycle and three decoded PNG reports.');
+console.log('Matched Telegram commands, authorization, QR lifecycle, debt ledger and four decoded PNG reports.');
 console.log('Both workers parsed 500k and 1,5tr and rejected a 307 without following it.');
 
 const expected = comparable(main);

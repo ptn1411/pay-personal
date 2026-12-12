@@ -878,7 +878,7 @@ export function DashboardView({
                         </td>
                         <td>
                           <span className="badge badge-neutral">
-                            {tx.source === 'email' ? 'Email' : 'Điện thoại'}
+                            {tx.source === 'debt' ? 'Sổ vay nợ' : tx.source === 'email' ? 'Email' : 'Điện thoại'}
                           </span>
                         </td>
                         <td>

@@ -1,3 +1,4 @@
+import { debtRequest, linkedDebt } from './debts';
 import { finishTelegramQrSessions } from './telegram-transport';
 import { telegramRequest } from './telegram-api';
 import QRCode from 'qrcode';
@@ -2011,6 +2012,21 @@ async function handleVisionVerifyReceipt(params: {
   }
 
   // Transactions
+  if (path === '/api/debts' || path.startsWith('/api/debts/')) {
+    const [status, result] = await debtRequest(env.DB, {
+      method, path, query: url.search,
+      body: ['POST', 'PUT', 'PATCH'].includes(method) ? await readJsonBody(request, 65536) : {},
+    });
+    if (typeof result === 'string') {
+      return new Response(result, { headers: {
+        'Content-Type': 'text/csv; charset=utf-8',
+        'Content-Disposition': 'attachment; filename="debts.csv"',
+        'Cache-Control': 'no-store',
+      } });
+    }
+    return json(result, status);
+  }
+
   if (method === 'GET' && path === '/api/transactions') {
     const result = await listTransactions(env.DB, {
       page: Number(url.searchParams.get('page') || 1),
@@ -2079,6 +2095,7 @@ async function handleVisionVerifyReceipt(params: {
     if (method === 'GET' && !action) {
       const detail = await getTransactionDetail(env.DB, txId);
       if (!detail) return json({ error: 'Không tìm thấy giao dịch' }, 404);
+      detail.linked_debt = await linkedDebt(env.DB, txId);
       return json({ data: detail });
     }
     if ((method === 'PATCH' || method === 'PUT') && !action) {
@@ -2087,6 +2104,9 @@ async function handleVisionVerifyReceipt(params: {
       try {
         updateRes = await updateTransaction(env.DB, txId, body);
       } catch (err) {
+        if (String(err).includes('debt_link_invalid')) {
+          return json({ error: 'Không thể đổi số tiền hoặc chiều thu chi khi đã gắn với sổ vay nợ' }, 400);
+        }
         if (err instanceof TransactionValidationError) {
           return json({ error: err.message }, 400);
         }

@@ -1,5 +1,6 @@
 import RustWorker from '../../crates/pay-worker/build/worker/shim.mjs';
 import { finishTelegramQrSessions } from './telegram-transport';
+import { debtRequest, linkedDebt } from './debts';
 import { telegramRequest } from './telegram-api';
 
 export { RealtimeHub } from '../../crates/pay-worker/build/worker/shim.mjs';
@@ -10,6 +11,12 @@ export default class extends RustWorker {
   constructor(ctx, env) {
     super(ctx, {
       ...env,
+      async runDebts(input) {
+        const request = JSON.parse(input);
+        return JSON.stringify(request.transactionId
+          ? [200, await linkedDebt(env.DB, request.transactionId)]
+          : await debtRequest(env.DB, request));
+      },
       async runTelegram(input) {
         const request = JSON.parse(input);
         if (request.sweepQr) {

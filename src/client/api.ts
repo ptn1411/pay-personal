@@ -1,3 +1,4 @@
+import type { CreateDebtInput, CreateDebtPaymentInput, DebtRecord, DebtSummary, UpdateDebtInput } from '../shared/types';
 import type { StoredMail } from '../shared/mail';
 import type {
   AdminAuthMethod,
@@ -90,6 +91,55 @@ async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
 }
 
 export const api = {
+  // ── Quản lý Vay / Nợ (Debts & Loans) ───────────────────────────────────────
+  listDebts: (params?: { direction?: string; status?: string; q?: string }) => {
+    const qs = new URLSearchParams();
+    if (params?.direction) qs.set('direction', params.direction);
+    if (params?.status) qs.set('status', params.status);
+    if (params?.q) qs.set('q', params.q);
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return requestJson<{ items: DebtRecord[]; summary: DebtSummary }>(`/api/debts${suffix}`);
+  },
+
+  exportDebtsCsvUrl: (params?: { direction?: string; status?: string; q?: string }) => {
+    const qs = new URLSearchParams();
+    if (params?.direction) qs.set('direction', params.direction);
+    if (params?.status) qs.set('status', params.status);
+    if (params?.q) qs.set('q', params.q);
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return `/api/debts/export.csv${suffix}`;
+  },
+
+  getDebt: (id: number) => requestJson<DebtRecord>(`/api/debts/${id}`),
+
+  createDebt: (payload: CreateDebtInput) =>
+    requestJson<DebtRecord>('/api/debts', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  updateDebt: (id: number, payload: UpdateDebtInput) =>
+    requestJson<DebtRecord>(`/api/debts/${id}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
+
+  deleteDebt: (id: number) =>
+    requestJson<{ ok: boolean; id: number }>(`/api/debts/${id}`, {
+      method: 'DELETE',
+    }),
+
+  addDebtPayment: (debtId: number, payload: CreateDebtPaymentInput) =>
+    requestJson<DebtRecord>(`/api/debts/${debtId}/payments`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  deleteDebtPayment: (debtId: number, paymentId: number) =>
+    requestJson<DebtRecord>(`/api/debts/${debtId}/payments/${paymentId}`, {
+      method: 'DELETE',
+    }),
+
   authMe: () =>
     requestJson<{
       authenticated: boolean;
