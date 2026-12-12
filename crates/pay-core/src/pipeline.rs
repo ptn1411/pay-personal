@@ -248,14 +248,9 @@ pub fn is_mime_sender_aligned(mime_domain: &str, env_domain: &str, auth_header: 
     }
 
     let spf_pass_re = SPF_PASS_RE.get_or_init(|| Regex::new(r"(?i)\bspf=pass\b").unwrap());
-    if spf_pass_re.is_match(auth_header)
+    spf_pass_re.is_match(auth_header)
         && !env_domain.is_empty()
         && domain_matches(env_domain, mime_domain)
-    {
-        return true;
-    }
-
-    false
 }
 
 fn inbound_preview(subject: Option<&str>, detail: &str) -> String {

@@ -392,7 +392,7 @@ pub fn base64_decode(input: &str) -> Option<Vec<u8>> {
         padded.push(b'=');
     }
     let mut out = Vec::with_capacity((padded.len() / 4) * 3);
-    for chunk in padded.chunks_exact(4) {
+    for chunk in padded.as_chunks::<4>().0 {
         let v0 = val(chunk[0])?;
         let v1 = val(chunk[1])?;
         out.push((v0 << 2) | (v1 >> 4));

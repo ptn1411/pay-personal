@@ -1836,7 +1836,7 @@ pub async fn post_admin_open_api_key_test_event(
                 .unwrap_or_else(|| "DHTEST01".to_string())
         });
     let iso = now_iso();
-    let suffix = (now_ms().unsigned_abs() % 1_000_000) as u64;
+    let suffix = now_ms().unsigned_abs() % 1_000_000;
 
     let synthetic_tx = TransactionRecord {
         id: 0,

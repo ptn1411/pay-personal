@@ -237,11 +237,10 @@ impl RgbCanvas {
         if r == g && g == b {
             self.data[first_start..first_start + span_bytes].fill(r);
         } else {
-            for chunk in self.data[first_start..first_start + span_bytes].chunks_exact_mut(3) {
-                chunk[0] = r;
-                chunk[1] = g;
-                chunk[2] = b;
-            }
+            self.data[first_start..first_start + span_bytes]
+                .as_chunks_mut::<3>()
+                .0
+                .fill(color);
         }
 
         let first_end = first_start + span_bytes;
