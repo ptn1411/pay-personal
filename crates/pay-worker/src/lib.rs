@@ -39,7 +39,15 @@ async fn fetch(
         ctx: Some(ctx),
     });
     let mut app = router::get_router();
-    Ok(app.call(req).await?)
+    let https = req.uri().scheme_str() == Some("https");
+    let mut response = app.call(req).await?;
+    if https && response.status() != http::StatusCode::SWITCHING_PROTOCOLS {
+        response
+            .headers_mut()
+            .entry(http::header::STRICT_TRANSPORT_SECURITY)
+            .or_insert(http::HeaderValue::from_static("max-age=86400"));
+    }
+    Ok(response)
 }
 
 #[event(scheduled)]

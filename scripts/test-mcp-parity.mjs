@@ -242,9 +242,16 @@ async function checkAdminFeatures(mf, db, rpc, alerts) {
     const text = await res.text();
     await res.waitUntil?.();
     assert.equal(res.status, expected, path + ' ' + text.slice(0, 300));
+    assert.equal(res.headers.get('strict-transport-security'), 'max-age=86400', path);
     if (path === 'auth/login') cookie = res.headers.get('set-cookie').split(';')[0];
     if (path.includes('export.csv')) return text;
     return JSON.parse(text);
+  }
+  for (const scheme of ['https', 'http']) {
+    const response = await mf.dispatchFetch(scheme + '://parity.test/api/known-accounts');
+    assert.equal(response.status, 401);
+    assert.equal(response.headers.get('strict-transport-security'), scheme === 'https' ? 'max-age=86400' : null);
+    await response.text();
   }
   await api('inbound-events/bulk-delete', 'POST', { all: true, box: 'inbox' }, 401);
   await api('transactions', 'POST', { amount: 1, transaction_type: 'credit' }, 401);

@@ -2,9 +2,12 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, feat/rust-worker]
   pull_request:
-    branches: [main]
+    branches: [main, feat/rust-worker]
+
+permissions:
+  contents: read
 
 jobs:
   verify:
@@ -26,8 +29,23 @@ jobs:
           node-version: 22
           cache: pnpm
 
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+          targets: wasm32-unknown-unknown
+
+      - name: Cache Rust artifacts
+        uses: Swatinem/rust-cache@v2
+
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
+
+      - name: Lint Rust
+        run: pnpm run lint:rust
+
+      - name: Run Rust unit tests
+        run: pnpm run test:rust
 
       - name: Typecheck
         run: pnpm run typecheck

@@ -3696,7 +3696,7 @@ async function handleVisionVerifyReceipt(params: {
   return json({ error: 'API endpoint không tồn tại' }, 404);
 }
 
-export default {
+const worker = {
   async fetch(request: Request, env: Env, ctx?: ExecutionContext): Promise<Response> {
     const url = new URL(request.url);
     const waitUntil = ctx ? (p: Promise<unknown>) => ctx.waitUntil(p) : undefined;
@@ -3876,5 +3876,19 @@ export default {
     ]).then(() => syncRealtimeAlarmFromDb(env));
     if (ctx?.waitUntil) ctx.waitUntil(work);
     await work;
+  },
+} satisfies ExportedHandler<Env>;
+
+export default {
+  ...worker,
+  async fetch(request: Request, env: Env, ctx?: ExecutionContext): Promise<Response> {
+    const response = await worker.fetch(request, env, ctx);
+    if (!request.url.startsWith('https://') || response.status === 101 || response.headers.has('Strict-Transport-Security')) {
+      return response;
+    }
+    // Cached and upstream responses may have immutable headers. Keep the body streaming.
+    const secured = new Response(response.body, response);
+    secured.headers.set('Strict-Transport-Security', 'max-age=86400');
+    return secured;
   },
 } satisfies ExportedHandler<Env>;
