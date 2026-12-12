@@ -128,6 +128,7 @@ import {
   sendTelegramTransactionAlert,
   sendTestWebhook,
 } from './dispatcher';
+import { manualLedgerRequest } from './manual-ledger';
 import { mailboxRequest } from './mailbox';
 import type { Env } from './env';
 import {
@@ -2012,6 +2013,13 @@ async function handleVisionVerifyReceipt(params: {
   }
 
   // Transactions
+  if ((method === 'GET' && path === '/api/known-accounts') ||
+    (method === 'POST' && path === '/api/transactions')) {
+    const [status, result] = await manualLedgerRequest(env.DB, {
+      method, path, body: method === 'POST' ? await readJsonBody(request, 65536) : {},
+    });
+    return json(result, status);
+  }
   if (path === '/api/transaction-tags' || path.startsWith('/api/transaction-tags/') ||
     path === '/api/transactions/bulk-tag' || /^\/api\/transactions\/\d+\/tags$/.test(path) ||
     path === '/api/settings/report-exclude-apply') {

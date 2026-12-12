@@ -35,7 +35,9 @@ pub async fn handle(
         "method": method.as_str(),
         "body": body,
     });
-    let binding = if uri.path().starts_with("/api/debts") {
+    let binding = if matches!(uri.path(), "/api/transactions" | "/api/known-accounts") {
+        "runManualLedger"
+    } else if uri.path().starts_with("/api/debts") {
         "runDebts"
     } else if uri.path().starts_with("/api/inbound-events") {
         "runMailbox"

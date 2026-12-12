@@ -153,6 +153,17 @@ export interface WebhookDeliveryRecord {
   created_at: string;
 }
 
+export interface KnownAccountOption {
+  id: string;
+  bank_code: string;
+  bank_name: string;
+  account_number: string;
+  account_holder: string | null;
+  aliases?: string[];
+  is_saved: boolean;
+  is_default: boolean;
+}
+
 export interface BankAccountRecord {
   aliases?: string[];
   id: number;

@@ -754,6 +754,7 @@ function WorkspaceShell() {
             )}
             {tab === 'transactions' && (
               <TransactionsView
+                onChanged={() => setRefreshTick(n => n + 1)}
                 refreshTrigger={refreshTick}
                 onInspectTransaction={(id) => setInspectTxId(id)}
               />

@@ -186,7 +186,8 @@ pub fn build_router_inner() -> Router {
         )
         .route("/api/debts/{id}/payments", post(ledger_shared::handle))
         .route("/api/debts/{id}/payments/{payment}", delete(ledger_shared::handle))
-        .route("/api/transactions", get(ledger_admin::get_transactions))
+        .route("/api/transactions", get(ledger_admin::get_transactions).post(ledger_shared::handle))
+        .route("/api/known-accounts", get(ledger_shared::handle))
         .route(
             "/api/transactions/export.csv",
             get(ledger_admin::get_transactions_export_csv),

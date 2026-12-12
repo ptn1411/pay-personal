@@ -247,6 +247,8 @@ async function checkAdminFeatures(mf, db, rpc, alerts) {
     return JSON.parse(text);
   }
   await api('inbound-events/bulk-delete', 'POST', { all: true, box: 'inbox' }, 401);
+  await api('transactions', 'POST', { amount: 1, transaction_type: 'credit' }, 401);
+  await api('known-accounts', 'GET', undefined, 401);
   await api('transaction-tags', 'GET', undefined, 401);
   await api('debts', 'GET', undefined, 401);
   await api('auth/login', 'POST', { password: 'fixture-admin' });
@@ -382,6 +384,32 @@ async function checkAdminFeatures(mf, db, rpc, alerts) {
   return { accounts, alerts, reports };
 }
 
+async function checkManualLedger(api) {
+  const known = async () => (await api('known-accounts')).data;
+  const before = await known();
+  const baseline = (await api('dashboard')).data.today_credit;
+  const add = async body => (await api('transactions', 'POST', body, 201)).data;
+  const credit = { transaction_type: 'credit', amount: 156789 };
+  await api('transactions', 'POST', { ...credit, amount: -1 }, 400);
+  const cash = await add(credit);
+  assert.equal(cash.source, 'manual');
+  assert.equal(cash.bank_code, 'CASH');
+  assert.equal(cash.webhook_status, 'no_endpoint');
+  const hidden = await add({ ...credit, bank_code: 'VCB', account_number: account, description: 'Chuyển nội bộ' });
+  assert.equal(hidden.exclude_from_report, true);
+  assert.equal((await api('dashboard')).data.today_credit, baseline + credit.amount);
+  const debit = await add({ transaction_type: 'debit', amount: 777, bank_code: 'ACB',
+    account_number: '00-011.123456', transaction_date: '2026-10-01T02:00+07:00', exclude_from_report: true });
+  assert.equal(debit.transaction_date, '2026-09-30T19:00:00.000Z');
+  assert.equal(debit.exclude_from_report, true);
+  assert.equal((await api('transactions?source=manual')).data.some(tx => tx.id === debit.id), true);
+  const extra = (await known()).filter(a => !before.some(b => b.id === a.id));
+  assert.deepEqual(extra.map(a => [a.bank_code, a.account_number, a.is_saved]), [['ACB', '00011123456', false]]);
+  for (const item of [debit, hidden, cash]) await api('transactions/' + item.id, 'DELETE');
+  assert.deepEqual(await known(), before);
+  assert.equal((await api('dashboard')).data.today_credit, baseline);
+}
+
 async function checkReportRules(api, db, rpc) {
   const tags = 'transaction-tags';
   const a = (await api(tags, 'POST', { name: '  Quỹ   nhà ', color: '#abcdef' }, 201)).data;
@@ -391,6 +419,7 @@ async function checkReportRules(api, db, rpc) {
   const rules = [{ keyword: 'chuyen noi bo, quy khac', bank_code: 'VCB', account_number: account, transaction_type: 'credit' }];
   const saved = (await api('settings', 'PUT', { report_exclude_rules: rules })).data.report_exclude_rules;
   assert.equal(saved[0].enabled, true);
+  await checkManualLedger(api);
   const before = (await api('dashboard')).data;
   const record = await api('ingest/webhook', 'POST', {
     bank_code: 'VCB', account_number: account, amount: 894321, reference_code: 'TAG-HIDDEN', description: 'Chuyển Nội Bộ',
@@ -775,7 +804,7 @@ function comparable({ outputs, state }) {
 }
 
 const [main, rust] = await Promise.all([run(false), run(true)]);
-console.log('Matched mailbox operations, Telegram commands, authorization, QR lifecycle, debt ledger, transaction tags, report rules and five decoded PNG reports.');
+console.log('Matched manual income, expenses, historical accounts, mailbox operations, Telegram commands, authorization, QR lifecycle, debt ledger, transaction tags, report rules and five decoded PNG reports.');
 console.log('Matched card payments, ignored notices, masked order IDs and AI fallback decisions. Both workers parsed 500k and 1,5tr and rejected a 307 without following it.');
 
 const expected = comparable(main);

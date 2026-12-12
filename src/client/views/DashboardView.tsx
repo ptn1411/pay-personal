@@ -86,7 +86,15 @@ export function StatusBadge({
   }
 }
 
+export function transactionSourceLabel(source: string, detailed = false) {
+  if (source === 'manual') return 'Ghi tay';
+  if (source === 'debt') return 'Sổ vay nợ';
+  if (source === 'email') return detailed ? 'Email ngân hàng' : 'Email';
+  return detailed ? 'Thông báo điện thoại' : 'Điện thoại';
+}
+
 export function BankBadge({ code, name }: { code: string; name?: string }) {
+  if (code === 'CASH') return <span className="bank-pill">Tiền mặt</span>;
   const bank = findBank(code) || findBank(name);
   return (
     <span className="bank-pill">
@@ -879,7 +887,7 @@ export function DashboardView({
                         </td>
                         <td>
                           <span className="badge badge-neutral">
-                            {tx.source === 'debt' ? 'Sổ vay nợ' : tx.source === 'email' ? 'Email' : 'Điện thoại'}
+                            {transactionSourceLabel(tx.source)}
                           </span>
                         </td>
                         <td>

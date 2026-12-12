@@ -9,6 +9,7 @@ import type {
   AiTestMode,
   AppSettings,
   BankAccountRecord,
+  KnownAccountOption,
   CatalogFieldMapping,
   CatalogItem,
   DashboardSummary,
@@ -201,6 +202,24 @@ export const api = {
     }),
 
   dashboard: () => requestJson<{ data: DashboardSummary }>('/api/dashboard'),
+
+  createTransaction: (payload: {
+    transaction_type: 'credit' | 'debit';
+    amount: number;
+    bank_code?: string;
+    bank_name?: string;
+    account_number?: string | null;
+    description?: string;
+    transaction_date?: string;
+    sender_name?: string | null;
+    exclude_from_report?: boolean;
+  }) =>
+    requestJson<{ ok: boolean; data: TransactionRecord }>('/api/transactions', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  listKnownAccounts: () => requestJson<{ data: KnownAccountOption[] }>('/api/known-accounts'),
 
   listTransactions: (params: Record<string, string | number | undefined>) => {
     const qs = new URLSearchParams();

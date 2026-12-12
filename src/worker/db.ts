@@ -1799,7 +1799,7 @@ function normalizeNullableStringPatch(
   return uppercase ? bounded.toUpperCase() : bounded;
 }
 
-function normalizeTransactionDatePatch(raw: unknown, existingIso: string): string {
+export function normalizeTransactionDatePatch(raw: unknown, existingIso: string): string {
   if (raw === undefined) return existingIso;
   const s = String(raw ?? '').trim();
   if (!s) throw new TransactionValidationError('Thời gian giao dịch không hợp lệ');

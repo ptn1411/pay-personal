@@ -1,3 +1,4 @@
+import { manualLedgerRequest } from './manual-ledger';
 import { mailboxRequest } from './mailbox';
 import { tagRequest } from './transaction-tags';
 import { normalizeReportExcludeRules } from '../shared/report-exclude';
@@ -16,6 +17,9 @@ export default class extends RustWorker {
       ...env,
       async normalizeReportRules(input) {
         return JSON.stringify([200, normalizeReportExcludeRules(JSON.parse(input))]);
+      },
+      async runManualLedger(input) {
+        return JSON.stringify(await manualLedgerRequest(env.DB, JSON.parse(input)));
       },
       async runMailbox(input) {
         return JSON.stringify(await mailboxRequest(env, JSON.parse(input), p => ctx.waitUntil(p)));

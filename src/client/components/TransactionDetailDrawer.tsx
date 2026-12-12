@@ -1,7 +1,8 @@
+import { KnownAccountOptions } from './KnownAccountOptions';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { X, RotateCw, Trash2, Clock, FileCode2, Send, ArrowRight, Printer, Volume2, Pencil, Check } from 'lucide-react';
 import { VIETQR_BANKS } from '../../shared/banks';
-import type { BankAccountRecord, TransactionDirection, TransactionRecord } from '../../shared/types';
+import type { KnownAccountOption, TransactionDirection, TransactionRecord } from '../../shared/types';
 import { formatVND } from '../../shared/vietqr';
 import { buildTransactionTtsPrompt } from '../../shared/vn-speech';
 import { api } from '../api';
@@ -10,7 +11,7 @@ import { loadVoicePrefs } from '../realtime';
 import { TransactionTags } from './TransactionTags';
 import { TransactionDebtPanel } from './TransactionDebtPanel';
 import { CopyButton, CopyChip, useToast } from './Toast';
-import { BankBadge, formatShortDateTime, StatusBadge } from '../views/DashboardView';
+import { BankBadge, formatShortDateTime, StatusBadge, transactionSourceLabel } from '../views/DashboardView';
 
 interface TransactionDetailDrawerProps {
   transactionId: number | null;
@@ -92,8 +93,8 @@ export function TransactionDetailDrawer({
   const [saving, setSaving] = useState(false);
   const [resendWebhooks, setResendWebhooks] = useState(false);
   // Only reuse the picker's display data. Ingest and transaction edits resolve aliases against D1.
-  const accountOptions = useRef<{ data: BankAccountRecord[]; version: number; expiresAt: number } | null>(null);
-  const [savedAccounts, setSavedAccounts] = useState<BankAccountRecord[]>([]);
+  const accountOptions = useRef<{ data: KnownAccountOption[]; version: number; expiresAt: number } | null>(null);
+  const [knownAccounts, setKnownAccounts] = useState<KnownAccountOption[]>([]);
   const [draft, setDraft] = useState<TransactionEditDraft | null>(null);
   const { notify } = useToast();
 
@@ -144,15 +145,15 @@ export function TransactionDetailDrawer({
     if (!isEditing) return;
     const cached = accountOptions.current;
     if (cached && cached.version === refreshTrigger && Date.now() < cached.expiresAt) {
-      setSavedAccounts(cached.data);
+      setKnownAccounts(cached.data);
       return;
     }
     let active = true;
-    setSavedAccounts([]);
-    void api.listBankAccounts().then(({ data }) => {
+    setKnownAccounts([]);
+    void api.listKnownAccounts().then(({ data }) => {
       if (!active) return;
       accountOptions.current = { data, version: refreshTrigger, expiresAt: Date.now() + 30_000 };
-      setSavedAccounts(data);
+      setKnownAccounts(data);
     }).catch(() => {
       if (active) notify('Không tải được danh sách tài khoản', 'error');
     });
@@ -203,8 +204,9 @@ export function TransactionDetailDrawer({
       return;
     }
     const matchedBank = VIETQR_BANKS.find((b) => b.code.toUpperCase() === bankCode);
-    const bankName =
-      matchedBank?.shortName || (bankCode === tx.bank_code ? tx.bank_name : bankCode);
+    const selectedAccount = knownAccounts.find(a => a.bank_code === bankCode && a.account_number === draft.account_number);
+    const bankName = bankCode === 'CASH' ? 'Tiền mặt / Ghi tay' :
+      matchedBank?.shortName || selectedAccount?.bank_name || (bankCode === tx.bank_code ? tx.bank_name : bankCode);
 
     setSaving(true);
     try {
@@ -216,7 +218,7 @@ export function TransactionDetailDrawer({
         transaction_date: nextDateIso,
         order_id: draft.order_id.trim() || null,
         reference_code: draft.reference_code.trim() || null,
-        account_number: draft.account_number.trim() || null,
+        account_number: bankCode === 'CASH' ? null : draft.account_number.trim() || null,
         balance_after: parsedBalance,
         sender_name: draft.sender_name.trim() || null,
         description: draft.description.trim() || null,
@@ -354,7 +356,7 @@ export function TransactionDetailDrawer({
                     {dt?.date} · {dt?.time}
                   </span>
                   <span>
-                    Nhận từ: <strong>{tx.source === 'debt' ? 'Sổ vay nợ' : tx.source === 'email' ? 'Email ngân hàng' : 'Thông báo điện thoại'}</strong>
+                    Nhận từ: <strong>{transactionSourceLabel(tx.source, true)}</strong>
                   </span>
                 </div>
               </div>
@@ -463,9 +465,10 @@ export function TransactionDetailDrawer({
                           value={draft.bank_code}
                           onChange={(e) => setDraft({ ...draft, bank_code: e.target.value, account_number: "" })}
                         >
-                          {!VIETQR_BANKS.some((b) => b.code.toUpperCase() === draft.bank_code.toUpperCase()) && (
+                          {(tx.source === 'manual' || draft.bank_code === 'CASH') && <option value="CASH">Tiền mặt</option>}
+                          {draft.bank_code !== 'CASH' && !VIETQR_BANKS.some((b) => b.code.toUpperCase() === draft.bank_code.toUpperCase()) && (
                             <option value={draft.bank_code}>
-                              {tx.bank_name} ({draft.bank_code})
+                              {knownAccounts.find(a => a.bank_code === draft.bank_code)?.bank_name || (tx.bank_code === draft.bank_code ? tx.bank_name : draft.bank_code)} ({draft.bank_code})
                             </option>
                           )}
                           {VIETQR_BANKS.map((b) => (
@@ -522,27 +525,24 @@ export function TransactionDetailDrawer({
                         <label className="field-label" htmlFor="edit-tx-account" style={{ display: 'block', marginBottom: 5 }}>
                           Số tài khoản hoặc bí danh
                         </label>
-                        {savedAccounts.length > 0 && (
+                        {knownAccounts.length > 0 && (
                           <select
-                            aria-label="Chọn tài khoản đã lưu"
+                            aria-label="Chọn tài khoản đã lưu hoặc từ lịch sử"
                             className="input"
                             style={{ marginBottom: 6 }}
-                            value={savedAccounts.find((a) => a.bank_code === draft.bank_code && a.account_number === draft.account_number)?.id ?? ''}
+                            value={knownAccounts.find((a) => a.bank_code === draft.bank_code && a.account_number === draft.account_number)?.id ?? ''}
                             onChange={(e) => {
-                              const selected = savedAccounts.find((a) => a.id === Number(e.target.value));
+                              const selected = knownAccounts.find((a) => a.id === e.target.value);
                               if (selected) setDraft({ ...draft, bank_code: selected.bank_code, account_number: selected.account_number });
                             }}
                           >
-                            <option value="" disabled>Chọn tài khoản đã lưu</option>
-                            {savedAccounts.map((a) => (
-                              <option key={a.id} value={a.id}>
-                                {a.bank_name} · {a.account_number}{a.aliases?.length ? ` · ${a.aliases.join(', ')}` : ''}
-                              </option>
-                            ))}
+                            <option value="" disabled>Chọn tài khoản đã lưu hoặc từ lịch sử</option>
+                            <KnownAccountOptions accounts={knownAccounts} />
                           </select>
                         )}
                         <input
                           id="edit-tx-account"
+                          disabled={draft.bank_code === 'CASH'}
                           type="text"
                           className="input mono"
                           value={draft.account_number}
