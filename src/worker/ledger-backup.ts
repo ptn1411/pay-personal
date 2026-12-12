@@ -1,0 +1,315 @@
+import {
+  MAX_BACKUP_BYTES,
+  order,
+  resetSelection,
+  tables,
+  type FullBackupPayload,
+  type Row,
+  type Snapshot,
+} from '../shared/ledger-backup';
+import { ensureDebtSchema } from './debt-schema';
+import { sha256Hex } from './crypto';
+import { ensureSchema, invalidateBankAccountsCache, invalidateSettingsCache } from './db';
+
+// Deliberately excludes domain locks, credentials, sessions and operational state.
+const transferable = [
+  'ui_preferences',
+  'shop_name',
+  'qr_subtitle',
+  'receipt_style',
+  'receipt_footer',
+  'report_exclude_rules',
+];
+const jsonSize = (value: unknown) => new TextEncoder().encode(JSON.stringify(value)).length;
+type Table = keyof Snapshot;
+const where = (table: Table) => (table === 'settings' ? ` WHERE key IN ('${transferable.join("','")}')` : '');
+
+function valid(condition: unknown, message: string): asserts condition {
+  if (!condition) throw Error(message);
+}
+
+export async function snapshot(db: D1Database): Promise<Snapshot> {
+  await ensureSchema(db);
+  await ensureDebtSchema(db);
+  const sizes = await db.batch<{ bytes: number }>(
+    order.map((table) => {
+      const size = tables[table]
+        .split(',')
+        .map((col) => `coalesce(length(CAST(${col} AS BLOB)),0)`)
+        .join('+');
+      return db.prepare(`SELECT sum(${size}+32) bytes FROM ${table}${where(table)}`);
+    }),
+  );
+  valid(
+    sizes.reduce((n, s) => n + Number(s.results[0].bytes), 0) <= MAX_BACKUP_BYTES,
+    'Sổ quá lớn để xử lý trong một lần.',
+  );
+  const result = await db.batch<Row>(
+    order.map((table) => db.prepare(`SELECT ${tables[table]} FROM ${table}${where(table)} ORDER BY 1,2`)),
+  );
+  const data = Object.fromEntries(order.map((table, i) => [table, result[i].results])) as Snapshot;
+  valid(jsonSize(data) <= MAX_BACKUP_BYTES, 'Dữ liệu vượt giới hạn 1,5 MB. Chưa có thay đổi.');
+  return data;
+}
+
+export async function backup(db: D1Database): Promise<FullBackupPayload> {
+  const data = await snapshot(db);
+  const file: FullBackupPayload = {
+    format: 'pay-personal-backup',
+    version: 1,
+    exported_at: new Date().toISOString(),
+    tables: data,
+    checksum: await sha256Hex(JSON.stringify(data)),
+  };
+  // A pre-change download must itself be accepted by the restore path.
+  await validateBackup(file);
+  return file;
+}
+
+export async function validateBackup(file: FullBackupPayload): Promise<Snapshot> {
+  valid(
+    file?.format === 'pay-personal-backup' &&
+      file.version === 1 &&
+      file.tables &&
+      Number.isFinite(Date.parse(file.exported_at)),
+    'Định dạng hoặc phiên bản bản sao không được hỗ trợ.',
+  );
+  const data = file.tables;
+  valid(
+    jsonSize(data) <= MAX_BACKUP_BYTES && file.checksum === (await sha256Hex(JSON.stringify(data))),
+    'Bản sao quá lớn hoặc sai mã kiểm tra.',
+  );
+  valid(Object.keys(data).length === order.length, 'Thiếu hoặc thừa nhóm dữ liệu.');
+  for (const table of order) {
+    const rows = data[table],
+      columns = tables[table].split(',');
+    valid(Array.isArray(rows), `Thiếu nhóm ${table}.`);
+    const keys = new Set<string>();
+    for (const row of rows) {
+      valid(
+        row &&
+          typeof row === 'object' &&
+          Object.keys(row).length === columns.length &&
+          columns.every(
+            (c) =>
+              Object.hasOwn(row, c) &&
+              (row[c] === null ||
+                typeof row[c] === 'string' ||
+                (typeof row[c] === 'number' && Number.isFinite(row[c]))),
+          ),
+        `Dòng không hợp lệ trong ${table}.`,
+      );
+      if ('id' in row) valid(Number.isSafeInteger(row.id) && Number(row.id) > 0, 'ID không hợp lệ.');
+      const key = JSON.stringify(
+        'id' in row ? row.id : table === 'settings' ? row.key : [row[columns[0]], row[columns[1]]],
+      );
+      valid(!keys.has(key), `Trùng bản ghi trong ${table}.`);
+      keys.add(key);
+    }
+  }
+  valid(
+    data.settings.every((r) => transferable.includes(String(r.key)) && typeof r.value === 'string'),
+    'Cấu hình không được phép chuyển.',
+  );
+  for (const r of data.settings) {
+    if (['ui_preferences', 'receipt_style', 'report_exclude_rules'].includes(String(r.key))) {
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(String(r.value));
+      } catch {
+        throw Error('Cấu hình trong tệp bị lỗi.');
+      }
+      valid(parsed && typeof parsed === 'object', 'Cấu hình trong tệp không hợp lệ.');
+    }
+  }
+  const txs = new Map(data.transactions.map((tx) => [tx.id, tx]));
+  const accounts = new Set(data.bank_accounts.map((a) => a.id));
+  const tags = new Set(data.transaction_tags.map((t) => t.id));
+  valid(
+    data.bank_account_aliases.every((a) => accounts.has(a.account_id)) &&
+      data.transaction_tag_links.every((l) => txs.has(l.transaction_id) && tags.has(l.tag_id)) &&
+      data.payment_links.every((l) => l.matched_tx_id === null || txs.has(l.matched_tx_id)),
+    'Liên kết không tồn tại.',
+  );
+  for (const tx of data.transactions) {
+    valid(
+      Number.isSafeInteger(tx.amount) &&
+        Number(tx.amount) >= 0 &&
+        ['credit', 'debit'].includes(String(tx.transaction_type)) &&
+        Number.isFinite(Date.parse(String(tx.transaction_date))),
+      'Số tiền, loại hoặc ngày giao dịch không hợp lệ.',
+    );
+  }
+  const paid = new Map(data.debts.map((d) => [d.id, 0]));
+  for (const record of [...data.debts, ...data.debt_payments]) {
+    const linked = record.linked_transaction_id;
+    valid(
+      (record.auto_transaction === 0 || record.auto_transaction === 1) &&
+        (linked == null || txs.has(linked)) &&
+        (!record.auto_transaction || txs.get(linked)?.source === 'debt'),
+      'Liên kết vay nợ không hợp lệ.',
+    );
+    if ('debt_id' in record) {
+      valid(paid.has(record.debt_id), 'Thiếu khoản vay.');
+      paid.set(record.debt_id, paid.get(record.debt_id)! + Number(record.amount));
+    }
+  }
+  valid(
+    data.debts.every((d) => paid.get(d.id) === d.paid_amount),
+    'Số đã thanh toán không khớp.',
+  );
+  return data;
+}
+
+// Only constant, projected column names enter SQL. D1 checks the old snapshot
+// inside the same batch as the writes. A failed predicate aborts the batch.
+function assertSnapshot(db: D1Database, data: Snapshot) {
+  return order.map((table) => {
+    const projection = tables[table]
+      .split(',')
+      .map((c) => `json_extract(value,'$.${c}')`)
+      .join(',');
+    return db
+      .prepare(
+        `SELECT CASE WHEN (SELECT COUNT(*) FROM ${table}${where(table)}) = ?
+      AND NOT EXISTS (SELECT ${tables[table]} FROM ${table}${where(table)}
+      EXCEPT SELECT ${projection} FROM json_each(?)) THEN 1 ELSE json('snapshot_changed') END AS verified`,
+      )
+      .bind(data[table].length, JSON.stringify(data[table]));
+  });
+}
+
+function unchangedTransactions(before: Snapshot, next: Snapshot) {
+  const oldTx = new Map(before.transactions.map((tx) => [tx.id, tx]));
+  return new Set(
+    next.transactions
+      .filter((tx) => {
+        const prev = oldTx.get(tx.id);
+        return prev && Object.keys(prev).every((k) => prev[k] === tx[k]);
+      })
+      .map((tx) => tx.id),
+  );
+}
+
+export async function applySnapshot(db: D1Database, before: Snapshot, next: Snapshot) {
+  const batch = assertSnapshot(db, before);
+  const changed = new Set(order.filter((t) => JSON.stringify(before[t]) !== JSON.stringify(next[t])));
+  if (changed.has('bank_accounts')) changed.add('bank_account_aliases');
+  if (changed.has('transaction_tags')) changed.add('transaction_tag_links');
+  if (changed.has('transactions')) {
+    changed.add('transaction_tag_links');
+    changed.add('debts');
+  }
+  if (changed.has('debt_payments')) changed.add('debts');
+  if (changed.has('debts')) {
+    changed.add('debt_payments');
+    // Delete only ledger records here. Generated cash entries are reconciled below.
+    batch.push(
+      db.prepare('UPDATE debt_payments SET auto_transaction=0'),
+      db.prepare('UPDATE debts SET auto_transaction=0'),
+    );
+  }
+  const keep = unchangedTransactions(before, next);
+  for (const table of [...order].reverse()) {
+    if (!changed.has(table)) continue;
+    if (table === 'transactions') {
+      // Removing linked transactions would cascade webhook history or unlink mail.
+      const ids = JSON.stringify(before.transactions.filter((tx) => !keep.has(tx.id)).map((tx) => tx.id));
+      batch.push(
+        db
+          .prepare(
+            `SELECT CASE WHEN EXISTS (
+        SELECT transaction_id FROM inbound_events WHERE transaction_id IN (SELECT value FROM json_each(?))
+        UNION ALL SELECT transaction_id FROM webhook_deliveries WHERE transaction_id IN (SELECT value FROM json_each(?))
+      ) THEN json('linked_history') ELSE 1 END AS verified`,
+          )
+          .bind(ids, ids),
+      );
+      batch.push(db.prepare('DELETE FROM transactions WHERE id IN (SELECT value FROM json_each(?))').bind(ids));
+    } else {
+      batch.push(db.prepare(`DELETE FROM ${table}${where(table)}`));
+    }
+  }
+  for (const table of order) {
+    if (!changed.has(table) || !next[table].length) continue;
+    const columns = tables[table].split(',');
+    // Trigger debt_paid reconstructs the balance. Link existing transactions
+    // without auto-generating them a second time.
+    const values = columns.map((c) => {
+      if (c === 'auto_transaction' || (table === 'debts' && c === 'paid_amount')) return '0';
+      if (table === 'debts' && c === 'status') return "'open'";
+      if (table === 'debts' && c === 'settled_at') return 'NULL';
+      return `json_extract(value,'$.${c}')`;
+    });
+    const rows = table === 'transactions' ? next.transactions.filter((tx) => !keep.has(tx.id)) : next[table];
+    batch.push(
+      db
+        .prepare(`INSERT INTO ${table} (${tables[table]}) SELECT ${values.join(',')} FROM json_each(?)`)
+        .bind(JSON.stringify(rows)),
+    );
+  }
+  if (changed.has('debts')) {
+    batch.push(
+      db
+        .prepare(
+          `UPDATE debts SET (auto_transaction,status,settled_at,updated_at) = (
+      SELECT json_extract(value,'$.auto_transaction'), json_extract(value,'$.status'),
+             json_extract(value,'$.settled_at'), json_extract(value,'$.updated_at')
+      FROM json_each(?) WHERE json_extract(value,'$.id') = debts.id)`,
+        )
+        .bind(JSON.stringify(next.debts)),
+    );
+    batch.push(
+      db
+        .prepare(
+          `UPDATE debt_payments SET auto_transaction=1 WHERE id IN
+      (SELECT json_extract(value,'$.id') FROM json_each(?) WHERE json_extract(value,'$.auto_transaction')=1)`,
+        )
+        .bind(JSON.stringify(next.debt_payments)),
+    );
+  }
+  batch.push(
+    db.prepare(`INSERT OR REPLACE INTO tx_global_stats(id,total_count,wh_success_count,wh_failed_count)
+    SELECT 1, COUNT(*), COUNT(CASE WHEN webhook_status='success' THEN 1 END),
+      COUNT(CASE WHEN webhook_status IN ('failed','dead','partial') THEN 1 END) FROM transactions`),
+  );
+  batch.push(...assertSnapshot(db, next));
+  await db.batch(batch);
+  invalidateBankAccountsCache(db);
+  invalidateSettingsCache(db);
+}
+
+export async function planChange(db: D1Database, action: 'reset' | 'restore', body: Record<string, unknown>) {
+  const current = await backup(db);
+  let next: Snapshot;
+  if (action === 'reset') {
+    valid(Array.isArray(body.groups), 'Thiếu nhóm cần đặt lại.');
+    next = resetSelection(current.tables, body.groups);
+  } else {
+    next = await validateBackup(body.file as FullBackupPayload);
+    // Retain newer preferences when restoring an older file.
+    const keys = new Set(next.settings.map((row) => row.key));
+    next = {
+      ...next,
+      settings: [...next.settings, ...current.tables.settings.filter((row) => !keys.has(row.key))],
+    };
+  }
+  const keep = unchangedTransactions(current.tables, next);
+  const removing = current.tables.transactions.filter((tx) => !keep.has(tx.id)).map((tx) => tx.id);
+  if (removing.length) {
+    const blocked = await db
+      .prepare(
+        `SELECT 1 AS found FROM (
+      SELECT transaction_id FROM inbound_events UNION ALL SELECT transaction_id FROM webhook_deliveries
+    ) WHERE transaction_id IN (SELECT value FROM json_each(?)) LIMIT 1`,
+      )
+      .bind(JSON.stringify(removing))
+      .first();
+    valid(
+      !blocked,
+      'Thao tác sẽ làm mất liên kết lịch sử nhận tin hoặc webhook. Hãy giữ các giao dịch này hoặc khôi phục sang D1 trống.',
+    );
+  }
+  const digest = await sha256Hex(JSON.stringify([action, current.checksum, next]));
+  return { current, next, digest };
+}

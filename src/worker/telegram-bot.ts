@@ -1,3 +1,5 @@
+import { enabled } from '../shared/preferences';
+import { readPreferences } from './preferences';
 import { shouldAutoExcludeFromReport } from '../shared/report-exclude';
 import { bulkTagTransactions, createTransactionTag, listTransactionTags, storedRules } from './transaction-tags';
 import { handleDebtCommand } from './telegram-debts';
@@ -172,6 +174,7 @@ export async function handleTelegramWebhookUpdate(
       await db.prepare('DELETE FROM settings WHERE key = ?').bind(key).run();
     }
     if (cmd === '/no' || cmd.startsWith('debt:')) {
+      if (!enabled(await readPreferences(db), 'debts')) return send('Sổ vay nợ đang tắt.');
       return await handleDebtCommand(db, cmd, args, {
         send, prompt, file: upload,
         html: message => telegramCall(token, 'sendMessage', { chat_id: chat, parse_mode: 'HTML', ...message }),
@@ -240,10 +243,11 @@ export async function handleTelegramWebhookUpdate(
       if (!args) return prompt('/gd', 'Nhập ID giao dịch.');
       const tx = await getTransactionDetail(db, Number(args) || 0);
       if (!tx) return send('Không tìm thấy giao dịch.');
-      const debt = await linkedDebt(db, tx.id);
+      const showDebts = enabled(await readPreferences(db), 'debts');
+      const debt = showDebts && await linkedDebt(db, tx.id);
       return send(`${line(tx)}\n${tx.transaction_date} · ${tx.account_number || 'Tiền mặt'}\n${tx.order_id || ''}`,
         [[button('Gắn / gỡ thẻ', `tags:${tx.id}:0`), button(tx.exclude_from_report ? 'Hiện trong báo cáo' : 'Ẩn khỏi báo cáo', `report:${tx.id}:${tx.exclude_from_report ? 0 : 1}`)],
-          [debt ? button(`Sổ nợ #${debt.id}`, `debt:view:${debt.id}`) : button('Gắn vay nợ', `debt:tx:${tx.id}`), button('Sửa', `edit:${tx.id}`), button('Gần nhất', '/ganday')]]);
+          [...(showDebts ? [debt ? button(`Sổ nợ #${debt.id}`, `debt:view:${debt.id}`) : button('Gắn vay nợ', `debt:tx:${tx.id}`)] : []), button('Sửa', `edit:${tx.id}`), button('Gần nhất', '/ganday')]]);
     }
     if (/^edit:\d+$/.test(cmd)) {
       if (!args) return prompt(cmd, 'Nhập số tiền và mô tả, ví dụ 200k | Ăn sáng');

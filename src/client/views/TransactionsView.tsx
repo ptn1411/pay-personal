@@ -1,3 +1,4 @@
+import { StatementImport } from '../components/StatementImport';
 import { ManualTransaction } from '../components/ManualTransaction';
 import { TagFilters, TagBadges } from '../components/TransactionTags';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
@@ -40,10 +41,12 @@ export function TransactionsView({ onChanged, onInspectTransaction, refreshTrigg
   const [pageSize, setPageSize] = useState(30);
   const [page, setPage] = useState(1);
   const [loading, setLoading] = useState(true);
+  const [showImport, setShowImport] = useState(false);
   const [exporting, setExporting] = useState(false);
 
   const [period, setPeriod] = useState<QuickPeriod>('all');
   const [search, setSearch] = useState('');
+  const [tagMode, setTagMode] = useState('any');
   const [tagId, setTagId] = useState('');
   const [visibility, setVisibility] = useState('');
   const [bankCode, setBankCode] = useState('');
@@ -67,7 +70,8 @@ export function TransactionsView({ onChanged, onInspectTransaction, refreshTrigg
         page,
         limit: pageSize,
         search: search || undefined,
-        tag_id: tagId || undefined,
+        tag_ids: tagId || undefined,
+        tag_mode: tagId ? tagMode : undefined,
         report_visibility: visibility || undefined,
         bank_code: bankCode || undefined,
         type: txType || undefined,
@@ -85,7 +89,7 @@ export function TransactionsView({ onChanged, onInspectTransaction, refreshTrigg
     } finally {
       if (request === latestRequest.current) setLoading(false);
     }
-  }, [pageSize, page, search, bankCode, txType, source, whStatus, dateFrom, dateTo, tagId, visibility, notify]);
+  }, [pageSize, page, search, bankCode, txType, source, whStatus, dateFrom, dateTo, tagId, tagMode, visibility, notify]);
 
   useEffect(() => {
     void load();
@@ -115,6 +119,7 @@ export function TransactionsView({ onChanged, onInspectTransaction, refreshTrigg
 
   const resetFilters = () => {
     setTagId('');
+    setTagMode('any');
     setVisibility('');
     setSearch('');
     setBankCode('');
@@ -132,7 +137,8 @@ export function TransactionsView({ onChanged, onInspectTransaction, refreshTrigg
     try {
       await api.exportTransactionsCsv({
         search: search || undefined,
-        tag_id: tagId || undefined,
+        tag_ids: tagId || undefined,
+        tag_mode: tagId ? tagMode : undefined,
         report_visibility: visibility || undefined,
         bank_code: bankCode || undefined,
         type: txType || undefined,
@@ -141,7 +147,7 @@ export function TransactionsView({ onChanged, onInspectTransaction, refreshTrigg
         date_from: dateFrom || undefined,
         date_to: dateTo || undefined,
       });
-      notify('Đã tải xuống bảng kê Excel');
+      notify('Đã tải xuống bảng kê CSV');
     } catch (err) {
       notify(err instanceof Error ? err.message : 'Không tải được bảng kê, vui lòng thử lại', 'error');
     } finally {
@@ -214,6 +220,9 @@ export function TransactionsView({ onChanged, onInspectTransaction, refreshTrigg
           </p>
         </div>
         <div className="header-actions">
+          <button type="button" className="btn" aria-expanded={showImport} onClick={() => setShowImport(v => !v)}>
+            {showImport ? 'Đóng nhập sao kê' : 'Nhập CSV / Excel'}
+          </button>
           <ManualTransaction onCreated={() => {
             setSelectedIds([]);
             setConfirmBulkDelete(false);
@@ -222,7 +231,7 @@ export function TransactionsView({ onChanged, onInspectTransaction, refreshTrigg
           }} />
           <button type="button" className="btn" onClick={() => void handleExport()} disabled={exporting}>
             <Download size={15} aria-hidden="true" />
-            <span>{exporting ? 'Đang xuất...' : 'Tải bảng kê Excel'}</span>
+            <span>{exporting ? 'Đang xuất...' : 'Tải bảng kê CSV'}</span>
           </button>
           <button type="button" className="btn" onClick={() => void load()} disabled={loading}>
             <RefreshCw size={15} className={loading ? 'spin-icon' : ''} aria-hidden="true" />
@@ -230,6 +239,7 @@ export function TransactionsView({ onChanged, onInspectTransaction, refreshTrigg
           </button>
         </div>
       </header>
+      {showImport && <StatementImport onChanged={() => { setPage(1); onChanged(); void load(); }} />}
 
       <section className="panel">
         {/* Primary Search & Quick Chips — 1 compact line on desktop, wraps cleanly on mobile */}
@@ -358,6 +368,7 @@ export function TransactionsView({ onChanged, onInspectTransaction, refreshTrigg
                 <option value="">Mọi nguồn</option>
                 <option value="webhook">Điện thoại</option>
                 <option value="manual">Ghi tay</option>
+                <option value="import">Sao kê</option>
                 <option value="debt">Sổ vay nợ</option>
                 <option value="email">Email ngân hàng</option>
               </select>
@@ -411,7 +422,7 @@ export function TransactionsView({ onChanged, onInspectTransaction, refreshTrigg
           </div>
         )}
 
-        <TagFilters refresh={refreshTrigger} filter={tagId} visibility={visibility} selected={selectedIds}
+        <TagFilters refresh={refreshTrigger} filter={tagId} mode={tagMode} onMode={mode => { setTagMode(mode); setPage(1); }} visibility={visibility} selected={selectedIds}
           onFilter={(tag, visible) => { setTagId(tag); setVisibility(visible); setPage(1); }}
           onChanged={() => { setSelectedIds([]); void load(); }} />
 

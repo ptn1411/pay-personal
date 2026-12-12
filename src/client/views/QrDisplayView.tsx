@@ -52,7 +52,7 @@ export function QrDisplayView({
   lastRealtimeTx: TransactionRecord | null;
   initialOrder?: CounterOrderDraft | null;
   onConsumeInitialOrder?: () => void;
-  onPrintTransaction: (tx: TransactionRecord) => void;
+  onPrintTransaction?: (tx: TransactionRecord) => void;
   onOpenSettings?: (section?: SettingsSection) => void;
 }) {
   const { accounts, error: accountError } = receivingAccounts;
@@ -324,10 +324,10 @@ export function QrDisplayView({
             <div className="kiosk-paid-desc mono">{matchedTx.description}</div>
           )}
           <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap', justifyContent: 'center', marginTop: 8 }}>
-            <button type="button" className="btn btn-primary" onClick={() => onPrintTransaction(matchedTx)}>
+            {onPrintTransaction && <button type="button" className="btn btn-primary" onClick={() => onPrintTransaction(matchedTx)}>
               <Printer size={15} aria-hidden="true" />
               <span>In hoá đơn ngay</span>
-            </button>
+            </button>}
             <button type="button" className="btn" onClick={generateNextOrder}>
               <RotateCcw size={15} aria-hidden="true" />
               <span>Tạo đơn mới cho khách tiếp theo</span>

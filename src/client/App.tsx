@@ -1,3 +1,6 @@
+import { PreferencesContext } from './components/PreferencesPanel';
+import { defaults, enabled, pages, visibleShortcuts } from '../shared/preferences';
+import { requestJson } from './api';
 import React, { lazy, Suspense, useCallback, useEffect, useState } from 'react';
 import {
   LayoutDashboard,
@@ -8,6 +11,7 @@ import {
   Webhook,
   QrCode,
   Settings,
+  Smartphone,
   LogOut,
   Menu,
   X,
@@ -201,6 +205,7 @@ function formatClock(date: Date): string {
 }
 
 function WorkspaceShell() {
+  const [prefs, setPrefs] = useState(defaults);
   const [checkingAuth, setCheckingAuth] = useState(true);
   const [authenticated, setAuthenticated] = useState(false);
   const [accessEmail, setAccessEmail] = useState<string | null>(null);
@@ -255,6 +260,27 @@ function WorkspaceShell() {
     return () => window.removeEventListener(VOICE_PREFS_EVENT, onPrefs);
   }, []);
 
+  useEffect(() => {
+    if (!authenticated) return;
+    let active = true;
+    const refresh = () => {
+      if (document.hidden) return;
+      void requestJson<typeof defaults>('/api/preferences').then(next => {
+        if (active && next.revision !== prefs.revision) setPrefs(next);
+      }).catch(() => {});
+    };
+    window.addEventListener('focus', refresh);
+    const timer = window.setInterval(refresh, 60000);
+    return () => { active = false; window.removeEventListener('focus', refresh); window.clearInterval(timer); };
+  }, [authenticated, prefs.revision]);
+
+  useEffect(() => {
+    if (!authenticated || enabled(prefs, tab)) return;
+    setTab('dashboard');
+    window.location.hash = 'dashboard';
+    notify('Tính năng này đang tắt. Bạn có thể bật lại trong Cài đặt.', 'info');
+  }, [prefs, authenticated, tab, notify]);
+
   const toggleQuickSound = async () => {
     await unlockAudioEngine();
     const currentlyActive = voicePrefs.chimeEnabled || voicePrefs.voiceEnabled;
@@ -275,6 +301,7 @@ function WorkspaceShell() {
     if (!silent) setCheckingAuth(true);
     try {
       const res = await api.authMe();
+      setPrefs(res.preferences ?? defaults);
       setAuthenticated(res.authenticated);
       setAccessEmail(res.access_email || null);
       setAuthMethod(res.auth_method ?? null);
@@ -377,29 +404,30 @@ function WorkspaceShell() {
       const sign = tx.transaction_type === 'debit' ? '-' : '+';
       notify(`${tx.bank_name}: ${sign}${formatVND(tx.amount)}${tx.order_id ? ` (${tx.order_id})` : ''}`, 'ok');
 
-      const prefs = loadVoicePrefs();
-      const shouldAnnounce = !prefs.creditOnly || tx.transaction_type === 'credit';
+      if (!enabled(prefs, 'voice')) return;
+      const sound = loadVoicePrefs();
+      const shouldAnnounce = !sound.creditOnly || tx.transaction_type === 'credit';
       if (!shouldAnnounce) return;
 
-      if (prefs.voiceEnabled) {
+      if (sound.voiceEnabled) {
         const ttsPrompt = buildTransactionTtsPrompt(tx, {
-          includeBank: prefs.includeBank,
-          includeOrder: prefs.includeOrder,
+          includeBank: sound.includeBank,
+          includeOrder: sound.includeOrder,
         });
         speakVietnamese(ttsPrompt, {
-          rate: prefs.rate,
-          pitch: prefs.pitch,
-          volume: prefs.volume,
-          voicePreset: prefs.voicePreset,
-          engineMode: prefs.engineMode,
-          nativeVoiceURI: prefs.nativeVoiceURI,
-          playChimeFirst: prefs.chimeEnabled,
+          rate: sound.rate,
+          pitch: sound.pitch,
+          volume: sound.volume,
+          voicePreset: sound.voicePreset,
+          engineMode: sound.engineMode,
+          nativeVoiceURI: sound.nativeVoiceURI,
+          playChimeFirst: sound.chimeEnabled,
         });
-      } else if (prefs.chimeEnabled) {
-        playTingTingSound(prefs.volume);
+      } else if (sound.chimeEnabled) {
+        playTingTingSound(sound.volume);
       }
     },
-    [notify],
+    [notify, prefs],
   );
 
   const handleRealtimeTxUpdated = useCallback((_tx: TransactionRecord) => {
@@ -481,6 +509,7 @@ function WorkspaceShell() {
         setAuthenticated(false);
         return;
       }
+      if (me.preferences) setPrefs(me.preferences);
       setRefreshTick((n) => n + 1);
       setLastSyncClock(formatClock(new Date()));
       notify('Đã cập nhật dữ liệu mới nhất', 'info');
@@ -581,10 +610,13 @@ function WorkspaceShell() {
     },
   ];
 
+  const quick = visibleShortcuts(prefs);
+  const icons = new Map(navGroups.flatMap(group => group.items.map(item => [item.key, item.icon] as const)));
   const activeMeta = TAB_META[tab];
   const soundActive = voicePrefs.chimeEnabled || voicePrefs.voiceEnabled;
 
   return (
+    <PreferencesContext.Provider value={{prefs,update:setPrefs}}>
     <div className="app-shell">
       <a href="#main-workspace" className="skip-link">
         Chuyển tới nội dung chính
@@ -620,10 +652,14 @@ function WorkspaceShell() {
         </div>
 
         <nav className="sidebar-nav" aria-label="Danh mục chức năng">
+          <button type="button" className="nav-btn edit-mobile-shortcuts" onClick={() => openSettings('shortcuts')}>
+            <Smartphone size={16} aria-hidden="true" />
+            <span>Chỉnh lối tắt</span>
+          </button>
           {navGroups.map((group) => (
             <div key={group.label} className="nav-group" role="group" aria-label={group.label}>
               <div className="nav-group-label">{group.label}</div>
-              {group.items.map((item) => {
+              {group.items.filter(item => enabled(prefs,item.key)).map((item) => {
                 const active = tab === item.key;
                 return (
                   <button
@@ -749,7 +785,7 @@ function WorkspaceShell() {
               <span className="runtime-clock mono">{lastSyncClock}</span>
             </div>
 
-            <button
+            {enabled(prefs, 'voice') && <button
               type="button"
               className="btn btn-sm"
               onClick={() => void toggleQuickSound()}
@@ -757,7 +793,7 @@ function WorkspaceShell() {
               title={soundActive ? 'Đang bật chuông/loa tiền về (bấm để tắt)' : 'Bấm để bật loa đọc tiền về'}
             >
               {soundActive ? <Volume2 size={14} aria-hidden="true" /> : <VolumeX size={14} aria-hidden="true" />}
-            </button>
+            </button>}
 
             <ThemePicker />
 
@@ -813,11 +849,11 @@ function WorkspaceShell() {
                 receivingAccounts={receivingAccounts}
                 appTitle={appTitle}
                 refreshTrigger={refreshTick}
-                onNavigate={navigate}
+                onNavigate={enabled(prefs, 'qrdisplay') ? navigate : undefined}
                 onOpenSettings={openSettings}
               />
             )}
-            {tab === 'qrdisplay' && (
+            {tab === 'qrdisplay' && enabled(prefs,tab) && (
               <QrDisplayView
                 receivingAccounts={receivingAccounts}
                 appTitle={appTitle}
@@ -826,28 +862,28 @@ function WorkspaceShell() {
                 lastRealtimeTx={lastRealtimeTx}
                 initialOrder={counterDraft}
                 onConsumeInitialOrder={() => setCounterDraft(null)}
-                onPrintTransaction={openPrintForTransaction}
+                onPrintTransaction={enabled(prefs, 'billing') ? openPrintForTransaction : undefined}
                 onOpenSettings={openSettings}
               />
             )}
-            {tab === 'voice' && (
+            {tab === 'voice' && enabled(prefs,tab) && (
               <VoiceAnnouncerView
                 refreshTrigger={refreshTick}
                 realtimeStatus={realtimeStatus}
                 lastRealtimeTx={lastRealtimeTx}
                 googleTtsConfigured={edgeCapabilities?.google_tts_configured}
-                onPrintTransaction={openPrintForTransaction}
+                onPrintTransaction={enabled(prefs, 'billing') ? openPrintForTransaction : undefined}
                 onOpenSettings={openSettings}
               />
             )}
-            {tab === 'billing' && (
+            {tab === 'billing' && enabled(prefs,tab) && (
               <ReceiptPrinterView
                 appTitle={appTitle}
                 refreshTrigger={refreshTick}
                 initialTransaction={printTx}
                 lastRealtimeTx={lastRealtimeTx}
                 onClearInitialTransaction={() => setPrintTx(null)}
-                onPushToCounterQr={(draft) => {
+                onPushToCounterQr={!enabled(prefs, 'qrdisplay') ? undefined : (draft) => {
                   setCounterDraft(draft);
                   navigate('qrdisplay');
                 }}
@@ -884,7 +920,7 @@ function WorkspaceShell() {
                 onNavigate={navigate}
               />
             )}
-            {tab === 'debts' && (
+            {tab === 'debts' && enabled(prefs,tab) && (
               <DebtsView
                 refreshTrigger={refreshTick}
                 onTransactionCreated={() => {
@@ -909,7 +945,8 @@ function WorkspaceShell() {
                 authMethod={authMethod}
                 userEmail={userEmail}
                 passwordSource={passwordSource}
-                initialSection={settingsSection}
+                subTab={settingsSection}
+                setSubTab={setSettingsSection}
                 onSettingsSaved={() => {
                   setRefreshTick((n) => n + 1);
                   void checkSession(true);
@@ -923,48 +960,17 @@ function WorkspaceShell() {
       </div>
 
       {/* Thumb-friendly Bottom Tab Bar on Mobile / iPhone */}
-      <nav className="mobile-bottom-nav no-print" aria-label="Điều hướng nhanh trên điện thoại">
-        <button
-          type="button"
-          className={`mobile-tab-btn${tab === 'dashboard' ? ' is-active' : ''}`}
-          aria-current={tab === 'dashboard' ? 'page' : undefined}
-          onClick={() => navigate('dashboard')}
-        >
-          <LayoutDashboard size={18} strokeWidth={1.9} aria-hidden="true" />
-          <span>Tổng quan</span>
-        </button>
-        <button
-          type="button"
-          className={`mobile-tab-btn${tab === 'transactions' ? ' is-active' : ''}`}
-          aria-current={tab === 'transactions' ? 'page' : undefined}
-          onClick={() => navigate('transactions')}
-        >
-          <ListOrdered size={18} strokeWidth={1.9} aria-hidden="true" />
-          <span>Sổ GD</span>
-        </button>
-        <button
-          type="button"
-          className={`mobile-tab-btn${tab === 'qrdisplay' ? ' is-active' : ''}`}
-          aria-current={tab === 'qrdisplay' ? 'page' : undefined}
-          onClick={() => navigate('qrdisplay')}
-        >
-          <Monitor size={18} strokeWidth={1.9} aria-hidden="true" />
-          <span>QR Quầy</span>
-        </button>
-        <button
-          type="button"
-          className={`mobile-tab-btn${tab === 'billing' ? ' is-active' : ''}`}
-          aria-current={tab === 'billing' ? 'page' : undefined}
-          onClick={() => navigate('billing')}
-        >
-          <Printer size={18} strokeWidth={1.9} aria-hidden="true" />
-          <span>Hoá đơn</span>
-        </button>
+      <nav className="mobile-bottom-nav no-print" aria-label="Điều hướng nhanh trên điện thoại"
+        style={{gridTemplateColumns: `repeat(${quick.length + 1}, minmax(0, 1fr))`}}>
+        {quick.map(({id,alias}) => <button type="button" key={id}
+          className={`mobile-tab-btn${tab === id ? ' is-active' : ''}`}
+          aria-current={tab === id ? 'page' : undefined} onClick={() => navigate(id)}>
+          {icons.get(id)}<span>{alias || pages[id]}</span>
+        </button>)}
         <button
           type="button"
           className={`mobile-tab-btn${
-            sidebarOpen ||
-            !['dashboard', 'transactions', 'qrdisplay', 'billing'].includes(tab)
+            sidebarOpen || !quick.some(item => item.id === tab)
               ? ' is-active'
               : ''
           }`}
@@ -978,11 +984,12 @@ function WorkspaceShell() {
       </nav>
 
       <TransactionDetailDrawer
+        voiceAllowed={enabled(prefs, 'voice')}
         transactionId={inspectTxId}
         refreshTrigger={refreshTick}
         onClose={() => setInspectTxId(null)}
         onNavigate={navigate}
-        onPrintTransaction={openPrintForTransaction}
+        onPrintTransaction={enabled(prefs, 'billing') ? openPrintForTransaction : undefined}
         onChanged={() => {
           setRefreshTick((n) => n + 1);
           setLastSyncClock(formatClock(new Date()));
@@ -1006,6 +1013,7 @@ function WorkspaceShell() {
         onClose={() => setBugModalOpen(false)}
       />
     </div>
+    </PreferencesContext.Provider>
   );
 }
 

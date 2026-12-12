@@ -1,3 +1,6 @@
+import { PreferencesContext, PreferencesPanel } from '../components/PreferencesPanel';
+import { enabled } from '../../shared/preferences';
+import { DataPanel, DomainPanel } from '../components/DataPanel';
 import { DEFAULT_AI_MODEL } from '../../shared/ai-model';
 import { ReportRules } from '../components/ReportRules';
 import { PasskeySettings } from '../components/PasskeySettings';
@@ -98,7 +101,7 @@ import {
   type VoicePrefs,
 } from '../realtime';
 
-export type SettingsSection = 'accounts' | 'receipt' | 'alerts' | 'parser' | 'security';
+export type SettingsSection = 'accounts' | 'receipt' | 'alerts' | 'parser' | 'security' | 'data' | 'personalize' | 'shortcuts';
 
 const AI_MODEL_OPTIONS = [
   { value: '@cf/meta/llama-3.1-8b-instruct-fp8', label: 'Tiêu chuẩn (Nhanh, nhẹ)' },
@@ -293,7 +296,8 @@ export function SettingsView({
   authMethod = null,
   userEmail = null,
   passwordSource,
-  initialSection = 'accounts',
+  subTab,
+  setSubTab,
   onSettingsSaved,
   onNavigate,
 }: {
@@ -303,15 +307,13 @@ export function SettingsView({
   authMethod?: AdminAuthMethod | null;
   userEmail?: string | null;
   passwordSource?: AdminPasswordSource;
-  initialSection?: SettingsSection;
+  subTab: SettingsSection;
+  setSubTab: (section: SettingsSection) => void;
   onSettingsSaved?: () => void;
   onNavigate?: (tab: string) => void;
 }) {
-  const [subTab, setSubTab] = useState<SettingsSection>(initialSection);
-
-  useEffect(() => {
-    setSubTab(initialSection);
-  }, [initialSection]);
+  const { prefs } = React.useContext(PreferencesContext);
+  const personalizing = subTab === 'personalize' || subTab === 'shortcuts';
 
   // D1 Settings state
   const [loadError, setLoadError] = useState(false);
@@ -1417,7 +1419,7 @@ export function SettingsView({
             style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}
           >
             <Volume2 size={14} aria-hidden="true" />
-            <span>Telegram &amp; Loa đọc tiền</span>
+            <span>{enabled(prefs, 'voice') ? 'Telegram & Loa đọc tiền' : 'Telegram'}</span>
           </button>
           <button
             type="button"
@@ -1441,8 +1443,18 @@ export function SettingsView({
             <Shield size={14} aria-hidden="true" />
             <span>Thu ngân &amp; Bảo mật</span>
           </button>
+          {(['data', 'personalize'] as const).map(key => (
+            <button key={key} type="button" role="tab" aria-selected={subTab === key}
+              className={(key === 'personalize' ? personalizing : subTab === key) ? 'is-active' : ''} onClick={() => setSubTab(key)}>
+              {key === 'data' ? 'Dữ liệu' : 'Giao diện & tính năng'}
+            </button>
+          ))}
         </div>
       </div>
+
+      {personalizing && <PreferencesPanel focusShortcuts={subTab === 'shortcuts'} />}
+      {subTab === 'data' && <DataPanel />}
+      {subTab === 'security' && <DomainPanel />}
 
       {/* Sub-tab 1 (outside settings form to avoid nested <form>): Bank Accounts CRUD */}
       {subTab === 'accounts' && (
@@ -2805,7 +2817,7 @@ export function SettingsView({
                   <h2>Xem trước mẫu hoá đơn (K80)</h2>
                   <p className="panel-sub">{tplMeta.name} · {tplMeta.shapeLabel}</p>
                 </div>
-                {onNavigate && (
+                {onNavigate && enabled(prefs, 'billing') && (
                   <button
                     type="button"
                     className="btn btn-sm"
@@ -3025,7 +3037,7 @@ export function SettingsView({
             </section>
 
             {/* Voice Announcer Settings (per-device, synced live) */}
-            <section className="panel">
+            {enabled(prefs, 'voice') && <section className="panel">
               <div className="panel-header">
                 <div>
                   <h2>Cấu hình Loa đọc tiền về &amp; Chuông Ting Ting (Trên thiết bị này)</h2>
@@ -3217,7 +3229,7 @@ export function SettingsView({
                   </button>
                 </div>
               </div>
-            </section>
+            </section>}
           </>
         )}
 
@@ -4439,7 +4451,7 @@ export function SettingsView({
           </>
         )}
 
-        <div className="sticky-save-bar">
+        {subTab !== 'data' && !personalizing && <div className="sticky-save-bar">
           <span
             style={{
               fontSize: '13px',
@@ -4467,7 +4479,7 @@ export function SettingsView({
               <span>{saving ? 'Đang lưu...' : 'Lưu cài đặt'}</span>
             </button>
           </div>
-        </div>
+        </div>}
       </form>
     </div>
   );
