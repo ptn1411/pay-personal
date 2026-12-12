@@ -1,5 +1,6 @@
 import { DEFAULT_AI_MODEL } from '../../shared/ai-model';
 import { ReportRules } from '../components/ReportRules';
+import { PasskeySettings } from '../components/PasskeySettings';
 import type { ReportExcludeRule } from '../../shared/types';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
@@ -279,6 +280,7 @@ function formatSessionTime(iso: string | null): string {
 }
 
 function authMethodLabel(method: AdminAuthMethod | null | undefined): string {
+  if (method === 'passkey') return 'Passkey';
   if (method === 'google') return 'Google';
   if (method === 'cf_access') return 'Cloudflare Access';
   return 'Mật khẩu quản trị';
@@ -3716,13 +3718,13 @@ export function SettingsView({
             <section className="panel">
               <div className="panel-header">
                 <div>
-                  <h2>Tài khoản Quản trị &amp; Đăng nhập Google</h2>
+                  <h2>Đăng nhập quản trị</h2>
                   <p className="panel-sub">
-                    Đổi mật khẩu quản trị (lưu dạng băm PBKDF2 trong D1) và bật đăng nhập nhanh bằng tài khoản Google được cấp phép.
+                    Quản lý passkey, mật khẩu và tài khoản Google được phép đăng nhập.
                   </p>
                 </div>
                 <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
-                  <span className={authMethod === 'google' || authMethod === 'cf_access' ? 'badge badge-success' : 'badge badge-brand'}>
+                  <span className={authMethod && authMethod !== 'password' ? 'badge badge-success' : 'badge badge-brand'}>
                     Đang đăng nhập: {authMethodLabel(authMethod)}
                   </span>
                   {(userEmail || accessEmail) && (
@@ -3732,6 +3734,8 @@ export function SettingsView({
               </div>
 
               <div className="panel-body" style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
+                <PasskeySettings defaultName={summarizeUserAgent(navigator.userAgent)} />
+                <hr className="section-divider" />
                 <div
                   className="flat-well"
                   style={{
@@ -4070,7 +4074,7 @@ export function SettingsView({
                     <p style={{ marginBottom: 0 }}>
                       {loadingAdminSessions
                         ? 'Đang tải danh sách thiết bị đang hoạt động...'
-                        : 'Các phiên đăng nhập bằng mật khẩu hoặc Google sẽ hiển thị tại đây để bạn kiểm soát và thu hồi bất kỳ lúc nào.'}
+                        : 'Các phiên đăng nhập bằng mật khẩu, passkey hoặc Google sẽ hiển thị tại đây.'}
                     </p>
                   </div>
                 ) : (
@@ -4106,7 +4110,7 @@ export function SettingsView({
                                 )}
                               </td>
                               <td>
-                                <span className={session.auth_method === 'google' ? 'badge badge-success' : 'badge badge-brand'}>
+                                <span className={session.auth_method !== 'password' ? 'badge badge-success' : 'badge badge-brand'}>
                                   {authMethodLabel(session.auth_method)}
                                 </span>
                               </td>

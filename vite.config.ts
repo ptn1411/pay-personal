@@ -67,7 +67,11 @@ export default defineConfig({
   },
   server: {
     port: 5173,
+    // Windows locks running Rust test executables while the dev server is active.
+    watch: { ignored: ['**/target/**'] },
     proxy: {
+      // WebAuthn verifies the exact browser origin, including the Vite port.
+      '/api/auth/passkeys': { target: 'http://127.0.0.1:8787', changeOrigin: false },
       '/api': createWorkerProxy(true),
       '/userapi': createWorkerProxy(false),
       '/img': createWorkerProxy(false),

@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
   Lock,
+  Fingerprint,
   ShieldCheck,
   ArrowRight,
   Smartphone,
@@ -12,6 +13,7 @@ import {
 } from 'lucide-react';
 import { ThemePicker, useTheme } from '../theme';
 import { api } from '../api';
+import { passkeyError, supportsPasskeys } from '../passkeys';
 import { CopyButton, useToast } from '../components/Toast';
 
 declare global {
@@ -86,6 +88,7 @@ export function LoginView({
   const [showForgotHelp, setShowForgotHelp] = useState(false);
   const [turnstileToken, setTurnstileToken] = useState('');
   const [loading, setLoading] = useState(false);
+  const [usingPasskey, setUsingPasskey] = useState(false);
   const [googleReady, setGoogleReady] = useState(false);
   const [error, setError] = useState('');
   const widgetContainerRef = useRef<HTMLDivElement>(null);
@@ -273,17 +276,18 @@ export function LoginView({
   const resetD1Sql =
     "DELETE FROM settings WHERE key = 'admin_password_hash'; INSERT OR REPLACE INTO settings (key, value, updated_at) VALUES ('generated_admin_password', 'MatKhauTam_2026!', datetime('now')), ('generated_admin_password_claimed', 'true', datetime('now'));";
 
-  const handleSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!password.trim()) return;
+  const signIn = async (withPasskey: boolean) => {
+    if (loading || (!withPasskey && !password.trim())) return;
     if (turnstileSiteKey && !turnstileToken) {
       setError('Vui lòng bấm ô xác minh bảo mật trước khi đăng nhập.');
       return;
     }
     setLoading(true);
+    setUsingPasskey(withPasskey);
     setError('');
     try {
-      await api.login(password, turnstileToken || undefined);
+      if (withPasskey) await api.loginWithPasskey(turnstileToken || undefined);
+      else await api.login(password, turnstileToken || undefined);
       notify('Đăng nhập thành công');
       onSuccess();
     } catch (err) {
@@ -292,12 +296,13 @@ export function LoginView({
         setTurnstileToken('');
       }
       setError(
-        err instanceof Error
+        withPasskey ? passkeyError(err) : err instanceof Error
           ? err.message
           : 'Mật khẩu chưa đúng hoặc kết nối mạng bị gián đoạn.',
       );
     } finally {
       setLoading(false);
+      setUsingPasskey(false);
     }
   };
 
@@ -365,7 +370,7 @@ export function LoginView({
             <h2>Đăng nhập quản lý</h2>
             <ThemePicker />
           </div>
-          <p>Nhập mật khẩu quản trị của bạn để mở sổ giao dịch và cấu hình.</p>
+          <p>Đăng nhập để mở sổ giao dịch và quản lý cài đặt.</p>
 
           {generatedPassword && (
             <div className="notice notice-warning" style={{ flexDirection: 'column', gap: 8 }}>
@@ -461,7 +466,7 @@ export function LoginView({
           )}
 
           <form
-            onSubmit={handleSubmit}
+            onSubmit={(event) => { event.preventDefault(); void signIn(false); }}
             autoComplete="on"
             style={{ display: 'flex', flexDirection: 'column', gap: 15 }}
           >
@@ -537,9 +542,21 @@ export function LoginView({
               style={{ width: '100%', height: 42 }}
               disabled={loading || !passwordConfigured}
             >
-              <span>{loading ? 'Đang đăng nhập...' : 'Vào trang quản lý'}</span>
+              <span>{loading && !usingPasskey ? 'Đang đăng nhập...' : 'Vào trang quản lý'}</span>
               <ArrowRight size={15} aria-hidden="true" />
             </button>
+            {supportsPasskeys() && (
+              <button
+                type="button"
+                className="btn"
+                style={{ width: '100%', height: 42 }}
+                disabled={loading}
+                onClick={() => void signIn(true)}
+              >
+                <Fingerprint size={17} aria-hidden="true" />
+                {usingPasskey ? 'Đang xác minh passkey…' : 'Đăng nhập bằng passkey'}
+              </button>
+            )}
           </form>
 
           {showForgotHelp && (

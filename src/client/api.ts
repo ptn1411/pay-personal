@@ -1,8 +1,13 @@
 import { fetchWithRetry } from './fetch-with-retry';
+import {
+  startAuthentication, startRegistration,
+  type PublicKeyCredentialCreationOptionsJSON, type PublicKeyCredentialRequestOptionsJSON,
+} from '@simplewebauthn/browser';
 import type { CreateDebtInput, CreateDebtPaymentInput, DebtRecord, DebtSummary, UpdateDebtInput } from '../shared/types';
 import type { StoredMail } from '../shared/mail';
 import type {
   AdminAuthMethod,
+  AdminPasskey,
   AdminPasswordSource,
   AdminSessionRecord,
   AiGeneratedRuleOutcome,
@@ -201,6 +206,33 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ credential, turnstile_token: turnstileToken || undefined }),
     }),
+
+  loginWithPasskey: async (turnstileToken?: string) => {
+    const optionsJSON = await requestJson<PublicKeyCredentialRequestOptionsJSON>(
+      '/api/auth/passkeys/login/options', { method: 'POST', body: '{}' },
+    );
+    const credential = await startAuthentication({ optionsJSON });
+    return requestJson<{ ok: boolean }>('/api/auth/passkeys/login/verify', {
+      method: 'POST',
+      body: JSON.stringify({ challenge: optionsJSON.challenge, credential, turnstile_token: turnstileToken }),
+    });
+  },
+
+  listPasskeys: () => requestJson<{ data: AdminPasskey[] }>('/api/auth/passkeys', { cache: 'no-store' }),
+
+  addPasskey: async (name: string) => {
+    const optionsJSON = await requestJson<PublicKeyCredentialCreationOptionsJSON>(
+      '/api/auth/passkeys/register/options', { method: 'POST', body: '{}' },
+    );
+    const credential = await startRegistration({ optionsJSON });
+    return requestJson<{ data: AdminPasskey[] }>('/api/auth/passkeys/register/verify', {
+      method: 'POST',
+      body: JSON.stringify({ challenge: optionsJSON.challenge, credential, name }),
+    });
+  },
+
+  deletePasskey: (id: number) =>
+    requestJson<{ data: AdminPasskey[] }>(`/api/auth/passkeys/${id}`, { method: 'DELETE' }),
 
   changePassword: (currentPassword: string, newPassword: string) =>
     requestJson<{ ok: boolean }>('/api/auth/password', {

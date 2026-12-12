@@ -197,6 +197,14 @@ pnpm run deploy
 
 ---
 
+### Đăng nhập bằng passkey
+
+1. Mở trang quản trị qua HTTPS hoặc `http://localhost:5173` khi chạy local. Đăng nhập và vào **Cài đặt cửa hàng → Thu ngân & Bảo mật → Passkey**.
+2. Đặt tên để nhận biết thiết bị, chọn **Thêm passkey** rồi xác nhận bằng vân tay, khuôn mặt hoặc mã PIN. Bạn có thể thêm nhiều khoá.
+3. Lần sau, mở đúng tên miền đã đăng ký và chọn **Đăng nhập bằng passkey**. Bạn vẫn có thể dùng mật khẩu quản trị.
+
+Để thu hồi một khoá, chọn **Xoá → Xác nhận xoá** bên cạnh tên khoá. Thao tác này chặn lần đăng nhập mới bằng khoá đó. Nếu mất thiết bị, hãy thu hồi cả phiên đang mở trong **Thiết bị đang đăng nhập**. Bạn có thể xoá bản lưu trên thiết bị trong trình quản lý mật khẩu.
+
 ### Khôi phục / Đổi mật khẩu quản trị khi quên mật khẩu cũ
 
 Pay Personal lưu xác thực hoàn toàn trên tài khoản Cloudflare của bạn (không gửi mật khẩu qua máy chủ trung gian). Khi quên mật khẩu hiện tại, bạn có thể khôi phục hoặc đặt lại bằng 1 trong 4 cách sau:

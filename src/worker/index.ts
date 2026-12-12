@@ -1,4 +1,5 @@
 import { tagRequest } from './transaction-tags';
+import { passkeyRequest } from './passkeys';
 import { debtRequest, linkedDebt } from './debts';
 import { finishTelegramQrSessions } from './telegram-transport';
 import { telegramRequest } from './telegram-api';
@@ -522,7 +523,7 @@ async function issueTrackedAdminSession(params: {
   env: Env;
   url: URL;
   sessionSecret: string;
-  method: 'password' | 'google';
+  method: 'password' | 'google' | 'passkey';
   email?: string | null;
 }): Promise<{ jti: string; token: string; cookie: string }> {
   const jti = generateRandomSecret('adm_', 12);
@@ -622,7 +623,7 @@ async function resolveAdminAuth(
         else await touchPromise;
       }
     }
-    const authMethod: AdminAuthMethod = decoded.method === 'google' ? 'google' : 'password';
+    const authMethod: AdminAuthMethod = decoded.method ?? 'password';
     return {
       authenticated: true,
       accessEmail: decoded.email || null,
@@ -946,7 +947,9 @@ async function handleApiRequest(
     return json({ ok: true, claimed: true });
   }
 
-  if (method === 'POST' && path === '/api/auth/login') {
+  const passkeyOptions = path === '/api/auth/passkeys/login/options';
+  const passkeyLogin = path === '/api/auth/passkeys/login/verify';
+  if (method === 'POST' && (path === '/api/auth/login' || passkeyOptions || passkeyLogin)) {
     if (!isSameOriginMutation(request, url.origin)) {
       return json({ error: 'Yêu cầu đăng nhập chéo nguồn bị từ chối' }, 403);
     }
@@ -967,7 +970,14 @@ async function handleApiRequest(
       );
     }
 
-    const body = await readJsonBody<{ password?: string; turnstile_token?: string }>(request, 16 * 1024);
+    const body = await readJsonBody(request, 16 * 1024);
+    const passkeyInput = { path, method, origin: url.origin, appTitle: env.APP_TITLE || 'Pay Personal', body };
+    if (passkeyOptions) {
+      const limit = await consumeActionRateLimit(env.DB, `passkey_options:${clientIp}`, 15, 60);
+      if (!limit.allowed) return json({ error: 'Vui lòng thử lại sau một phút.' }, 429);
+      const [status, data] = await passkeyRequest(env.DB, passkeyInput);
+      return json(data, status);
+    }
     const turnstileError = await enforceTurnstileIfConfigured(
       env,
       body.turnstile_token,
@@ -976,8 +986,13 @@ async function handleApiRequest(
     );
     if (turnstileError) return turnstileError;
 
-    const supplied = String(body.password || '');
-    if (!(await verifyAdminPasswordInput(supplied, secrets))) {
+    if (passkeyLogin) {
+      const [status, data] = await passkeyRequest(env.DB, passkeyInput);
+      if (status !== 200 || !('verified' in data) || data.verified !== true) {
+        await recordLoginFailure(env.DB, clientIp);
+        return json({ error: 'Passkey không hợp lệ hoặc đã hết hạn. Vui lòng thử lại.' }, 401);
+      }
+    } else if (!(await verifyAdminPasswordInput(String(body.password || ''), secrets))) {
       await recordLoginFailure(env.DB, clientIp);
       return json({ error: 'Mật khẩu quản trị không chính xác' }, 401);
     }
@@ -990,7 +1005,7 @@ async function handleApiRequest(
       env,
       url,
       sessionSecret: secrets.sessionSecret,
-      method: 'password',
+      method: passkeyLogin ? 'passkey' : 'password',
     });
     return json({ ok: true }, 200, { 'Set-Cookie': issued.cookie });
   }
@@ -1889,6 +1904,18 @@ async function handleVisionVerifyReceipt(params: {
   await ensureSchema(env.DB);
   const allowLocal = env.ALLOW_LOCAL_WEBHOOKS === 'true';
 
+  if (path === '/api/auth/passkeys' || path.startsWith('/api/auth/passkeys/')) {
+    if (!isSameOriginMutation(request, url.origin)) {
+      return json({ error: 'Yêu cầu chéo nguồn bị từ chối' }, 403);
+    }
+    const [status, data] = await passkeyRequest(env.DB, {
+      path, method, origin: url.origin, appTitle: env.APP_TITLE || 'Pay Personal',
+      sessionId: adminAuth.currentSessionId ?? (adminAuth.accessEmail ? `access:${adminAuth.accessEmail}` : undefined),
+      body: method === 'POST' ? await readJsonBody(request, 65536) : {},
+    });
+    return json(data, status);
+  }
+
   if (method === 'GET' && path === '/api/system/version') {
     const force = url.searchParams.get('force') === '1';
     if (force) {
@@ -2032,7 +2059,7 @@ async function handleVisionVerifyReceipt(params: {
       env,
       url,
       sessionSecret: nextSecrets.sessionSecret,
-      method: adminAuth.authMethod === 'google' ? 'google' : 'password',
+      method: adminAuth.authMethod === 'google' || adminAuth.authMethod === 'passkey' ? adminAuth.authMethod : 'password',
       email: adminAuth.accessEmail,
     });
     await revokeAdminRealtimeSockets(env, { exceptSessionId: issued.jti });
