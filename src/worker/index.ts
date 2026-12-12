@@ -1,3 +1,7 @@
+import { readPreferences, writePreferences } from './preferences';
+import { enabled } from '../shared/preferences';
+import { importStatement } from './statement';
+import { allowRequest, manageData, readLock } from './data-management';
 import { tagRequest } from './transaction-tags';
 import { passkeyRequest } from './passkeys';
 import { debtRequest, linkedDebt } from './debts';
@@ -860,6 +864,18 @@ function parseInboundWebhookBody(rawBody: string, contentType: string): Record<s
   return parseMacroDroidTextEnvelope(rawBody);
 }
 
+export function transactionTagFilter(query: URLSearchParams) {
+  const input = query.get('tag_ids') ?? query.get('tag_id');
+  if (!input) return {};
+  const mode = query.get('tag_mode') ?? 'any';
+  const values = input.split(',');
+  if ((mode !== 'any' && mode !== 'all') || values.length > 50 ||
+      values.some(id => !/^[1-9]\d*$/.test(id) || !Number.isSafeInteger(Number(id)))) {
+    throw new HttpError(400, 'Bộ lọc thẻ không hợp lệ. Chọn tối đa 50 thẻ.');
+  }
+  return { tag_ids: [...new Set(values.map(Number))], tag_mode: mode as 'all' | 'any' };
+}
+
 async function handleApiRequest(
   request: Request,
   env: Env,
@@ -898,6 +914,7 @@ async function handleApiRequest(
     const googleClientId = resolveGoogleClientId(settings, env);
     return json({
       authenticated: auth.authenticated,
+      preferences: auth.authenticated ? await readPreferences(env.DB) : undefined,
       access_email: auth.accessEmail,
       auth_method: auth.authMethod,
       user_email: auth.accessEmail,
@@ -1666,6 +1683,7 @@ async function handleApiRequest(
     if (!isAdmin && !staff.ok) {
       return json({ error: 'Phiên đăng nhập hết hạn hoặc chưa xác thực' }, 401);
     }
+    if (isAdmin && !enabled(await readPreferences(env.DB), 'voice')) return json({ error: 'Loa quản trị đang tắt.' }, 403);
     const rawText = (url.searchParams.get('text') || '').trim();
     const voice = (url.searchParams.get('voice') || 'google-vi').trim();
     if (!rawText || rawText.length > 800) {
@@ -1883,6 +1901,39 @@ async function handleVisionVerifyReceipt(params: {
   await ensureSchema(env.DB);
   const allowLocal = env.ALLOW_LOCAL_WEBHOOKS === 'true';
 
+  if (path === '/api/preferences') {
+    if (method === 'GET') return json(await readPreferences(env.DB));
+    if (method !== 'PUT' || !isSameOriginMutation(request, url.origin)) return json({ error: 'Yêu cầu không hợp lệ.' }, 403);
+    const result = await writePreferences(env.DB, await readJsonBody(request, 8192));
+    return result ? json(result) : json({ error: 'Cấu hình đã thay đổi. Tải lại trước khi lưu.' }, 409);
+  }
+
+  if (path === '/api/transactions/import' && method === 'POST') {
+    if (!isSameOriginMutation(request, url.origin)) return json({ error: 'Yêu cầu không hợp lệ.' }, 403);
+    const statement = await readJsonBody(request, 1_500_000);
+    try { return json(await importStatement(env.DB, statement)); }
+    catch (err) { return json({ error: err instanceof Error ? err.message : 'Lỗi nhập sao kê.' }, 400); }
+  }
+
+  if (path.startsWith('/api/data/')) {
+    if (method === 'GET' && path === '/api/data/domains') return json(await readLock(env.DB));
+    if (method !== 'POST' || !isSameOriginMutation(request, url.origin)) return json({ error: 'Yêu cầu không hợp lệ.' }, 403);
+    const action = path.slice('/api/data/'.length);
+    const body = await readJsonBody(request, 2_500_000);
+    if (action === 'apply' || action === 'domains') {
+      const limit = await consumeActionRateLimit(env.DB, `maintenance:${getClientIp(request)}`, 8, 300);
+      if (!limit.allowed) return json({ error: 'Vui lòng thử lại sau ít phút.' }, 429);
+      if (!(await verifyAdminPasswordInput(String(body.password || ''), adminSecrets))) {
+        return json({ error: 'Mật khẩu quản trị không chính xác.' }, 403);
+      }
+    }
+    try {
+      return json(await manageData(env, url.hostname, action, body));
+    } catch (err) {
+      return json({ error: err instanceof Error ? err.message : 'Thao tác thất bại.' }, 400);
+    }
+  }
+
   if (path === '/api/auth/passkeys' || path.startsWith('/api/auth/passkeys/')) {
     if (!isSameOriginMutation(request, url.origin)) {
       return json({ error: 'Yêu cầu chéo nguồn bị từ chối' }, 403);
@@ -2057,6 +2108,7 @@ async function handleVisionVerifyReceipt(params: {
     return json(result, status);
   }
   if (path === '/api/debts' || path.startsWith('/api/debts/')) {
+    if (!enabled(await readPreferences(env.DB), 'debts')) return json({ error: 'Sổ vay nợ đang tắt.' }, 403);
     const [status, result] = await debtRequest(env.DB, {
       method, path, query: url.search,
       body: ['POST', 'PUT', 'PATCH'].includes(method) ? await readJsonBody(request, 65536) : {},
@@ -2082,7 +2134,7 @@ async function handleVisionVerifyReceipt(params: {
       webhook_status: url.searchParams.get('webhook_status') || undefined,
       date_from: url.searchParams.get('date_from') || undefined,
       date_to: url.searchParams.get('date_to') || undefined,
-      tag_id: Number(url.searchParams.get('tag_id')) || undefined,
+      ...transactionTagFilter(url.searchParams),
       report_visibility: url.searchParams.get('report_visibility') || undefined,
     });
     return json({ ...result, total_pages: Math.max(1, Math.ceil(result.total / result.limit)) });
@@ -2097,7 +2149,7 @@ async function handleVisionVerifyReceipt(params: {
       webhook_status: url.searchParams.get('webhook_status') || undefined,
       date_from: url.searchParams.get('date_from') || undefined,
       date_to: url.searchParams.get('date_to') || undefined,
-      tag_id: Number(url.searchParams.get('tag_id')) || undefined,
+      ...transactionTagFilter(url.searchParams),
       report_visibility: url.searchParams.get('report_visibility') || undefined,
     });
     return new Response(csv, {
@@ -2143,7 +2195,7 @@ async function handleVisionVerifyReceipt(params: {
     if (method === 'GET' && !action) {
       const detail = await getTransactionDetail(env.DB, txId);
       if (!detail) return json({ error: 'Không tìm thấy giao dịch' }, 404);
-      detail.linked_debt = await linkedDebt(env.DB, txId);
+      if (enabled(await readPreferences(env.DB), 'debts')) detail.linked_debt = await linkedDebt(env.DB, txId);
       return json({ data: detail });
     }
     if ((method === 'PATCH' || method === 'PUT') && !action) {
@@ -3727,6 +3779,13 @@ const worker = {
   async fetch(request: Request, env: Env, ctx?: ExecutionContext): Promise<Response> {
     const url = new URL(request.url);
     const waitUntil = ctx ? (p: Promise<unknown>) => ctx.waitUntil(p) : undefined;
+    if (env.DB) {
+      try {
+        if (!(await allowRequest(env.DB, url.hostname))) return json({ error: 'Tên miền chưa được phép.' }, 403);
+      } catch {
+        return json({ error: 'Chưa đọc được cấu hình tên miền.' }, 503);
+      }
+    }
     if (url.pathname === '/openapi.json') {
       const reqMethod = request.method.toUpperCase();
       const openApiCorsHeaders = {
@@ -3883,6 +3942,7 @@ const worker = {
 
   async scheduled(_controller: ScheduledController, env: Env, ctx: ExecutionContext): Promise<void> {
     const allowLocal = env.ALLOW_LOCAL_WEBHOOKS === 'true';
+    await ensureSchema(env.DB);
     const work = Promise.all([
       retryDueDeliveries(env.DB, allowLocal, async (txId) => {
         const row = await env.DB

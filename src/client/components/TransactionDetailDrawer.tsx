@@ -19,6 +19,7 @@ interface TransactionDetailDrawerProps {
   onClose: () => void;
   onChanged: () => void;
   onNavigate?: (tab: string) => void;
+  voiceAllowed?: boolean;
   onPrintTransaction?: (tx: TransactionRecord) => void;
 }
 
@@ -80,6 +81,7 @@ export function TransactionDetailDrawer({
   onClose,
   onChanged,
   onNavigate,
+  voiceAllowed = true,
   onPrintTransaction,
 }: TransactionDetailDrawerProps) {
   const dialogRef = useRef<HTMLDialogElement>(null);
@@ -943,7 +945,7 @@ export function TransactionDetailDrawer({
               )}
               {tx && (
                 <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-                  <button
+                  {voiceAllowed && <button
                     type="button"
                     className="btn btn-sm"
                     onClick={() => {
@@ -966,7 +968,7 @@ export function TransactionDetailDrawer({
                   >
                     <Volume2 size={14} aria-hidden="true" />
                     <span>Đọc số tiền</span>
-                  </button>
+                  </button>}
                   {onPrintTransaction && (
                     <button
                       type="button"

@@ -40,7 +40,7 @@ pub fn get_router() -> Router<()> {
 use crate::env::AppEnv;
 use crate::middleware::{apply_security_headers, error_json, json_response};
 use crate::routes::{
-    ai_vision_catalog, ledger_shared, health_auth, ingest, ledger_admin, mcp, oauth, open_api, public_checkout,
+    ai_vision_catalog, data_management, ledger_shared, health_auth, ingest, ledger_admin, mcp, oauth, open_api, public_checkout,
     qr_public, realtime_security_push, sepay_pull, staff, universal_parser,
 };
 
@@ -192,6 +192,10 @@ pub fn build_router_inner() -> Router {
         )
         .route("/api/debts/{id}/payments", post(ledger_shared::handle))
         .route("/api/debts/{id}/payments/{payment}", delete(ledger_shared::handle))
+        .route("/api/preferences", get(data_management::handle).put(data_management::handle))
+        .route("/api/data/domains", get(data_management::handle).post(data_management::handle))
+        .route("/api/data/{action}", post(data_management::handle))
+        .route("/api/transactions/import", post(data_management::handle))
         .route("/api/transactions", get(ledger_admin::get_transactions).post(ledger_shared::handle))
         .route("/api/known-accounts", get(ledger_shared::handle))
         .route(

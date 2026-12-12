@@ -1,6 +1,13 @@
 import type { RealtimeHub } from './realtime';
 
 export interface Env {
+  BACKUP_R2?: R2Bucket;
+  BACKUP_S3_ENDPOINT?: string;
+  BACKUP_S3_BUCKET?: string;
+  BACKUP_S3_PREFIX?: string;
+  BACKUP_S3_REGION?: string;
+  BACKUP_S3_ACCESS_KEY_ID?: string;
+  BACKUP_S3_SECRET_ACCESS_KEY?: string;
   DB: D1Database;
   ASSETS?: Fetcher;
   AI?: Ai;

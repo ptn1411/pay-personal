@@ -32,17 +32,7 @@
     "directory": "./dist/client",
     "binding": "ASSETS",
     "not_found_handling": "single-page-application",
-    "run_worker_first": [
-      "/api/*",
-      "/userapi/*",
-      "/mcp",
-      "/mcp/*",
-      "/.well-known/*",
-      "/oauth/*",
-      "/openapi.json",
-      "/img",
-      "/qr.png"
-    ]
+    "run_worker_first": true
   },
   "d1_databases": [
     {
@@ -92,23 +82,19 @@
         "directory": "./dist/client",
         "binding": "ASSETS",
         "not_found_handling": "single-page-application",
-        "run_worker_first": [
-          "/api/*",
-          "/userapi/*",
-          "/mcp",
-          "/mcp/*",
-          "/.well-known/*",
-          "/oauth/*",
-          "/openapi.json",
-          "/img",
-          "/qr.png"
-        ]
+        "run_worker_first": true
       },
       "d1_databases": [
         {
           "binding": "DB",
-          "database_name": "pay-personal-db",
+          "database_name": "pay-personal-rust-staging-db",
           "migrations_dir": "./migrations"
+        }
+      ],
+      "r2_buckets": [
+        {
+          "binding": "BACKUP_R2",
+          "bucket_name": "pay-personal-rust-staging-backups"
         }
       ],
       "triggers": {

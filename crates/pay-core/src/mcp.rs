@@ -919,6 +919,8 @@ pub async fn execute_mcp_tool(
                     webhook_status: arg_str(args, "webhook_status").map(ToString::to_string),
                     date_from: arg_str(args, "date_from").map(ToString::to_string),
                     tag_id: arg_i64(args, "tag_id"),
+                    tag_ids: Vec::new(),
+                    all_tags: false,
                     report_visibility: arg_str(args, "report_visibility").map(ToString::to_string),
                     date_to: arg_str(args, "date_to").map(ToString::to_string),
                 };

@@ -66,7 +66,7 @@ export function VoiceAnnouncerView({
   realtimeStatus: RealtimeStatus;
   lastRealtimeTx: TransactionRecord | null;
   googleTtsConfigured?: boolean;
-  onPrintTransaction: (tx: TransactionRecord) => void;
+  onPrintTransaction?: (tx: TransactionRecord) => void;
   onOpenSettings?: (section?: SettingsSection) => void;
 }) {
   const [prefs, setPrefs] = useState<VoicePrefs>(() => loadVoicePrefs());
@@ -734,10 +734,10 @@ export function VoiceAnnouncerView({
                           <Volume2 size={13} aria-hidden="true" />
                           <span>Đọc lại</span>
                         </button>
-                        <button type="button" className="btn btn-sm" onClick={() => onPrintTransaction(tx)}>
+                        {onPrintTransaction && <button type="button" className="btn btn-sm" onClick={() => onPrintTransaction(tx)}>
                           <Printer size={13} aria-hidden="true" />
                           <span>In</span>
-                        </button>
+                        </button>}
                       </div>
                     </div>
                   </div>

@@ -1647,6 +1647,8 @@ export async function saveUniversalParserConfig(
 
 export interface TransactionQueryFilters {
   tag_id?: number;
+  tag_ids?: number[];
+  tag_mode?: 'all' | 'any';
   report_visibility?: string;
   page?: number;
   limit?: number;
@@ -1739,7 +1741,14 @@ export function buildTransactionWhere(
     }
   }
 
-  if (filters.tag_id && Number.isSafeInteger(filters.tag_id) && filters.tag_id > 0) {
+  if (filters.tag_ids?.length) {
+    const ids = [...new Set(filters.tag_ids)];
+    const all = filters.tag_mode === 'all';
+    clauses.push(`id IN (SELECT transaction_id FROM transaction_tag_links
+      WHERE tag_id IN (${ids.map(() => '?').join(',')})${all ? ' GROUP BY transaction_id HAVING COUNT(*) = ?' : ''})`);
+    params.push(...ids);
+    if (all) params.push(ids.length);
+  } else if (filters.tag_id && Number.isSafeInteger(filters.tag_id) && filters.tag_id > 0) {
     clauses.push('id IN (SELECT transaction_id FROM transaction_tag_links WHERE tag_id = ?)');
     params.push(filters.tag_id);
   }
@@ -2051,11 +2060,6 @@ export async function updateTransaction(
 export async function exportTransactionsCsv(db: D1Database, filters: TransactionQueryFilters): Promise<string> {
   await ensureSchema(db);
   const { whereSql, params } = buildTransactionWhere(filters, ftsAvailableDbs.has(db as unknown as object));
-  const { results } = await db
-    .prepare(`SELECT ${TX_SUMMARY_COLUMNS}, ${TAGS} FROM transactions ${whereSql} ORDER BY transaction_date DESC, id DESC LIMIT 5000`)
-    .bind(...params)
-    .all<Record<string, unknown>>();
-
   const escapeCsv = (val: unknown) => {
     if (val === null || val === undefined) return '';
     if (typeof val === 'number' && Number.isFinite(val)) return String(val);
@@ -2086,28 +2090,40 @@ export async function exportTransactionsCsv(db: D1Database, filters: Transaction
   ];
 
   const lines = [headers.join(',')];
-  for (const r of results) {
-    const tx = mapTransactionRow(r);
-    lines.push(
-      [
-        tx.id,
-        tx.transaction_date,
-        tx.bank_code,
-        tx.account_number || '',
-        tx.transaction_type,
-        tx.amount,
-        tx.order_id || '',
-        tx.reference_code || '',
-        tx.sender_name || '',
-        tx.description || '',
-        tx.source,
-        tx.webhook_status,
-        tx.tags?.map(t => t.name).join(' | ') || '',
-        tx.exclude_from_report ? 'Có' : 'Không',
-      ]
-        .map(escapeCsv)
-        .join(','),
-    );
+  // Seek by date and id so a new payment cannot shift already exported pages.
+  let cursor: { date: string; id: number } | undefined;
+  const size = 1000;
+  while (true) {
+    const seek: string = cursor ? `${whereSql ? 'AND' : 'WHERE'} (transaction_date, id) < (?, ?)` : '';
+    const page: D1Result<Record<string, unknown>> = await db.prepare(
+      `SELECT ${TX_SUMMARY_COLUMNS}, ${TAGS} FROM transactions ${whereSql} ${seek} ORDER BY transaction_date DESC, id DESC LIMIT ?`
+    ).bind(...params, ...(cursor ? [cursor.date, cursor.id] : []), size).all<Record<string, unknown>>();
+    for (const r of page.results) {
+      const tx = mapTransactionRow(r);
+      lines.push(
+        [
+          tx.id,
+          tx.transaction_date,
+          tx.bank_code,
+          tx.account_number || '',
+          tx.transaction_type,
+          tx.amount,
+          tx.order_id || '',
+          tx.reference_code || '',
+          tx.sender_name || '',
+          tx.description || '',
+          tx.source,
+          tx.webhook_status,
+          tx.tags?.map(t => t.name).join(' | ') || '',
+          tx.exclude_from_report ? 'Có' : 'Không',
+        ]
+          .map(escapeCsv)
+          .join(','),
+      );
+    }
+    if (page.results.length < size) break;
+    const last = page.results[page.results.length - 1];
+    cursor = { date: String(last.transaction_date), id: Number(last.id) };
   }
   return `\uFEFF${lines.join('\r\n')}`;
 }
@@ -3047,7 +3063,7 @@ export async function listStaffCreditTransactions(
   await ensureSchema(db);
   const capped = Math.min(100, Math.max(1, limit));
   const normalizedBanks = allowedBanks.map((b) => b.trim().toUpperCase()).filter(Boolean);
-  let sql = `SELECT ${TX_SUMMARY_COLUMNS} FROM transactions WHERE transaction_type = 'credit'`;
+  let sql = `SELECT ${TX_SUMMARY_COLUMNS} FROM transactions WHERE transaction_type = 'credit' AND source != 'import'`;
   const bindings: unknown[] = [];
 
   if (normalizedBanks.length > 0) {

@@ -75,7 +75,7 @@ export function setOnUnauthorized(cb: (() => void) | null) {
   onUnauthorizedCallback = cb;
 }
 
-async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
+export async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetchWithRetry(path, {
     credentials: 'same-origin',
     ...init,
@@ -152,6 +152,7 @@ export const api = {
   authMe: () =>
     requestJson<{
       authenticated: boolean;
+      preferences?: import('../shared/preferences').Preferences;
       access_email?: string | null;
       auth_method?: AdminAuthMethod | null;
       user_email?: string | null;

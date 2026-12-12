@@ -7,7 +7,7 @@ import type {
 } from '../shared/types';
 import { formatVND } from '../shared/vietqr';
 import { hmacSha256Hex } from './crypto';
-import { getWebhookById, invalidateDashboardCache, listWebhooks, mapDeliveryRow } from './db';
+import { ensureSchema, getWebhookById, invalidateDashboardCache, listWebhooks, mapDeliveryRow } from './db';
 
 const RETRY_DELAYS_SECONDS = [0, 5, 15, 45, 120, 300, 480, 780] as const;
 const MAX_ATTEMPTS = 8;
@@ -642,6 +642,7 @@ export async function retryDueDeliveries(
   allowLocal = false,
   onTransactionUpdated?: (txId: number) => Promise<void>,
 ): Promise<number> {
+  await ensureSchema(db);
   const nowIso = new Date().toISOString();
   const { results } = await db
     .prepare(

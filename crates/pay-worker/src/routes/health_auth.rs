@@ -80,6 +80,14 @@ pub async fn get_auth_me(
     };
 
     let google_client_id = resolve_google_client_id(&settings, &env_cfg);
+    let preferences = if auth.authenticated {
+        match super::data_management::preferences(&state).await {
+            Some(prefs) => Some(prefs),
+            None => return error_json(StatusCode::INTERNAL_SERVER_ERROR, "Không đọc được cấu hình giao diện."),
+        }
+    } else {
+        None
+    };
     let generated_pw = if !auth.authenticated
         && secrets.admin_password_generated
         && !secrets.admin_password_claimed
@@ -92,6 +100,7 @@ pub async fn get_auth_me(
     json_response(
         &serde_json::json!({
             "authenticated": auth.authenticated,
+            "preferences": preferences,
             "access_email": auth.access_email,
             "auth_method": auth.auth_method,
             "user_email": auth.access_email,

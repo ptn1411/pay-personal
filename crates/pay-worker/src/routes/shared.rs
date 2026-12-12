@@ -9,6 +9,15 @@ pub(super) async fn invoke(
     binding: &str,
     input: &Value,
 ) -> Option<(StatusCode, Value)> {
+    invoke_json(env, binding, input).await
+}
+
+// RawValue preserves the field order used to hash a backup on the JS side.
+pub(super) async fn invoke_json<T: serde::de::DeserializeOwned>(
+    env: &worker::Env,
+    binding: &str,
+    input: &Value,
+) -> Option<(StatusCode, T)> {
     let callback = Reflect::get(env.as_ref(), &binding.into())
         .ok()?
         .dyn_into::<Function>()
@@ -19,6 +28,6 @@ pub(super) async fn invoke(
         .dyn_into::<Promise>()
         .ok()?;
     let output = JsFuture::from(promise).await.ok()?.as_string()?;
-    let (code, data): (u16, Value) = serde_json::from_str(&output).ok()?;
+    let (code, data): (u16, T) = serde_json::from_str(&output).ok()?;
     Some((StatusCode::from_u16(code).ok()?, data))
 }

@@ -43,13 +43,15 @@ function NewTag({ onCreate }: { onCreate: (tag: TransactionTagRecord) => Promise
 type TagsProps = {
   refresh: number;
   filter: string;
+  mode: string;
+  onMode: (mode: string) => void;
   visibility: string;
   onFilter: (tag: string, visibility: string) => void;
   selected: number[];
   onChanged: () => void;
 };
 
-export function TagFilters({ refresh, filter, visibility, onFilter, selected, onChanged }: TagsProps) {
+export function TagFilters({ refresh, filter, mode, onMode, visibility, onFilter, selected, onChanged }: TagsProps) {
   const [tags, setTags] = useState<TransactionTagRecord[]>([]);
   const [bulk, setBulk] = useState('');
   const [busy, setBusy] = useState(false);
@@ -60,6 +62,7 @@ export function TagFilters({ refresh, filter, visibility, onFilter, selected, on
     api.listTransactionTags().then(r => { if (active) setTags(r.data); }).catch(() => notify('Không tải được thẻ', 'error'));
     return () => { active = false; };
   }, [refresh, revision, notify]);
+  const active = filter ? filter.split(',') : [];
   const tag = tags.find(t => String(t.id) === filter);
   async function change(action: 'add' | 'remove' | 'delete') {
     setBusy(true);
@@ -81,9 +84,17 @@ export function TagFilters({ refresh, filter, visibility, onFilter, selected, on
   const options = tags.map(t => <option key={t.id} value={t.id}>{t.name} ({t.count})</option>);
   return <div style={{ ...row, padding: '10px 18px', borderBottom: '1px solid var(--border-subtle)' }}>
     <Tag size={16} aria-hidden />
-    <select className="select" style={{ width: 'auto', maxWidth: '100%' }} aria-label="Lọc theo thẻ" value={filter} onChange={e => onFilter(e.target.value, visibility)}>
-      <option value="">Tất cả thẻ</option>{options}
+    <select className="select" style={{ width: 'auto', maxWidth: '100%' }} aria-label="Lọc theo thẻ" value="" onChange={e => onFilter(e.target.value ? [...new Set([...active, e.target.value])].join(',') : '', visibility)}>
+      <option value="">{active.length ? 'Thêm thẻ lọc' : 'Tất cả thẻ'}</option>{options}
     </select>
+    {active.map(id => <button type="button" className="btn btn-sm" key={id}
+      onClick={() => onFilter(active.filter(item => item !== id).join(','), visibility)}>
+      {tags.find(t => String(t.id) === id)?.name || id} ×
+    </button>)}
+    {active.length > 1 && <select className="select" style={{ width: 'auto' }} aria-label="Cách kết hợp thẻ" value={mode} onChange={e => onMode(e.target.value)}>
+      <option value="any">Có ít nhất một thẻ</option>
+      <option value="all">Có đủ các thẻ</option>
+    </select>}
     {tag && <button type="button" className="btn btn-sm btn-danger" disabled={busy} onClick={() => void change('delete')}>Xóa thẻ</button>}
     <select className="select" style={{ width: 'auto' }} aria-label="Hiển thị trong báo cáo" value={visibility} onChange={e => onFilter(filter, e.target.value)}>
       <option value="">Tất cả giao dịch</option>

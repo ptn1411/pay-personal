@@ -149,13 +149,36 @@ pub struct TxListQuery {
     to: Option<String>,
     date_from: Option<String>,
     date_to: Option<String>,
-    tag_id: Option<i64>,
+    tag_id: Option<String>,
+    tag_ids: Option<String>,
+    tag_mode: Option<String>,
     report_visibility: Option<String>,
 }
 
 impl TxListQuery {
-    fn into_filters(self) -> TransactionQueryFilters {
-        TransactionQueryFilters {
+    fn into_filters(self) -> Result<TransactionQueryFilters, &'static str> {
+        const INVALID: &str = "Bộ lọc thẻ không hợp lệ. Chọn tối đa 50 thẻ.";
+        let input = self.tag_ids.or(self.tag_id).unwrap_or_default();
+        let mut tag_ids = Vec::new();
+        let mut all_tags = false;
+        if !input.is_empty() {
+            all_tags = match self.tag_mode.as_deref().unwrap_or("any") {
+                "all" => true,
+                "any" => false,
+                _ => return Err(INVALID),
+            };
+            for raw in input.split(',') {
+                if tag_ids.len() >= 50 || raw.starts_with('0') || !raw.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err(INVALID);
+                }
+                let id = raw.parse::<i64>().map_err(|_| INVALID)?;
+                if id > 9_007_199_254_740_991 {
+                    return Err(INVALID);
+                }
+                tag_ids.push(id);
+            }
+        }
+        Ok(TransactionQueryFilters {
             page: self.page,
             limit: self.limit,
             search: self.search,
@@ -165,9 +188,11 @@ impl TxListQuery {
             webhook_status: self.webhook_status,
             date_from: self.from.or(self.date_from),
             date_to: self.to.or(self.date_to),
-            tag_id: self.tag_id,
+            tag_id: None,
+            tag_ids,
+            all_tags,
             report_visibility: self.report_visibility,
-        }
+        })
     }
 }
 
@@ -183,7 +208,10 @@ pub async fn get_transactions(
         Ok(c) => c,
         Err(r) => return r,
     };
-    let filters = q.into_filters();
+    let filters = match q.into_filters() {
+        Ok(filters) => filters,
+        Err(msg) => return error_json(StatusCode::BAD_REQUEST, msg),
+    };
     match list_transactions(&ctx.db, &filters, &now_iso()).await {
         Ok(res) => {
             let total_pages = if res.limit > 0 {
@@ -219,7 +247,10 @@ pub async fn get_transactions_export_csv(
         Ok(c) => c,
         Err(r) => return r,
     };
-    let filters = q.into_filters();
+    let filters = match q.into_filters() {
+        Ok(filters) => filters,
+        Err(msg) => return error_json(StatusCode::BAD_REQUEST, msg),
+    };
     match export_transactions_csv(&ctx.db, &filters, &now_iso()).await {
         Ok(csv) => {
             let mut resp = Response::builder()

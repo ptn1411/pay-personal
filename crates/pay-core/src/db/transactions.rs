@@ -59,6 +59,8 @@ pub fn map_transaction_row(row: &DbRow) -> TransactionRecord {
 #[derive(Debug, Clone, Default)]
 pub struct TransactionQueryFilters {
     pub tag_id: Option<i64>,
+    pub tag_ids: Vec<i64>,
+    pub all_tags: bool,
     pub report_visibility: Option<String>,
     pub page: Option<i64>,
     pub limit: Option<i64>,
@@ -161,7 +163,18 @@ pub fn build_transaction_where(
             params.push(DbValue::Text(clean.to_uppercase()));
         }
     }
-    if let Some(id) = filters.tag_id.filter(|i| *i > 0) {
+    if !filters.tag_ids.is_empty() {
+        let mut ids = filters.tag_ids.clone();
+        ids.sort_unstable();
+        ids.dedup();
+        params.push(DbValue::Text(serde_json::json!(ids).to_string()));
+        if filters.all_tags {
+            clauses.push("id IN (SELECT transaction_id FROM transaction_tag_links WHERE tag_id IN (SELECT value FROM json_each(?)) GROUP BY transaction_id HAVING COUNT(*) = ?)");
+            params.push(DbValue::Integer(ids.len() as i64));
+        } else {
+            clauses.push("id IN (SELECT transaction_id FROM transaction_tag_links WHERE tag_id IN (SELECT value FROM json_each(?)))");
+        }
+    } else if let Some(id) = filters.tag_id.filter(|i| *i > 0) {
         clauses.push("id IN (SELECT transaction_id FROM transaction_tag_links WHERE tag_id = ?)");
         params.push(DbValue::Integer(id));
     }
@@ -937,41 +950,52 @@ pub async fn export_transactions_csv(
         .map(|f| f.fts_available.load(Ordering::Relaxed))
         .unwrap_or(fts_from_schema);
     let (where_sql, params) = build_transaction_where(filters, use_fts);
-    let rows = db
-        .query_all(
-            &format!(
-                "SELECT {TX_SUMMARY_COLUMNS}, {TAGS} FROM transactions {where_sql} ORDER BY transaction_date DESC, id DESC LIMIT 5000"
-            ),
-            &params,
-        )
-        .await?;
-
     let mut lines = vec![
         "ID,Thời gian,Ngân hàng,Số tài khoản,Loại,Số tiền (VND),Mã đơn,Mã tham chiếu,Người gửi,Nội dung,Nguồn,Trạng thái Webhook,Thẻ,Ẩn khỏi báo cáo".to_string(),
     ];
-    for r in &rows {
-        let tx = map_transaction_row(r);
-        let tx_type_str = match tx.transaction_type {
-            TransactionDirection::Debit => "debit",
-            TransactionDirection::Credit => "credit",
-        };
-        let row_cells = [
-            tx.id.to_string(),
-            escape_csv_cell(&tx.transaction_date),
-            escape_csv_cell(&tx.bank_code),
-            escape_csv_cell(tx.account_number.as_deref().unwrap_or("")),
-            escape_csv_cell(tx_type_str),
-            tx.amount.to_string(),
-            escape_csv_cell(tx.order_id.as_deref().unwrap_or("")),
-            escape_csv_cell(tx.reference_code.as_deref().unwrap_or("")),
-            escape_csv_cell(tx.sender_name.as_deref().unwrap_or("")),
-            escape_csv_cell(tx.description.as_deref().unwrap_or("")),
-            escape_csv_cell(&tx.source),
-            escape_csv_cell(&tx.webhook_status),
-            escape_csv_cell(&tx.tags.unwrap_or_default().iter().map(|t| t.name.as_str()).collect::<Vec<_>>().join(" | ")),
-            if tx.exclude_from_report { "Có" } else { "Không" }.to_string(),
-        ];
-        lines.push(row_cells.join(","));
+    // Seek by date and id so a concurrent credit cannot shift exported pages.
+    let mut cursor: Option<(String, i64)> = None;
+    loop {
+        let mut bindings = params.clone();
+        let mut clause = where_sql.clone();
+        if let Some((date, id)) = cursor.take() {
+            clause.push_str(if where_sql.is_empty() { " WHERE " } else { " AND " });
+            clause.push_str("(transaction_date, id) < (?, ?)");
+            bindings.extend([DbValue::Text(date), DbValue::Integer(id)]);
+        }
+        let rows = db.query_all(
+            &format!("SELECT {TX_SUMMARY_COLUMNS}, {TAGS} FROM transactions {clause} ORDER BY transaction_date DESC, id DESC LIMIT 1000"),
+            &bindings,
+        ).await?;
+        for r in &rows {
+            let tx = map_transaction_row(r);
+            let tx_type_str = match tx.transaction_type {
+                TransactionDirection::Debit => "debit",
+                TransactionDirection::Credit => "credit",
+            };
+            let row_cells = [
+                tx.id.to_string(),
+                escape_csv_cell(&tx.transaction_date),
+                escape_csv_cell(&tx.bank_code),
+                escape_csv_cell(tx.account_number.as_deref().unwrap_or("")),
+                escape_csv_cell(tx_type_str),
+                tx.amount.to_string(),
+                escape_csv_cell(tx.order_id.as_deref().unwrap_or("")),
+                escape_csv_cell(tx.reference_code.as_deref().unwrap_or("")),
+                escape_csv_cell(tx.sender_name.as_deref().unwrap_or("")),
+                escape_csv_cell(tx.description.as_deref().unwrap_or("")),
+                escape_csv_cell(&tx.source),
+                escape_csv_cell(&tx.webhook_status),
+                escape_csv_cell(&tx.tags.unwrap_or_default().iter().map(|t| t.name.as_str()).collect::<Vec<_>>().join(" | ")),
+                if tx.exclude_from_report { "Có" } else { "Không" }.to_string(),
+            ];
+            lines.push(row_cells.join(","));
+        }
+        if rows.len() < 1000 {
+            break;
+        }
+        let last = &rows[rows.len() - 1];
+        cursor = Some((row_str_or_empty(last, "transaction_date"), row_i64(last, "id")));
     }
     Ok(format!("\u{FEFF}{}", lines.join("\r\n")))
 }
@@ -1454,7 +1478,7 @@ pub async fn list_staff_credit_transactions(
         .filter(|b| !b.is_empty())
         .collect();
 
-    let mut sql = format!("SELECT {TX_SUMMARY_COLUMNS} FROM transactions WHERE transaction_type = 'credit'");
+    let mut sql = format!("SELECT {TX_SUMMARY_COLUMNS} FROM transactions WHERE transaction_type = 'credit' AND source != 'import'");
     let mut params: Vec<DbValue> = Vec::new();
     if !normalized_banks.is_empty() {
         let placeholders = normalized_banks

@@ -1,3 +1,5 @@
+import { PreferencesContext, PreferencesPanel } from '../components/PreferencesPanel';
+import { enabled } from '../../shared/preferences';
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   ExternalLink,
@@ -87,6 +89,7 @@ export function StatusBadge({
 }
 
 export function transactionSourceLabel(source: string, detailed = false) {
+  if (source === 'import') return 'Sao kê';
   if (source === 'manual') return 'Ghi tay';
   if (source === 'debt') return 'Sổ vay nợ';
   if (source === 'email') return detailed ? 'Email ngân hàng' : 'Email';
@@ -181,6 +184,10 @@ export function DashboardView({
       return false;
     }
   });
+  const { prefs } = React.useContext(PreferencesContext);
+  const [editing, setEditing] = useState(false);
+  const layout = prefs.dashboard_layout;
+  const showGuide = !layout.hidden.includes('guide');
   const [showGuideWhenConfigured, setShowGuideWhenConfigured] = useState(false);
   const { notify } = useToast();
 
@@ -190,7 +197,7 @@ export function DashboardView({
       const [dashRes, accRes, setRes] = await Promise.all([
         api.dashboard(),
         api.listBankAccounts().catch(() => ({ data: [] as BankAccountRecord[] })),
-        api.getSettings().catch(() => ({ data: null as unknown as AppSettings })),
+        showGuide ? api.getSettings().catch(() => ({ data: null as unknown as AppSettings })) : { data: null },
       ]);
       setData(dashRes.data);
       setAccounts(Array.isArray(accRes?.data) ? accRes.data : []);
@@ -200,7 +207,7 @@ export function DashboardView({
     } finally {
       setLoading(false);
     }
-  }, [notify]);
+  }, [notify, showGuide]);
 
   useEffect(() => {
     void load();
@@ -270,100 +277,8 @@ export function DashboardView({
   const completedSteps = [step1Done, step2Done, step3Done].filter(Boolean).length;
   const isGuideVisible = !loading && (accounts.length === 0 ? !hideGuide : showGuideWhenConfigured);
 
-  return (
-    <div>
-      <header className="page-header">
-        <div>
-          <h1>Tổng quan dòng tiền</h1>
-          <p>
-            Theo dõi nhanh các khoản tiền vào, tiền ra trong ngày và trạng thái báo đơn tự động của bạn.
-          </p>
-        </div>
-        <div className="header-actions">
-          {!loading && !isGuideVisible && (
-            <button
-              type="button"
-              className="btn btn-ghost btn-sm"
-              onClick={() => {
-                if (accounts.length > 0) setShowGuideWhenConfigured(true);
-                else toggleGuideVisibility(false);
-              }}
-            >
-              <HelpCircle size={14} aria-hidden="true" />
-              <span>Hướng dẫn 3 bước</span>
-            </button>
-          )}
-          {!loading && accounts.length === 0 && (
-            <button type="button" className="btn btn-primary" onClick={() => onNavigate('settings')}>
-              <Landmark size={15} aria-hidden="true" />
-              <span>Cài đặt tài khoản</span>
-            </button>
-          )}
-          <button type="button" className="btn" onClick={() => onNavigate('orders')}>
-            <Link2 size={15} aria-hidden="true" />
-            <span>Tạo Link thu tiền</span>
-          </button>
-          <button type="button" className="btn" onClick={() => onNavigate('billing')}>
-            <Printer size={15} aria-hidden="true" />
-            <span>In hoá đơn</span>
-          </button>
-          <button
-            type="button"
-            className={`btn${accounts.length > 0 ? ' btn-primary' : ''}`}
-            onClick={() => onNavigate('qrdisplay')}
-          >
-            <Monitor size={15} aria-hidden="true" />
-            <span>QR tại quầy</span>
-          </button>
-        </div>
-      </header>
-
-      {/* Gmail Auto-Forward Confirmation Banner */}
-      {data?.pending_confirmations.map((ev) => {
-        let meta: { confirmationCode?: string; confirmationLink?: string; requestedBy?: string } = {};
-        try {
-          meta = JSON.parse(ev.payload_json || '{}');
-        } catch {
-          // ignore malformed payload
-        }
-        return (
-          <div key={ev.id} className="notice notice-warning">
-            <div style={{ display: 'flex', gap: 11, alignItems: 'flex-start' }}>
-              <MailCheck size={20} style={{ flexShrink: 0, marginTop: 2 }} aria-hidden="true" />
-              <div>
-                <div style={{ fontWeight: 700, fontSize: '14px' }}>
-                  Cần xác nhận chuyển tiếp Gmail tự động
-                  {meta.requestedBy ? ` từ ${meta.requestedBy}` : ''}
-                </div>
-                <div style={{ fontSize: '13px', marginTop: 5, display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-                  {meta.confirmationCode && (
-                    <>
-                      <span>Mã xác nhận Gmail:</span>
-                      <CopyChip value={meta.confirmationCode} label="mã xác nhận Gmail" />
-                    </>
-                  )}
-                  {isTrustedGoogleConfirmUrl(meta.confirmationLink) && (
-                    <a
-                      href={meta.confirmationLink}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      style={{ fontWeight: 600, display: 'inline-flex', alignItems: 'center', gap: 4 }}
-                    >
-                      <span>Bấm mở link xác nhận Google</span>
-                      <ExternalLink size={13} aria-hidden="true" />
-                    </a>
-                  )}
-                </div>
-              </div>
-            </div>
-            <button type="button" className="btn btn-sm" onClick={() => void handleDismissConfirm(ev.id)}>
-              <Check size={14} aria-hidden="true" />
-              <span>Đã xác nhận xong</span>
-            </button>
-          </div>
-        );
-      })}
-
+  const panels = {
+    guide: () => (<>
       {/* Guided 3-Step Getting Started Checklist (auto-collapsed once a bank account is configured) */}
       {isGuideVisible && (
         <section className="panel" style={{ marginBottom: 18 }} aria-label="Các bước thiết lập nhanh">
@@ -457,7 +372,8 @@ export function DashboardView({
           </div>
         </section>
       )}
-
+    </>),
+    metrics: () => (<>
       {/* 4-Cell Tabular Metric Strip */}
       <section className="metric-strip" aria-label="Tổng hợp thu chi hôm nay">
         <div className="metric-cell">
@@ -532,7 +448,8 @@ export function DashboardView({
           </div>
         </div>
       </section>
-
+    </>),
+    accounts: () => (<>
       {/* Per-Account Balance & Cashflow Summary (SePay style) */}
       {(data?.account_summaries?.length || 0) > 0 && (
         <section style={{ marginBottom: 20 }} aria-label="Số dư theo tài khoản ngân hàng">
@@ -582,7 +499,8 @@ export function DashboardView({
           </div>
         </section>
       )}
-
+    </>),
+    cashflow: () => (<>
       {/* 7-Day Cashflow SVG Mini-Chart */}
       <section className="panel" style={{ marginBottom: 20 }}>
         <div className="panel-header">
@@ -741,7 +659,8 @@ export function DashboardView({
           )}
         </div>
       </section>
-
+    </>),
+    recent: () => (<>
       {/* Recent Transactions (Desktop Table + Mobile Activity List) */}
       <section className="panel">
         <div className="panel-header">
@@ -902,6 +821,109 @@ export function DashboardView({
           </>
         )}
       </section>
+    </>),
+  };
+
+  return (
+    <div>
+      <header className="page-header">
+        <div>
+          <h1>Tổng quan dòng tiền</h1>
+          <p>
+            Theo dõi nhanh các khoản tiền vào, tiền ra trong ngày và trạng thái báo đơn tự động của bạn.
+          </p>
+        </div>
+        <div className="header-actions">
+          <button className="btn" type="button" aria-expanded={editing} onClick={() => setEditing(v => !v)}>Tùy chỉnh</button>
+          {showGuide && !loading && !isGuideVisible && (
+            <button
+              type="button"
+              className="btn btn-ghost btn-sm"
+              onClick={() => {
+                if (accounts.length > 0) setShowGuideWhenConfigured(true);
+                else toggleGuideVisibility(false);
+              }}
+            >
+              <HelpCircle size={14} aria-hidden="true" />
+              <span>Hướng dẫn 3 bước</span>
+            </button>
+          )}
+          {!loading && accounts.length === 0 && (
+            <button type="button" className="btn btn-primary" onClick={() => onNavigate('settings')}>
+              <Landmark size={15} aria-hidden="true" />
+              <span>Cài đặt tài khoản</span>
+            </button>
+          )}
+          <button type="button" className="btn" onClick={() => onNavigate('orders')}>
+            <Link2 size={15} aria-hidden="true" />
+            <span>Tạo Link thu tiền</span>
+          </button>
+          {enabled(prefs, 'billing') && <button type="button" className="btn" onClick={() => onNavigate('billing')}>
+            <Printer size={15} aria-hidden="true" />
+            <span>In hoá đơn</span>
+          </button>}
+          {enabled(prefs, 'qrdisplay') && <button
+            type="button"
+            className={`btn${accounts.length > 0 ? ' btn-primary' : ''}`}
+            onClick={() => onNavigate('qrdisplay')}
+          >
+            <Monitor size={15} aria-hidden="true" />
+            <span>QR tại quầy</span>
+          </button>}
+        </div>
+      </header>
+
+      {editing && <PreferencesPanel dashboardOnly close={() => setEditing(false)} />}
+      {layout.order.every(id => layout.hidden.includes(id)) && <p className="panel panel-body">Các khối đều đang ẩn. Chọn Tùy chỉnh để hiển thị lại.</p>}
+      {/* Gmail Auto-Forward Confirmation Banner */}
+      {data?.pending_confirmations.map((ev) => {
+        let meta: { confirmationCode?: string; confirmationLink?: string; requestedBy?: string } = {};
+        try {
+          meta = JSON.parse(ev.payload_json || '{}');
+        } catch {
+          // ignore malformed payload
+        }
+        return (
+          <div key={ev.id} className="notice notice-warning">
+            <div style={{ display: 'flex', gap: 11, alignItems: 'flex-start' }}>
+              <MailCheck size={20} style={{ flexShrink: 0, marginTop: 2 }} aria-hidden="true" />
+              <div>
+                <div style={{ fontWeight: 700, fontSize: '14px' }}>
+                  Cần xác nhận chuyển tiếp Gmail tự động
+                  {meta.requestedBy ? ` từ ${meta.requestedBy}` : ''}
+                </div>
+                <div style={{ fontSize: '13px', marginTop: 5, display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                  {meta.confirmationCode && (
+                    <>
+                      <span>Mã xác nhận Gmail:</span>
+                      <CopyChip value={meta.confirmationCode} label="mã xác nhận Gmail" />
+                    </>
+                  )}
+                  {isTrustedGoogleConfirmUrl(meta.confirmationLink) && (
+                    <a
+                      href={meta.confirmationLink}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      style={{ fontWeight: 600, display: 'inline-flex', alignItems: 'center', gap: 4 }}
+                    >
+                      <span>Bấm mở link xác nhận Google</span>
+                      <ExternalLink size={13} aria-hidden="true" />
+                    </a>
+                  )}
+                </div>
+              </div>
+            </div>
+            <button type="button" className="btn btn-sm" onClick={() => void handleDismissConfirm(ev.id)}>
+              <Check size={14} aria-hidden="true" />
+              <span>Đã xác nhận xong</span>
+            </button>
+          </div>
+        );
+      })}
+
+      {layout.order.filter(id => !layout.hidden.includes(id)).map(id =>
+        <React.Fragment key={id}>{panels[id]()}</React.Fragment>
+      )}
     </div>
   );
 }

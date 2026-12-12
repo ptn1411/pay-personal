@@ -164,6 +164,9 @@ pub async fn get_tts(
     .await
     .authenticated;
 
+    if is_admin && !super::data_management::module_enabled(&state, "voice").await {
+        return error_json(StatusCode::FORBIDDEN, "Loa quản trị đang tắt.");
+    }
     if !is_admin {
         let staff = verify_staff_token(&headers, &uri, &db, &state.env, false).await;
         if let Some(rl) = staff.rate_limited_response {

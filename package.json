@@ -23,6 +23,7 @@
     "build": "pnpm run build:client && pnpm run build:rust && pnpm run check:wasm-size",
     "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.worker.json --noEmit",
     "test": "vitest run",
+    "test:ledger": "node scripts/test-ledger-parity.mjs",
     "test:rust": "cargo test --workspace",
     "lint:rust": "cargo clippy --workspace --all-targets -- -D warnings && cargo clippy -p pay-worker --target wasm32-unknown-unknown -- -D warnings",
     "db:migrate:local": "wrangler d1 migrations apply DB --local",
