@@ -206,11 +206,12 @@ pub fn build_router_inner() -> Router {
             "/api/transactions/{id}/retry",
             post(ledger_admin::post_transaction_retry),
         )
-        .route("/api/inbound-events", get(ledger_admin::get_inbound_events))
-        .route(
-            "/api/inbound-events/{id}",
-            get(ledger_admin::get_inbound_event_by_id),
-        )
+        .route("/api/inbound-events", get(ledger_shared::handle))
+        .route("/api/inbound-events/{id}", get(ledger_shared::handle).delete(ledger_shared::handle))
+        .route("/api/inbound-events/bulk-delete", post(ledger_shared::handle))
+        .route("/api/inbound-events/bulk-reparse", post(ledger_shared::handle))
+        .route("/api/inbound-events/{id}/mark-spam", post(ledger_shared::handle))
+        .route("/api/inbound-events/{id}/reparse", post(ledger_shared::handle))
         .route(
             "/api/inbound-events/{id}/dismiss",
             post(ledger_admin::post_inbound_event_dismiss),

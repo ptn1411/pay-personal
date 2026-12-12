@@ -1,3 +1,4 @@
+import { mailboxRequest } from './mailbox';
 import { tagRequest } from './transaction-tags';
 import { normalizeReportExcludeRules } from '../shared/report-exclude';
 import RustWorker from '../../crates/pay-worker/build/worker/shim.mjs';
@@ -15,6 +16,9 @@ export default class extends RustWorker {
       ...env,
       async normalizeReportRules(input) {
         return JSON.stringify([200, normalizeReportExcludeRules(JSON.parse(input))]);
+      },
+      async runMailbox(input) {
+        return JSON.stringify(await mailboxRequest(env, JSON.parse(input), p => ctx.waitUntil(p)));
       },
       async runTags(input) {
         return JSON.stringify(await tagRequest(env.DB, JSON.parse(input)));

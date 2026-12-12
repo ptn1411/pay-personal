@@ -280,18 +280,77 @@ export const api = {
   },
 
   listInboundEvents: (
-    params: { channel?: string; status?: string; limit?: number; view?: 'summary' | 'full' } = {},
+    params: {
+      channel?: string;
+      status?: string;
+      box?: 'inbox' | 'spam';
+      q?: string;
+      limit?: number;
+      offset?: number;
+      view?: 'summary' | 'full';
+    } = {},
   ) => {
     const qs = new URLSearchParams();
     if (params.channel) qs.set('channel', params.channel);
     if (params.status) qs.set('status', params.status);
+    if (params.box) qs.set('box', params.box);
+    if (params.q) qs.set('q', params.q);
     if (params.limit) qs.set('limit', String(params.limit));
+    if (params.offset) qs.set('offset', String(params.offset));
     if (params.view) qs.set('view', params.view);
     return requestJson<{ data: InboundEventRecord[] }>(`/api/inbound-events?${qs.toString()}`);
   },
 
   getInboundEvent: (id: number) =>
-    requestJson<{ data: InboundEventRecord; mail: StoredMail | null }>(`/api/inbound-events/${id}`),
+    requestJson<{ data: InboundEventRecord; mail: StoredMail | null; webhook_payload?: string | null }>(
+      `/api/inbound-events/${id}`,
+    ),
+
+  deleteInboundEvent: (id: number, deleteTransaction = false) =>
+    requestJson<{ ok: boolean; deleted_transactions?: number }>(
+      `/api/inbound-events/${id}${deleteTransaction ? '?delete_transaction=1' : ''}`,
+      { method: 'DELETE' },
+    ),
+
+  bulkDeleteInboundEvents: (payload: {
+    ids?: number[];
+    channel?: string;
+    status?: string;
+    all?: boolean;
+    box?: 'inbox' | 'spam';
+    q?: string;
+    delete_transaction?: boolean;
+  }) =>
+    requestJson<{ ok: boolean; deleted: number; deleted_transactions?: number }>('/api/inbound-events/bulk-delete', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  bulkReparseInboundEvents: (ids: number[]) =>
+    requestJson<{
+      ok: boolean;
+      total: number;
+      processed: number;
+      skipped: number;
+      duplicate: number;
+      already_linked: number;
+      failed: number;
+    }>('/api/inbound-events/bulk-reparse', {
+      method: 'POST',
+      body: JSON.stringify({ ids }),
+    }),
+
+  markInboundEventSpam: (id: number) =>
+    requestJson<{ ok: boolean }>(`/api/inbound-events/${id}/mark-spam`, { method: 'POST' }),
+
+  reparseInboundEvent: (id: number) =>
+    requestJson<{
+      ok: boolean;
+      status: string;
+      message: string;
+      used_ai: boolean;
+      transaction?: TransactionRecord | null;
+    }>(`/api/inbound-events/${id}/reparse`, { method: 'POST' }),
 
   dismissInboundEvent: (id: number) =>
     requestJson<{ ok: boolean }>(`/api/inbound-events/${id}/dismiss`, { method: 'POST' }),

@@ -8,22 +8,21 @@ use pay_core::db::{
     delete_bank_account, delete_payment_link, delete_push_subscriptions_for_sessions,
     delete_staff_push_subscriptions, delete_transaction, delete_webhook, dismiss_inbound_event,
     epoch_ms_to_iso, export_transactions_csv, get_dashboard_summary, get_delivery_by_id,
-    get_inbound_event, get_settings, get_transaction_detail, get_webhook_by_id,
+    get_settings, get_transaction_detail, get_webhook_by_id,
     is_masked_secret_placeholder,
     links_accounts::{add_bank_account_with_aliases, update_account_aliases},
-    list_bank_accounts, list_deliveries, list_inbound_events, list_payment_links,
+    list_bank_accounts, list_deliveries, list_payment_links,
     list_transactions, list_webhooks, mask_secret_preview, recompute_transaction_webhook_status,
     redact_settings_for_client, reset_deliveries_for_retry_lease, resolve_allowed_admin_emails,
     resolve_runtime_secrets, revoke_google_admin_sessions, set_default_bank_account,
     update_settings, update_transaction, update_webhook, CreatePaymentLinkInput,
-    InboundEventFilters, TransactionQueryFilters, UpdateTransactionError, WebhookInput,
+    TransactionQueryFilters, UpdateTransactionError, WebhookInput,
 };
 use pay_core::dispatcher::{
     dispatch_webhooks_for_transaction, execute_delivery_by_id, retry_transaction_deliveries,
     send_test_webhook,
 };
 use pay_core::halftone::sanitize_halftone_preset;
-use pay_core::mail::parse_stored_mail;
 use pay_core::mime::parse_mime_email;
 use pay_core::parser::{parse_bank_email, parse_bank_notification, split_notification_batch};
 use pay_core::pipeline::{
@@ -461,71 +460,6 @@ pub async fn post_transaction_retry(
         StatusCode::OK,
         &[],
     )
-}
-
-#[derive(Deserialize, Default)]
-pub struct InboundListQuery {
-    channel: Option<String>,
-    status: Option<String>,
-    limit: Option<i64>,
-    include_payload: Option<String>,
-}
-
-#[worker::send]
-pub async fn get_inbound_events(
-    State(state): State<AppState>,
-    method: Method,
-    uri: Uri,
-    headers: HeaderMap,
-    Query(q): Query<InboundListQuery>,
-) -> Response<Body> {
-    let ctx = match require_admin(&state, &method, &uri, &headers).await {
-        Ok(c) => c,
-        Err(r) => return r,
-    };
-    let include_payload = matches!(
-        q.include_payload.as_deref(),
-        Some("1") | Some("true") | Some("yes")
-    );
-    let filters = InboundEventFilters {
-        channel: q.channel.as_deref(),
-        status: q.status.as_deref(),
-        limit: q.limit,
-        include_payload,
-    };
-    match list_inbound_events(&ctx.db, filters, &now_iso()).await {
-        Ok(rows) => json_response(&serde_json::json!({ "data": rows }), StatusCode::OK, &[]),
-        Err(e) => error_json(StatusCode::INTERNAL_SERVER_ERROR, &e.0),
-    }
-}
-
-#[worker::send]
-pub async fn get_inbound_event_by_id(
-    State(state): State<AppState>,
-    method: Method,
-    uri: Uri,
-    headers: HeaderMap,
-    Path(id): Path<i64>,
-) -> Response<Body> {
-    let ctx = match require_admin(&state, &method, &uri, &headers).await {
-        Ok(c) => c,
-        Err(r) => return r,
-    };
-    if id <= 0 {
-        return error_json(StatusCode::BAD_REQUEST, "ID sự kiện không hợp lệ");
-    }
-    match get_inbound_event(&ctx.db, id, &now_iso()).await {
-        Ok(Some(ev)) => {
-            let parsed_mail = parse_stored_mail(ev.payload_json.as_deref());
-            json_response(
-                &serde_json::json!({ "data": ev, "mail": parsed_mail }),
-                StatusCode::OK,
-                &[],
-            )
-        }
-        Ok(None) => error_json(StatusCode::NOT_FOUND, "Không tìm thấy sự kiện"),
-        Err(e) => error_json(StatusCode::INTERNAL_SERVER_ERROR, &e.0),
-    }
 }
 
 #[worker::send]

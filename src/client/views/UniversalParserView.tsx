@@ -461,6 +461,22 @@ export const UniversalParserView: React.FC<UniversalParserViewProps> = ({
   const [testMode, setTestMode] = useState<'all' | 'draft'>('all');
   const [testAiMode, setTestAiMode] = useState<AiTestMode>('force');
   const didInitAiModeRef = useRef(false);
+
+  useEffect(() => {
+    try {
+      const raw = sessionStorage.getItem('pay_parser_handoff');
+      if (!raw) return;
+      sessionStorage.removeItem('pay_parser_handoff');
+      const sample = JSON.parse(raw);
+      if (typeof sample?.text !== 'string') return;
+      setTestRawMessage(sample.text);
+      setTestSender(typeof sample.sender === 'string' ? sample.sender : '');
+      setTestSource(sample.source === 'email' ? 'email' : 'webhook');
+      setSubTab('test');
+    } catch {
+      // Storage can be disabled. Keep the built-in example in that case.
+    }
+  }, []);
   const [sampleNameInput, setSampleNameInput] = useState('');
   const [testing, setTesting] = useState(false);
   const [testResult, setTestResult] = useState<{

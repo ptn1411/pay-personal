@@ -73,7 +73,6 @@ import {
   expireDuePaymentLinks,
   exportTransactionsCsv,
   getDashboardSummary,
-  getInboundEvent,
   getPublicPaymentLinkBySlug,
   getSettings,
   getTransactionDetail,
@@ -129,7 +128,7 @@ import {
   sendTelegramTransactionAlert,
   sendTestWebhook,
 } from './dispatcher';
-import { parseStoredMail } from '../shared/mail';
+import { mailboxRequest } from './mailbox';
 import type { Env } from './env';
 import {
   extractOrderId,
@@ -2190,23 +2189,12 @@ async function handleVisionVerifyReceipt(params: {
   }
 
   // Inbound Events
-  if (method === 'GET' && path === '/api/inbound-events') {
-    const summary = url.searchParams.get('view') === 'summary';
-    const data = await listInboundEvents(env.DB, {
-      channel: url.searchParams.get('channel') || undefined,
-      status: url.searchParams.get('status') || undefined,
-      limit: Number(url.searchParams.get('limit') || 60),
-      includePayload: !summary,
-    });
-    return json({ data });
-  }
-
-  const inboundReadMatch = path.match(/^\/api\/inbound-events\/(\d+)$/);
-  if (method === 'GET' && inboundReadMatch) {
-    const row = await getInboundEvent(env.DB, Number(inboundReadMatch[1]));
-    if (!row) return json({ error: 'Không tìm thấy thư' }, 404);
-    const mail = row.channel === 'email' ? parseStoredMail(row.payload_json) : null;
-    return json({ data: row, mail });
+  if (path === '/api/inbound-events' || /^\/api\/inbound-events\/(?:bulk-delete|bulk-reparse|\d+(?:\/(?:mark-spam|reparse))?)$/.test(path)) {
+    const [status, result] = await mailboxRequest(env, {
+      method, path, query: url.search,
+      body: method === 'POST' ? await readJsonBody(request, 65536) : {},
+    }, waitUntil);
+    return json(result, status);
   }
 
   const dismissMatch = path.match(/^\/api\/inbound-events\/(\d+)\/dismiss$/);

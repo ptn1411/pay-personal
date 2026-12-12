@@ -314,6 +314,12 @@ const BOOTSTRAP_STATEMENTS = [
   `CREATE INDEX IF NOT EXISTS idx_transactions_wh_status ON transactions(webhook_status)`,
   `CREATE INDEX IF NOT EXISTS idx_transactions_dedupe_v2 ON transactions(bank_code, transaction_type, amount, order_id, created_at DESC)`,
   `CREATE INDEX IF NOT EXISTS idx_transactions_ref ON transactions(reference_code) WHERE reference_code IS NOT NULL`,
+  `CREATE INDEX IF NOT EXISTS idx_inbound_events_tx ON inbound_events(transaction_id) WHERE transaction_id IS NOT NULL`,
+  `CREATE TRIGGER IF NOT EXISTS trg_inbound_unlink_tx AFTER DELETE ON transactions BEGIN
+  UPDATE inbound_events SET transaction_id = NULL, status = 'skipped',
+    error_message = 'Giao dịch liên kết đã bị xóa', processed_at = NULL
+  WHERE transaction_id = OLD.id;
+END`,
   `CREATE INDEX IF NOT EXISTS idx_inbound_events_received_at ON inbound_events(received_at DESC)`,
   `CREATE INDEX IF NOT EXISTS idx_inbound_events_status_id ON inbound_events(status, id DESC)`,
   `CREATE INDEX IF NOT EXISTS idx_inbound_events_channel_status_id ON inbound_events(channel, status, id DESC)`,
@@ -2535,6 +2541,9 @@ export async function listDeliveries(
 }
 
 function mapInboundRow(row: Record<string, unknown>, includePayload: boolean): InboundEventRecord {
+  if (row.missing_link) {
+    row = { ...row, transaction_id: null, status: 'skipped', processed_at: null, error_message: 'Giao dịch liên kết đã bị xóa' };
+  }
   const payload = row.payload_json == null || row.payload_json === '' ? null : String(row.payload_json);
   const hasBodyFlag = row.has_body == null ? null : Number(row.has_body) === 1;
   return {
@@ -2555,38 +2564,72 @@ function mapInboundRow(row: Record<string, unknown>, includePayload: boolean): I
   };
 }
 
+export interface InboundFilters {
+  channel?: string;
+  status?: string;
+  box?: 'inbox' | 'spam';
+  q?: string;
+  limit?: number;
+  offset?: number;
+  includePayload?: boolean;
+}
+
+// Older installations may not have applied the link-repair migration yet.
+const missingLink = `(e.status IN ('processed','duplicate') AND e.transaction_id IS NOT NULL
+  AND NOT EXISTS (SELECT 1 FROM transactions t WHERE t.id = e.transaction_id))`;
+
+export function inboundWhere(filters: InboundFilters) {
+  const clauses: string[] = [];
+  const params: string[] = [];
+  if (filters.channel) {
+    clauses.push('e.channel = ?');
+    params.push(filters.channel);
+  }
+  const spam = `(e.status IN ('skipped','rejected_spoof') OR ${missingLink})`;
+  if (filters.box === 'inbox') clauses.push(`NOT ${spam}`);
+  if (filters.box === 'spam') clauses.push(spam);
+  if (filters.status) {
+    if (filters.status === 'skipped') clauses.push(`(e.status = 'skipped' OR ${missingLink})`);
+    else {
+      clauses.push('e.status = ?');
+      params.push(filters.status);
+      if (['processed', 'duplicate'].includes(filters.status)) clauses.push(`NOT ${missingLink}`);
+    }
+  }
+  if (filters.q?.trim()) {
+    const escaped = filters.q.trim().replace(/[\\%_]/g, '\\$&');
+    const fields = ['sender', 'recipient', 'subject', 'preview', 'error_message'];
+    clauses.push('(' + fields.map(field => `e.${field} LIKE ? ESCAPE '\\'`).join(' OR ') + ')');
+    params.push(...fields.map(() => `%${escaped}%`));
+  }
+  return { where: clauses.length ? clauses.join(' AND ') : '1', params };
+}
+
 export async function listInboundEvents(
   db: D1Database,
-  filters: { channel?: string; status?: string; limit?: number; includePayload?: boolean } = {},
+  filters: InboundFilters = {},
 ): Promise<InboundEventRecord[]> {
   await ensureSchema(db);
   const includePayload = filters.includePayload !== false;
-  const clauses: string[] = [];
-  const params: unknown[] = [];
-  if (filters.channel) {
-    clauses.push('channel = ?');
-    params.push(filters.channel);
-  }
-  if (filters.status) {
-    clauses.push('status = ?');
-    params.push(filters.status);
-  }
-  const whereSql = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
-  const limit = Math.min(200, Math.max(1, Number(filters.limit || 50)));
+  const { where, params } = inboundWhere(filters);
+  const limit = Math.min(200, Math.max(1, Math.floor(Number(filters.limit) || 50)));
+  const offset = Math.max(0, Math.floor(Number(filters.offset) || 0));
   const columns = includePayload
-    ? '*'
-    : `id, channel, external_event_id, status, sender, recipient, subject, preview, error_message, transaction_id, received_at, processed_at,
-       CASE WHEN payload_json IS NOT NULL AND length(payload_json) > 2 THEN 1 ELSE 0 END AS has_body`;
+    ? 'e.*'
+    : `e.id, e.channel, e.external_event_id, e.status, e.sender, e.recipient, e.subject, e.preview, e.error_message, e.transaction_id, e.received_at, e.processed_at,
+       CASE WHEN e.payload_json IS NOT NULL AND length(e.payload_json) > 2 THEN 1 ELSE 0 END AS has_body`;
   const { results } = await db
-    .prepare(`SELECT ${columns} FROM inbound_events ${whereSql} ORDER BY id DESC LIMIT ?`)
-    .bind(...params, limit)
+    .prepare(`SELECT ${columns}, ${missingLink} AS missing_link FROM inbound_events e
+      WHERE ${where} ORDER BY e.id DESC LIMIT ? OFFSET ?`)
+    .bind(...params, limit, offset)
     .all<Record<string, unknown>>();
   return results.map((row) => mapInboundRow(row, includePayload));
 }
 
 export async function getInboundEvent(db: D1Database, id: number): Promise<InboundEventRecord | null> {
   await ensureSchema(db);
-  const row = await db.prepare('SELECT * FROM inbound_events WHERE id = ?').bind(id).first<Record<string, unknown>>();
+  const row = await db.prepare(`SELECT e.*, ${missingLink} AS missing_link FROM inbound_events e WHERE e.id = ?`)
+    .bind(id).first<Record<string, unknown>>();
   return row ? mapInboundRow(row, true) : null;
 }
 

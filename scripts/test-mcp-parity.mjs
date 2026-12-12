@@ -185,6 +185,50 @@ async function runtime(rust, outboundUrls, alerts = [], telegram) {
   );
 }
 
+async function checkMailbox(api, db) {
+  const seed = async (id, channel, status, tx = null) => {
+    const payload = channel === 'email'
+      ? { kind: 'email', text: 'Fixture 500k', from: 'bank@example.com' }
+      : { message: 'ACB: TK(VND) 123456789 +87,000 VND. Noi dung: DH7654. Ref: FT7654123' };
+    await db.prepare(`INSERT INTO inbound_events(id,channel,external_event_id,status,received_at,
+      sender,preview,payload_json,transaction_id) VALUES (?,?,?,?,?,'ACB',?,?,?)`)
+      .bind(id, channel, 'mail-' + id, status, '2026-12-01', 'fixture_mail', JSON.stringify(payload), tx).run();
+  };
+  const post = (path, body, status) => api('inbound-events/' + path, 'POST', body, status);
+  const read = async id => (await api('inbound-events/' + id)).data;
+  await seed(701, 'email', 'processed', 999991);
+  await seed(702, 'webhook', 'confirmed');
+  await seed(703, 'email', 'rejected_spoof');
+  const list = await api('inbound-events?box=spam&q=fixture_mail&channel=email&view=summary');
+  assert.deepEqual(list.data.map(r => [r.id, r.status, r.payload_json]), [[703, 'rejected_spoof', null], [701, 'skipped', null]]);
+  assert.equal((await api('inbound-events/701')).mail.text, 'Fixture 500k');
+  assert.match((await api('inbound-events/702')).webhook_payload, /DH7654/);
+  await post('702/mark-spam');
+  await post('703/mark-spam', {}, 409);
+  await post('bulk-delete', { all: true }, 400);
+  const batch = await post('bulk-reparse', { ids: [701, 702, 703, 702] });
+  assert.deepEqual([batch.total, batch.processed, batch.failed], [3, 2, 1]);
+  const id = (await read(701)).transaction_id;
+  assert.equal(await db.prepare('SELECT amount FROM transactions WHERE id=?').bind(id).first('amount'), 500000);
+  const tx = (await read(702)).transaction_id;
+  assert.equal((await post('702/reparse')).status, 'already_linked');
+  await seed(704, 'email', 'duplicate', tx);
+  await api('transactions/' + tx, 'DELETE');
+  assert.equal((await read(702)).transaction_id, null);
+  assert.equal((await read(704)).status, 'skipped');
+  await api('transactions/bulk-delete', 'POST', { ids: [id] });
+  assert.equal((await read(701)).transaction_id, null);
+  const retry = await post('702/reparse');
+  assert.equal(retry.status, 'processed');
+  await seed(705, 'webhook', 'duplicate', retry.transaction.id);
+  await api('inbound-events/705', 'DELETE');
+  assert.equal((await read(702)).transaction_id, retry.transaction.id);
+  const removed = await post('bulk-delete', { ids: [702], delete_transaction: true });
+  assert.equal(removed.deleted_transactions, 1);
+  assert.equal((await post('bulk-delete', { box: 'spam', channel: 'email', all: true, q: 'fixture_mail' })).deleted, 3);
+  await api('inbound-events/701', 'GET', undefined, 404);
+}
+
 async function checkAdminFeatures(mf, db, rpc, alerts) {
   let offset = 0;
   const origin = 'https://parity.test';
@@ -202,6 +246,7 @@ async function checkAdminFeatures(mf, db, rpc, alerts) {
     if (path.includes('export.csv')) return text;
     return JSON.parse(text);
   }
+  await api('inbound-events/bulk-delete', 'POST', { all: true, box: 'inbox' }, 401);
   await api('transaction-tags', 'GET', undefined, 401);
   await api('debts', 'GET', undefined, 401);
   await api('auth/login', 'POST', { password: 'fixture-admin' });
@@ -210,6 +255,7 @@ async function checkAdminFeatures(mf, db, rpc, alerts) {
   const savedModel = '@cf/meta/llama-3.1-8b-instruct-fp8';
   await api('settings', 'PUT', { ai_fallback_enabled: true, ai_model: savedModel });
   assert.equal((await api('settings')).data.ai_model, savedModel);
+  await checkMailbox(api, db);
   for (const { expected, ...notice } of notices) {
     const result = await rpc('tools/call', {
       name: 'parse_bank_message',
@@ -729,7 +775,7 @@ function comparable({ outputs, state }) {
 }
 
 const [main, rust] = await Promise.all([run(false), run(true)]);
-console.log('Matched Telegram commands, authorization, QR lifecycle, debt ledger, transaction tags, report rules and five decoded PNG reports.');
+console.log('Matched mailbox operations, Telegram commands, authorization, QR lifecycle, debt ledger, transaction tags, report rules and five decoded PNG reports.');
 console.log('Matched card payments, ignored notices, masked order IDs and AI fallback decisions. Both workers parsed 500k and 1,5tr and rejected a 307 without following it.');
 
 const expected = comparable(main);

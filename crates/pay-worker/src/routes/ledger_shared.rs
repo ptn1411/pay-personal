@@ -35,7 +35,13 @@ pub async fn handle(
         "method": method.as_str(),
         "body": body,
     });
-    let binding = if uri.path().starts_with("/api/debts") { "runDebts" } else { "runTags" };
+    let binding = if uri.path().starts_with("/api/debts") {
+        "runDebts"
+    } else if uri.path().starts_with("/api/inbound-events") {
+        "runMailbox"
+    } else {
+        "runTags"
+    };
     let Some((status, data)) = invoke(&state.env.raw, binding, &input).await else {
         return error_json(
             StatusCode::INTERNAL_SERVER_ERROR,

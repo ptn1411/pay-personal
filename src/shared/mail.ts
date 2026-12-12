@@ -1,3 +1,5 @@
+import type { InboundEventRecord } from './types';
+
 export interface StoredMail {
   from: string;
   to: string;
@@ -89,4 +91,17 @@ export function parseStoredMail(payloadJson: string | null | undefined): StoredM
     confirmation_link: confirmationLink || null,
     requested_by: requestedBy || null,
   };
+}
+
+export function mailPreview(ev: Pick<InboundEventRecord, 'preview' | 'subject'>): string {
+  let raw = (ev.preview || '').trim();
+  const subject = (ev.subject || '').trim();
+  if (subject && raw.startsWith(`[${subject}]`)) {
+    raw = raw.slice(subject.length + 2).trim();
+  }
+  raw = raw.replace(/^\[[^\]]{0,180}\]\s*/, '').trim();
+  raw = raw.replace(/<(style|script)\b[^>]*>[\s\S]*?(?:<\/\1>|$)/gi, ' ')
+    .replace(/<[^>]*(?:>|$)/g, ' ').replace(/&nbsp;/gi, ' ').replace(/\s+/g, ' ').trim();
+  if (raw.startsWith('@media')) return subject || 'Thư có nội dung định dạng HTML';
+  return raw || subject || 'Không có đoạn xem trước';
 }

@@ -1990,6 +1990,12 @@ export async function reparseInboundEventWithAi(params: {
 }> {
   const { db, env, eventId, waitUntil } = params;
   await ensureSchema(db);
+  // Repair a legacy dangling reference before attempting the atomic claim.
+  await db.prepare(`UPDATE inbound_events SET transaction_id = NULL, status = 'skipped',
+      error_message = 'Giao dịch liên kết đã bị xóa', processed_at = NULL
+    WHERE id = ? AND status IN ('processed','duplicate') AND transaction_id IS NOT NULL
+      AND NOT EXISTS (SELECT 1 FROM transactions WHERE id = inbound_events.transaction_id)`)
+    .bind(eventId).run();
   const row = await getInboundEvent(db, eventId);
   if (!row) {
     throw new Error('Không tìm thấy tin đến');
