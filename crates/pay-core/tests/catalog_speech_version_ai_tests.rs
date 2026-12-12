@@ -389,7 +389,9 @@ fn version_semver_upstream_repo_and_release_sanitization() {
     let pkg_raw = include_str!("../../../package.json");
     let pkg: Value = serde_json::from_str(pkg_raw).expect("valid package.json");
     assert_eq!(pkg["version"].as_str(), Some(APP_VERSION));
-    assert_eq!(APP_VERSION, "1.3.7");
+    assert_eq!(APP_VERSION, "1.4.0");
+    assert!(is_newer_semver("1.3.7", APP_VERSION));
+    assert!(!is_newer_semver(APP_VERSION, "v1.4.0"));
 
     assert!(parse_semver("v1.3.7-rc.1+build42").is_some());
     assert!(is_newer_semver("1.2.0", "v1.3.0"));
@@ -428,8 +430,8 @@ fn version_semver_upstream_repo_and_release_sanitization() {
 
     let rel_status = parse_github_release_status(
         &json!({
-            "tag_name": "v1.4.0",
-            "name": "Pay Personal v1.4.0",
+            "tag_name": "v1.4.1",
+            "name": "Pay Personal v1.4.1",
             "body": "### Mới\n- Web Push",
             "html_url": "https://evil.example/phish",
             "draft": false,
@@ -440,7 +442,7 @@ fn version_semver_upstream_repo_and_release_sanitization() {
         "2026-12-06T00:00:00Z",
     )
     .unwrap();
-    assert_eq!(rel_status.latest_version, "1.4.0");
+    assert_eq!(rel_status.latest_version, "1.4.1");
     assert!(rel_status.update_available);
     assert_eq!(rel_status.source, SystemVersionSource::GithubRelease);
     assert_eq!(
@@ -457,7 +459,7 @@ fn version_semver_upstream_repo_and_release_sanitization() {
     .is_none());
 
     let pkg_status = parse_github_package_json_status(
-        &json!({ "version": "1.4.0" }),
+        &json!({ "version": "1.4.1" }),
         DEFAULT_UPSTREAM_REPO,
         "2026-12-06T00:00:00Z",
     )

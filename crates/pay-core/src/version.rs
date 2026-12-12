@@ -4,7 +4,7 @@ use serde_json::Value;
 use std::sync::OnceLock;
 use url::Url;
 
-pub const APP_VERSION: &str = "1.3.7";
+pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const DEFAULT_UPSTREAM_REPO: &str = "ptn1411/pay-personal";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
