@@ -45,6 +45,8 @@
     }
   },
   "dependencies": {
+    "@simplewebauthn/browser": "^14.2.0",
+    "@simplewebauthn/server": "^14.2.0",
     "lucide-react": "^0.468.0",
     "postal-mime": "^2.7.4",
     "qrcode": "^1.5.4",

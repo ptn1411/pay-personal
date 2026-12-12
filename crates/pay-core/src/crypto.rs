@@ -151,7 +151,7 @@ pub fn verify_webhook_signature(
 pub struct AdminSessionMeta {
     pub jti: Option<String>,
     pub email: Option<String>,
-    pub method: Option<String>, // "password" | "google"
+    pub method: Option<String>, // "password" | "google" | "passkey"
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -267,7 +267,7 @@ pub fn verify_admin_session_decoded(
     let method = obj
         .get("method")
         .and_then(|v| v.as_str())
-        .filter(|s| *s == "password" || *s == "google")
+        .filter(|s| matches!(*s, "password" | "google" | "passkey"))
         .map(ToString::to_string);
 
     DecodedAdminSession {

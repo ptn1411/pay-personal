@@ -12,6 +12,7 @@ use pay_core::db::{
 };
 use pay_core::types::AdminAuthMethod;
 use serde::Deserialize;
+use serde_json::{json, Value};
 
 use crate::d1::D1Executor;
 use crate::http_dispatch::revoke_admin_realtime_sockets;
@@ -140,13 +141,38 @@ pub async fn post_claim_bootstrap(
     )
 }
 
-#[derive(Deserialize, Default)]
-struct LoginBody {
-    #[serde(default)]
-    password: Option<String>,
-    #[serde(default)]
-    #[allow(dead_code)]
-    turnstile_token: Option<String>,
+#[worker::send]
+pub async fn manage_passkeys(
+    State(state): State<AppState>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Body,
+) -> Response<Body> {
+    let ctx = match crate::middleware::require_admin(&state, &method, &uri, &headers).await {
+        Ok(ctx) => ctx,
+        Err(resp) => return resp,
+    };
+    let session = ctx.auth.current_session_id.or_else(|| {
+        ctx.auth.access_email.map(|email| format!("access:{email}"))
+    });
+    let data = if method == Method::POST {
+        match read_bounded_json_body::<Value>(&headers, body, 65536).await {
+            Ok(data) => data,
+            Err(resp) => return resp,
+        }
+    } else {
+        json!({})
+    };
+    let input = json!({
+        "method": method.as_str(), "path": uri.path(), "body": data,
+        "sessionId": session, "origin": request_origin(&uri, &headers).0,
+        "appTitle": state.env.app_title(),
+    });
+    match super::shared::invoke(&state.env.raw, "runPasskeys", &input).await {
+        Some((status, result)) => json_response(&result, status, &[]),
+        None => error_json(StatusCode::INTERNAL_SERVER_ERROR, "Không thể quản lý passkey"),
+    }
 }
 
 #[worker::send]
@@ -200,11 +226,21 @@ pub async fn post_login(
         );
     }
 
-    let parsed = match read_bounded_json_body::<LoginBody>(&headers, body, 16 * 1024).await {
+    let parsed = match read_bounded_json_body::<Value>(&headers, body, 16 * 1024).await {
         Ok(b) => b,
         Err(resp) => return resp,
     };
 
+    let options = uri.path() == "/api/auth/passkeys/login/options";
+    let passkey = uri.path() == "/api/auth/passkeys/login/verify";
+    if options {
+        let bucket = format!("passkey_options:{client_ip}");
+        match pay_core::db::consume_action_rate_limit(&db, &bucket, 15, 60, sec, &now).await {
+            Ok((true, _)) => {}
+            Ok(_) => return error_json(StatusCode::TOO_MANY_REQUESTS, "Vui lòng thử lại sau một phút."),
+            Err(_) => return error_json(StatusCode::INTERNAL_SERVER_ERROR, "Lỗi máy chủ nội bộ"),
+        }
+    }
     let host = uri
         .host()
         .map(ToString::to_string)
@@ -215,15 +251,29 @@ pub async fn post_login(
                 .map(|s| s.trim().split(':').next().unwrap_or("").to_string())
                 .unwrap_or_default()
         });
-    if let Some(turnstile_resp) =
-        enforce_turnstile_if_configured(env, parsed.turnstile_token.as_deref(), &client_ip, &host)
-            .await
-    {
-        return turnstile_resp;
+    if !options {
+        let token = parsed["turnstile_token"].as_str();
+        if let Some(resp) = enforce_turnstile_if_configured(env, token, &client_ip, &host).await {
+            return resp;
+        }
     }
 
-    let supplied = parsed.password.unwrap_or_default();
-    if !verify_admin_password_input_fast(&supplied, &secrets).await {
+    if options || passkey {
+        let input = json!({
+            "method": "POST", "path": uri.path(), "body": parsed,
+            "origin": origin, "appTitle": env.app_title(),
+        });
+        let Some((status, data)) = super::shared::invoke(&env.raw, "runPasskeys", &input).await else {
+            return error_json(StatusCode::INTERNAL_SERVER_ERROR, "Không thể xử lý passkey");
+        };
+        if options {
+            return json_response(&data, status, &[]);
+        }
+        if !status.is_success() || data["verified"] != true {
+            let _ = record_login_failure(&db, &client_ip, sec, &now).await;
+            return error_json(StatusCode::UNAUTHORIZED, "Passkey không hợp lệ hoặc đã hết hạn. Vui lòng thử lại.");
+        }
+    } else if !verify_admin_password_input_fast(parsed["password"].as_str().unwrap_or_default(), &secrets).await {
         let _ = record_login_failure(&db, &client_ip, sec, &now).await;
         return error_json(StatusCode::UNAUTHORIZED, "Mật khẩu quản trị không chính xác");
     }
@@ -237,7 +287,7 @@ pub async fn post_login(
     let meta = AdminSessionMeta {
         jti: Some(jti.clone()),
         email: None,
-        method: Some("password".to_string()),
+        method: Some(if passkey { "passkey" } else { "password" }.to_string()),
     };
     let Ok(token) = sign_admin_session(&secrets.session_secret, ADMIN_SESSION_TTL_SEC, Some(&meta), sec)
     else {
@@ -251,7 +301,7 @@ pub async fn post_login(
         CreateAdminSessionInput {
             session_id: &jti,
             raw_token: &token,
-            auth_method: AdminAuthMethod::Password,
+            auth_method: if passkey { AdminAuthMethod::Passkey } else { AdminAuthMethod::Password },
             user_email: None,
             ip_address: Some(&client_ip),
             user_agent,
@@ -558,8 +608,11 @@ pub async fn post_change_password(
     let _ = delete_all_other_admin_push_subscriptions(&db, None, &now).await;
 
     let jti = generate_random_secret("adm_", 12, &mut rng);
-    let is_google = auth.auth_method == Some(AdminAuthMethod::Google);
-    let method_str = if is_google { "google" } else { "password" };
+    let (auth_method, method_str) = match auth.auth_method {
+        Some(AdminAuthMethod::Google) => (AdminAuthMethod::Google, "google"),
+        Some(AdminAuthMethod::Passkey) => (AdminAuthMethod::Passkey, "passkey"),
+        _ => (AdminAuthMethod::Password, "password"),
+    };
     let meta = AdminSessionMeta {
         jti: Some(jti.clone()),
         email: auth.access_email.clone(),
@@ -578,11 +631,7 @@ pub async fn post_change_password(
         CreateAdminSessionInput {
             session_id: &jti,
             raw_token: &token,
-            auth_method: if is_google {
-                AdminAuthMethod::Google
-            } else {
-                AdminAuthMethod::Password
-            },
+            auth_method,
             user_email: auth.access_email.as_deref(),
             ip_address: Some(&get_client_ip(&headers)),
             user_agent,

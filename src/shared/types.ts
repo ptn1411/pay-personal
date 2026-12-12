@@ -354,7 +354,15 @@ export interface ReceiptStyleConfig {
   stamp_label: string;
 }
 
-export type AdminAuthMethod = 'password' | 'google' | 'cf_access';
+export type AdminAuthMethod = 'password' | 'google' | 'passkey' | 'cf_access';
+
+export interface AdminPasskey {
+  id: number;
+  name: string;
+  rp_id: string;
+  created_at: string;
+  last_used_at: string | null;
+}
 export type AdminPasswordSource = 'env' | 'custom' | 'generated';
 export type McpToolGroupId = 'ledger' | 'pos_qr' | 'studio' | 'ops';
 export type AiProviderMode = 'workers_ai' | 'openai_compatible';

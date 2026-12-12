@@ -1,6 +1,7 @@
 import { manualLedgerRequest } from './manual-ledger';
 import { mailboxRequest } from './mailbox';
 import { tagRequest } from './transaction-tags';
+import { passkeyRequest } from './passkeys';
 import { normalizeReportExcludeRules } from '../shared/report-exclude';
 import RustWorker from '../../crates/pay-worker/build/worker/shim.mjs';
 import { finishTelegramQrSessions } from './telegram-transport';
@@ -15,6 +16,9 @@ export default class extends RustWorker {
   constructor(ctx, env) {
     super(ctx, {
       ...env,
+      async runPasskeys(input) {
+        return JSON.stringify(await passkeyRequest(env.DB, JSON.parse(input)));
+      },
       async normalizeReportRules(input) {
         return JSON.stringify([200, normalizeReportExcludeRules(JSON.parse(input))]);
       },

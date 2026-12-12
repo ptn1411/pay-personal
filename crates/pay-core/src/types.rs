@@ -394,6 +394,7 @@ impl Default for ReceiptStyleConfig {
 #[serde(rename_all = "snake_case")]
 pub enum AdminAuthMethod {
     Password,
+    Passkey,
     Google,
     CfAccess,
 }

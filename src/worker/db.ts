@@ -273,6 +273,24 @@ const BOOTSTRAP_STATEMENTS = [
   `CREATE INDEX IF NOT EXISTS idx_mcp_oauth_tokens_active ON mcp_oauth_tokens(revoked_at, expires_at)`,
   `CREATE INDEX IF NOT EXISTS idx_mcp_oauth_tokens_client_active ON mcp_oauth_tokens(client_id, revoked_at, expires_at)`,
   `CREATE INDEX IF NOT EXISTS idx_mcp_oauth_tokens_prev_rt ON mcp_oauth_tokens(previous_refresh_token_hash) WHERE previous_refresh_token_hash IS NOT NULL`,
+  `CREATE TABLE IF NOT EXISTS admin_passkeys (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  rp_id TEXT NOT NULL,
+  name TEXT NOT NULL,
+  credential_id TEXT NOT NULL UNIQUE,
+  public_key TEXT NOT NULL,
+  counter INTEGER NOT NULL,
+  created_at TEXT NOT NULL,
+  last_used_at TEXT
+)`,
+  `CREATE TABLE IF NOT EXISTS passkey_challenges (
+  challenge TEXT PRIMARY KEY,
+  origin TEXT NOT NULL,
+  purpose TEXT NOT NULL,
+  session_id TEXT NOT NULL,
+  expires_at INTEGER NOT NULL
+)`,
+  `CREATE INDEX IF NOT EXISTS idx_passkey_challenges_expiry ON passkey_challenges(expires_at)`,
   `CREATE TABLE IF NOT EXISTS admin_sessions (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     session_id TEXT NOT NULL UNIQUE,
@@ -3101,7 +3119,7 @@ function mapAdminSessionRow(
   const sessionId = String(row.session_id || '');
   const rawMethod = String(row.auth_method || 'password');
   const authMethod: AdminAuthMethod =
-    rawMethod === 'google' || rawMethod === 'cf_access' ? rawMethod : 'password';
+    rawMethod === 'google' || rawMethod === 'passkey' || rawMethod === 'cf_access' ? rawMethod : 'password';
   return {
     id: Number(row.id),
     session_id: sessionId,

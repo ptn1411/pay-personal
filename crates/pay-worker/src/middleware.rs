@@ -279,10 +279,10 @@ async fn validate_admin_token(
             }
         }
     }
-    let auth_method = if decoded.method.as_deref() == Some("google") {
-        AdminAuthMethod::Google
-    } else {
-        AdminAuthMethod::Password
+    let auth_method = match decoded.method.as_deref() {
+        Some("google") => AdminAuthMethod::Google,
+        Some("passkey") => AdminAuthMethod::Passkey,
+        _ => AdminAuthMethod::Password,
     };
     Some(ResolvedAdminAuth {
         authenticated: true,

@@ -93,6 +93,12 @@ pub fn build_router_inner() -> Router {
             post(health_auth::post_claim_bootstrap),
         )
         .route("/api/auth/login", post(health_auth::post_login))
+        .route("/api/auth/passkeys/login/options", post(health_auth::post_login))
+        .route("/api/auth/passkeys/login/verify", post(health_auth::post_login))
+        .route("/api/auth/passkeys", get(health_auth::manage_passkeys))
+        .route("/api/auth/passkeys/register/options", post(health_auth::manage_passkeys))
+        .route("/api/auth/passkeys/register/verify", post(health_auth::manage_passkeys))
+        .route("/api/auth/passkeys/{id}", delete(health_auth::manage_passkeys))
         .route("/api/auth/google", post(realtime_security_push::post_auth_google))
         .route("/api/auth/logout", post(health_auth::post_logout))
         .route("/api/auth/sessions", get(health_auth::get_sessions))

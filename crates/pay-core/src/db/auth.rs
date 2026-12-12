@@ -146,6 +146,7 @@ pub async fn consume_action_rate_limit(
 fn map_admin_session_row(row: &DbRow, current_session_id: Option<&str>) -> AdminSessionRecord {
     let session_id = row_str_or_empty(row, "session_id");
     let auth_method = match row_opt_str(row, "auth_method").as_deref() {
+        Some("passkey") => AdminAuthMethod::Passkey,
         Some("google") => AdminAuthMethod::Google,
         Some("cf_access") => AdminAuthMethod::CfAccess,
         _ => AdminAuthMethod::Password,
@@ -205,6 +206,7 @@ pub async fn create_admin_session_record(
         .map(|s| s.trim().chars().take(512).collect::<String>())
         .filter(|s| !s.is_empty());
     let method_str = match input.auth_method {
+        AdminAuthMethod::Passkey => "passkey",
         AdminAuthMethod::Google => "google",
         AdminAuthMethod::CfAccess => "cf_access",
         AdminAuthMethod::Password => "password",
