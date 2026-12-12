@@ -808,7 +808,11 @@ function parseGenericBankContent(
     }
   }
 
-  let cardPayment = false;
+  // A labelled amount can match before the VND-prefix rule. Infer the card
+  // direction from the notice itself, never from a transfer memo.
+  const hsbcCharge = code === 'HSBC' &&
+    /\b(?:thanh toan (?:bang|qua) the|the [^.;\n|]{0,100}\b(?:vua|da) (?:(?:duoc )?su dung tai|thuc hien giao dich)|card [^.;\n|]{0,80}\b(?:was|has been) charged)\b/.test(foldedNoticeProbe);
+  let cardPayment = hsbcCharge;
   if (!rawAmount) {
     const hasUnsignedTxContext = UNSIGNED_TX_CONTEXT_RE.test(strippedFoldedClean);
     const preDescRaw =
@@ -837,6 +841,11 @@ function parseGenericBankContent(
       if (prefixAmount) {
         cardPayment = true;
         return prefixAmount[1];
+      }
+      if (hsbcCharge) {
+        const charge = foldedNoticeProbe.match(/\b(?:charged|so tien)\s*:?\s*vnd\s*([0-9]{1,3}(?:[.,][0-9]{3})+|[0-9]{4,12})(?:$|[\s|;]|[.,](?:\s|$))/) ||
+          foldedNoticeProbe.match(/\bcharged\s+([0-9]{1,3}(?:[.,][0-9]{3})+|[0-9]{4,12})\s*vnd\b/);
+        if (charge) return charge[1];
       }
       return hasUnsignedTxContext ? extractUnsignedVndAmount(probe) : null;
     };
@@ -872,7 +881,7 @@ function parseGenericBankContent(
   }
 
   if (!res.account_number) {
-    const card = clean.match(/(?:th[eẻ](?:\s+t[ií]n\s+d[uụ]ng)?|card)[\s:]+([0-9]{0,8}[X*]{1,16}[0-9]{3,6})\b/i);
+    const card = clean.match(/(?:th[eẻ](?:\s+t[ií]n\s+d[uụ]ng)?(?:\s+HSBC)?(?:\s+c[uủ]a\s+qu[yý]\s+kh[aá]ch)?(?:\s+s[oố])?|card(?:\s+ending(?:\s+in)?)?)[\s:]+([0-9]{0,8}[X*]{1,16}[0-9]{3,6})\b/i);
     if (card) res.account_number = card[1].toUpperCase();
   }
 
@@ -906,7 +915,7 @@ function parseGenericBankContent(
   }
 
   if (cardPayment && !res.description) {
-    const merchant = clean.match(/\bt[aạ]i\s+([^\n\r.|]{2,80}?)(?:\s+(?:v[aà]o|ng[aà]y|HA)\b|\s*[.,|]|$)/i);
+    const merchant = clean.match(/\b(?:t[aạ]i|at)\s+([^\n\r.|]{2,80}?)(?:\s+(?:v[aà]o|ng[aà]y|HA|on|v[oớ]i\s+s[oố]\s+ti[eề]n)\b|\s*[.,|]|$)/i);
     if (merchant) res.description = merchant[1].trim();
   }
 
@@ -929,6 +938,7 @@ function parseGenericBankContent(
   res.balance_after = parsedBal.amount > 0 ? parsedBal.amount : null;
 
   const hasCreditCue =
+    (hsbcCharge && /\b(?:refund(?:ed)?|reversed|reversal|credited)\b/.test(foldedNoticeProbe)) ||
     /(?:ghi co|\bcredit\b|(?:vua|da)\s+nhan|nhan duoc|nhan tien|cong tien|nap tien|hoan tien|tra lai|vua tang)/i.test(
       strippedNoticeProbe,
     );

@@ -697,8 +697,8 @@ export function TransactionDetailDrawer({
                 )}
               </div>
 
-              <TransactionTags key={tx.id} tx={tx} onChanged={onChanged} />
-              <TransactionDebtPanel key={tx.id} transaction={tx} onChanged={onChanged} />
+              <TransactionTags key={`tags-${tx.id}`} tx={tx} onChanged={onChanged} />
+              <TransactionDebtPanel key={`debt-${tx.id}`} transaction={tx} onChanged={onChanged} />
 
               {/* Outbound Webhook Delivery Timeline */}
               <div>

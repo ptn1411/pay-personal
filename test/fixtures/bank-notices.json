@@ -124,5 +124,161 @@
     "expected": {
       "is_transaction": false
     }
+  },
+  {
+    "sender": "HSBC",
+    "text": "HSBC: Thẻ tín dụng HSBC của Quý khách số XXXX6789 vừa được sử dụng tại LOTTE với số tiền 1,234,000 VND lúc 14:00 10/12/2026.",
+    "expected": {
+      "is_transaction": true,
+      "bank_code": "HSBC",
+      "amount": 1234000,
+      "transaction_type": "debit",
+      "order_id": null,
+      "account_number": "XXXX6789",
+      "description": "LOTTE"
+    }
+  },
+  {
+    "sender": "HSBC",
+    "text": "HSBC: The tin dung HSBC cua Quy khach so XXXX6789 vua duoc su dung tai LOTTE voi so tien 1,234,000 VND luc 14:00 10/12/2026.",
+    "expected": {
+      "is_transaction": true,
+      "bank_code": "HSBC",
+      "amount": 1234000,
+      "transaction_type": "debit",
+      "order_id": null,
+      "account_number": "XXXX6789",
+      "description": "LOTTE"
+    }
+  },
+  {
+    "sender": "HSBC",
+    "text": "HSBC: Giao dịch thanh toán bằng thẻ tín dụng XXXX6789 tại LOTTE, số tiền 125,000 VND ngày 10/12/2026.",
+    "expected": {
+      "is_transaction": true,
+      "bank_code": "HSBC",
+      "amount": 125000,
+      "transaction_type": "debit",
+      "order_id": null,
+      "account_number": "XXXX6789",
+      "description": "LOTTE"
+    }
+  },
+  {
+    "sender": "HSBC",
+    "text": "HSBC: Your credit card ending XXXX6789 was charged VND 125,000 at LOTTE on 10/12/2026.",
+    "expected": {
+      "is_transaction": true,
+      "bank_code": "HSBC",
+      "amount": 125000,
+      "transaction_type": "debit",
+      "order_id": null,
+      "account_number": "XXXX6789",
+      "description": "LOTTE"
+    }
+  },
+  {
+    "sender": "HSBC",
+    "text": "Your card ****6789 has been charged 150,000 VND at LOTTE.",
+    "expected": {
+      "is_transaction": true,
+      "bank_code": "HSBC",
+      "amount": 150000,
+      "transaction_type": "debit",
+      "order_id": null,
+      "description": "LOTTE"
+    }
+  },
+  {
+    "sender": "HSBC",
+    "text": "HSBC: Hoàn tiền giao dịch thanh toán bằng thẻ tín dụng XXXX6789 tại LOTTE, số tiền 125,000 VND.",
+    "expected": {
+      "is_transaction": true,
+      "bank_code": "HSBC",
+      "amount": 125000,
+      "transaction_type": "credit",
+      "order_id": null
+    }
+  },
+  {
+    "sender": "HSBC",
+    "text": "HSBC: Giao dịch thanh toán bằng thẻ tín dụng XXXX6789 tại LOTTE, số tiền +125,000 VND.",
+    "expected": {
+      "is_transaction": true,
+      "bank_code": "HSBC",
+      "amount": 125000,
+      "transaction_type": "credit",
+      "order_id": null
+    }
+  },
+  {
+    "sender": "HSBC",
+    "text": "HSBC: TK 0001234567 -125,000 VND luc 10:00 10/12/2026. Noi dung: LOTTE.",
+    "expected": {
+      "is_transaction": true,
+      "bank_code": "HSBC",
+      "amount": 125000,
+      "transaction_type": "debit",
+      "order_id": null
+    }
+  },
+  {
+    "sender": "HSBC",
+    "text": "HSBC: Giao dịch thanh toán bằng thẻ tín dụng XXXX6789 tại LOTTE, số tiền 125,000 VND bị từ chối.",
+    "expected": {
+      "is_transaction": false
+    }
+  },
+  {
+    "sender": "HSBC",
+    "text": "HSBC: Your card ending XXXX6789 was charged VND 125,000 at LOTTE. Transaction declined.",
+    "expected": {
+      "is_transaction": false
+    }
+  },
+  {
+    "sender": "HSBC",
+    "text": "HSBC: Thẻ tín dụng XXXX6789 đã thực hiện giao dịch tại LOTTE với số tiền VND 125,000.",
+    "expected": {
+      "is_transaction": true,
+      "bank_code": "HSBC",
+      "amount": 125000,
+      "transaction_type": "debit",
+      "order_id": null,
+      "description": "LOTTE"
+    }
+  },
+  {
+    "sender": "HSBC",
+    "text": "HSBC: Thanh toán bằng thẻ XXXX6789 tại LOTTE, số tiền 125,000 VND.",
+    "expected": {
+      "is_transaction": true,
+      "bank_code": "HSBC",
+      "amount": 125000,
+      "transaction_type": "debit",
+      "order_id": null
+    }
+  },
+  {
+    "sender": "HSBC",
+    "text": "HSBC: Card ending in XXXX6789 was charged VND 125,000 at LOTTE. Payment refunded.",
+    "expected": {
+      "is_transaction": true,
+      "bank_code": "HSBC",
+      "amount": 125000,
+      "transaction_type": "credit",
+      "order_id": null
+    }
+  },
+  {
+    "sender": "HSBC",
+    "text": "HSBC: TK 0001234567, số tiền 125,000 VND. ND: Giao dịch thanh toán bằng thẻ tín dụng XXXX6789 tại LOTTE.",
+    "expected": {
+      "is_transaction": true,
+      "bank_code": "HSBC",
+      "amount": 125000,
+      "transaction_type": "credit",
+      "order_id": null
+    }
   }
 ]

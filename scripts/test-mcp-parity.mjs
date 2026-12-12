@@ -265,11 +265,16 @@ async function checkAdminFeatures(mf, db, rpc, alerts) {
   await api('settings', 'PUT', { ai_fallback_enabled: true, ai_model: savedModel });
   assert.equal((await api('settings')).data.ai_model, savedModel);
   await checkMailbox(api, db);
+  // Start a fresh simulated minute and stay below the 20 AI calls/minute limit as fixtures grow.
+  let parserOffset = 61_000;
+  async function parseNotice(args) {
+    const result = await rpc('tools/call', { name: 'parse_bank_message', arguments: args }, parserOffset);
+    parserOffset += 4_000;
+    assert.ok(!result.isError, args.text + ' ' + result.content[0].text);
+    return result;
+  }
   for (const { expected, ...notice } of notices) {
-    const result = await rpc('tools/call', {
-      name: 'parse_bank_message',
-      arguments: { ...notice, ai_mode: 'auto', source: 'iphone' },
-    });
+    const result = await parseNotice({ ...notice, ai_mode: 'auto', source: 'iphone' });
     const { parsed, stages } = result.structuredContent;
     assert.equal(stages.workers_ai.invoked, false, notice.text);
     for (const [field, value] of Object.entries(expected)) {
@@ -277,20 +282,12 @@ async function checkAdminFeatures(mf, db, rpc, alerts) {
     }
   }
   for (const text of ['VND1234000', 'ZaloPay 123000', 'Payment received 50000']) {
-    const result = await rpc('tools/call', {
-      name: 'parse_bank_message',
-      arguments: { text, ai_mode: 'auto', source: 'iphone' },
-    });
+    const result = await parseNotice({ text, ai_mode: 'auto', source: 'iphone' });
     assert.equal(result.structuredContent.stages.workers_ai.invoked, true, text);
   }
-  // Run forced AI samples in the next simulated minute, outside the auto-parser rate window.
   for (const orderId of [null, 'DH1024']) {
     const text = 'Thẻ XXXX6789 đã thực hiện giao dịch VND1,234,000 tại LOTTE' + (orderId ? ' |ND: ' + orderId : '');
-    const result = await rpc('tools/call', {
-      name: 'parse_bank_message',
-      arguments: { sender: 'HSBC', text, ai_mode: 'force', source: 'iphone' },
-    }, 61_000);
-    assert.ok(!result.isError, result.content[0].text);
+    const result = await parseNotice({ sender: 'HSBC', text, ai_mode: 'force', source: 'iphone' });
     assert.equal(result.structuredContent.used_ai, true);
     assert.equal(result.structuredContent.parsed.order_id, orderId);
   }

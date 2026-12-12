@@ -821,7 +821,16 @@ pub fn parse_generic_bank_content(
         }
     }
 
-    let mut card_payment = false;
+    // A labelled amount can match before the VND-prefix rule. Infer the card
+    // direction from the notice itself, never from a transfer memo.
+    static HSBC_CHARGE_RE: OnceLock<Regex> = OnceLock::new();
+    let hsbc_charge = code == "HSBC"
+        && HSBC_CHARGE_RE
+            .get_or_init(|| {
+                Regex::new(r"\b(?:thanh toan (?:bang|qua) the|the [^.;\n|]{0,100}\b(?:vua|da) (?:(?:duoc )?su dung tai|thuc hien giao dich)|card [^.;\n|]{0,80}\b(?:was|has been) charged)\b").unwrap()
+            })
+            .is_match(folded_notice_probe);
+    let mut card_payment = hsbc_charge;
     if raw_amount.is_none() {
         static UNSIGNED_CTX_RE: OnceLock<Regex> = OnceLock::new();
         let has_unsigned_tx_context = UNSIGNED_CTX_RE
@@ -920,6 +929,21 @@ pub fn parse_generic_bank_content(
                 card_payment = true;
                 return Some(c[1].to_string());
             }
+            if hsbc_charge {
+                static HSBC_VND_RE: OnceLock<Regex> = OnceLock::new();
+                static HSBC_SUFFIX_RE: OnceLock<Regex> = OnceLock::new();
+                let charge = HSBC_VND_RE
+                    .get_or_init(|| Regex::new(r"\b(?:charged|so tien)\s*:?\s*vnd\s*([0-9]{1,3}(?:[.,][0-9]{3})+|[0-9]{4,12})(?:$|[\s|;]|[.,](?:\s|$))").unwrap())
+                    .captures(folded_notice_probe)
+                    .or_else(|| {
+                        HSBC_SUFFIX_RE
+                            .get_or_init(|| Regex::new(r"\bcharged\s+([0-9]{1,3}(?:[.,][0-9]{3})+|[0-9]{4,12})\s*vnd\b").unwrap())
+                            .captures(folded_notice_probe)
+                    });
+                if let Some(c) = charge {
+                    return Some(c[1].to_string());
+                }
+            }
             if has_unsigned_tx_context {
                 extract_unsigned_vnd_amount(probe)
             } else {
@@ -990,7 +1014,7 @@ pub fn parse_generic_bank_content(
         static CARD_RE: OnceLock<Regex> = OnceLock::new();
         res.account_number = CARD_RE
             .get_or_init(|| {
-                Regex::new(r"(?i)(?:th[eẻ](?:\s+t[ií]n\s+d[uụ]ng)?|card)[\s:]+([0-9]{0,8}[X*]{1,16}[0-9]{3,6})\b").unwrap()
+                Regex::new(r"(?i)(?:th[eẻ](?:\s+t[ií]n\s+d[uụ]ng)?(?:\s+HSBC)?(?:\s+c[uủ]a\s+qu[yý]\s+kh[aá]ch)?(?:\s+s[oố])?|card(?:\s+ending(?:\s+in)?)?)[\s:]+([0-9]{0,8}[X*]{1,16}[0-9]{3,6})\b").unwrap()
             })
             .captures(&clean)
             .map(|c| c[1].to_ascii_uppercase());
@@ -1090,7 +1114,7 @@ pub fn parse_generic_bank_content(
         static MERCHANT_RE: OnceLock<Regex> = OnceLock::new();
         res.description = MERCHANT_RE
             .get_or_init(|| {
-                Regex::new(r"(?i)\bt[aạ]i\s+([^\n\r.|]{2,80}?)(?:\s+(?:v[aà]o|ng[aà]y|HA)\b|\s*[.,|]|$)").unwrap()
+                Regex::new(r"(?i)\b(?:t[aạ]i|at)\s+([^\n\r.|]{2,80}?)(?:\s+(?:v[aà]o|ng[aà]y|HA|on|v[oớ]i\s+s[oố]\s+ti[eề]n)\b|\s*[.,|]|$)").unwrap()
             })
             .captures(&clean)
             .map(|c| c[1].trim().to_string());
@@ -1139,6 +1163,11 @@ pub fn parse_generic_bank_content(
 
     static CREDIT_CUE_RE: OnceLock<Regex> = OnceLock::new();
     static DEBIT_CUE_RE: OnceLock<Regex> = OnceLock::new();
+    static HSBC_REFUND_RE: OnceLock<Regex> = OnceLock::new();
+    let hsbc_refund = hsbc_charge
+        && HSBC_REFUND_RE
+            .get_or_init(|| Regex::new(r"\b(?:refund(?:ed)?|reversed|reversal|credited)\b").unwrap())
+            .is_match(folded_notice_probe);
     let has_credit_cue = CREDIT_CUE_RE
         .get_or_init(|| {
             Regex::new(
@@ -1146,7 +1175,8 @@ pub fn parse_generic_bank_content(
             )
             .unwrap()
         })
-        .is_match(&stripped_notice_probe);
+        .is_match(&stripped_notice_probe)
+        || hsbc_refund;
     let has_debit_cue = DEBIT_CUE_RE
         .get_or_init(|| {
             Regex::new(
