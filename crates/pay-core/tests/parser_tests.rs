@@ -531,3 +531,31 @@ fn acb_real_world_tk_vnd_variants_without_false_sender_or_gd_hijack() {
         Some("AUTO8B3A8C4886")
     );
 }
+
+#[test]
+fn acb_direction_comes_from_bank_fields_only() {
+    for (sign, memo, expected) in [
+        ("-", "THANH TOAN THE CREDIT", TransactionDirection::Debit),
+        ("-", "GHI CO DH1234", TransactionDirection::Debit),
+        ("-", "Ghi có +900,000 VND", TransactionDirection::Debit),
+        ("+", "GHI NO DH1234", TransactionDirection::Credit),
+        ("+", "DEBIT -500,000", TransactionDirection::Credit),
+    ] {
+        for currency in ["(VND)", "( VND )", " ( vnd)", "(\u{a0}VND\u{a0})"] {
+            let text = format!("TK 01020304{currency} {sign} 2,000.00 lúc 22:19:31 01/12/2026. Số dư 74,611. GD: {memo}");
+            let tx = parse_bank_notification("", None, &text, None);
+            assert_eq!(tx.bank_code, "ACB");
+            assert_eq!(tx.account_number.as_deref(), Some("01020304"));
+            assert_eq!(tx.transaction_type, expected, "{text}");
+            assert_eq!(tx.amount, 2000);
+            assert_eq!(tx.balance_after, Some(74611));
+            assert_eq!(tx.description.as_deref(), Some(memo));
+            assert_eq!(tx.transaction_date.as_deref(), Some("2026-12-01T22:19:31+07:00"));
+            assert!(!pay_core::ai_classifier::should_invoke_ai_fallback(&tx, "", &text));
+        }
+    }
+    let text = "ACB trân trọng thông báo tài khoản 10203040. Giao dịch mới nhất: Ghi nợ 2,000 VND. Nội dung giao dịch: CREDIT DH1234";
+    let tx = parse_bank_notification("", None, text, None);
+    assert_eq!(tx.amount, 2000);
+    assert_eq!(tx.transaction_type, TransactionDirection::Debit);
+}

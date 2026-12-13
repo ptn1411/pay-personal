@@ -424,6 +424,7 @@ fn universal_parser_acb_preset_matches_with_and_without_dots() {
     let prefixes = vec!["DH".to_string(), "ORD".to_string(), "PAY".to_string()];
 
     for payload in [
+        "ACB: TK 26420041 ( VND ) + 360,000 luc 20:57 08/12/2026. So du 43,914,325. GD: GHI NO AUTO8B3A8C4886",
         "ACB: TK 26420041(VND) + 360,000 luc 20:57 08/12/2026. So du 43,914,325. GD: 160925989257 0377733251 AUTO8B3A8C4886 GD 6342BIDVELQ4BYZI 081226-20:57:27",
         "ACB: TK 26420041(VND) + 360,000 luc 20:57 08/12/2026 So du 43,914,325. GD: 160925989257 0377733251 AUTO8B3A8C4886 GD 6342BIDVELQ4BYZI 081226-20:57:27",
         "ACB: TK 26420041(VND) + 360,000 luc 20:57 08/12/2026 So du 43,914,325 GD: 160925989257 0377733251 AUTO8B3A8C4886 GD 6342BIDVELQ4BYZI 081226-20:57:27",
@@ -441,6 +442,7 @@ fn universal_parser_acb_preset_matches_with_and_without_dots() {
         assert!(res.matched, "preset should match: {payload}");
         assert_eq!(res.normalized.amount, Some(360000.0));
         assert_eq!(res.normalized.balance, Some(43914325.0));
+        assert_eq!(res.normalized.direction, UniversalDirection::In);
         assert_eq!(res.normalized.account.as_deref(), Some("26420041"));
         assert_eq!(res.order_id.as_deref(), Some("AUTO8B3A8C4886"));
     }

@@ -302,22 +302,11 @@ pub fn parse_acb_email(
 
     let mut raw_amount: Option<String> = None;
     let mut raw_balance: Option<String> = None;
-    let mut direction_hint: Option<TransactionDirection> = None;
-
-    static CREDIT_RE: OnceLock<Regex> = OnceLock::new();
-    static DEBIT_RE: OnceLock<Regex> = OnceLock::new();
-    let credit_re = CREDIT_RE.get_or_init(|| Regex::new(r"(?i)ghi c[oó]|credit").unwrap());
-    let debit_re = DEBIT_RE.get_or_init(|| Regex::new(r"(?i)ghi n[oợ]|debit").unwrap());
 
     for (raw_key, val) in &table_fields {
         let k = normalize_key(raw_key);
         if k.contains("giaodichmoinhat") || k.contains("latesttransaction") {
             raw_amount = Some(val.clone());
-            if credit_re.is_match(val) {
-                direction_hint = Some(TransactionDirection::Credit);
-            } else if debit_re.is_match(val) {
-                direction_hint = Some(TransactionDirection::Debit);
-            }
         } else if k.contains("noidung") || k.contains("content") {
             res.description = Some(val.trim().to_string());
         } else if k.contains("sodumoi") || k.contains("updatedaccountbalance") {
@@ -327,15 +316,22 @@ pub fn parse_acb_email(
 
     // ACB SMS / App Push header:
     // "ACB: TK 10203040(VND) + 250,000 luc 09:15 03/12/2026. So du 15,250,000. GD: ..."
+    // Only the bank's amount field can supply a direction. Never inspect the memo.
+    static MEMO_RE: OnceLock<Regex> = OnceLock::new();
+    let clean_text = clean_text.replace(['\u{00a0}', '\u{202f}'], " ");
+    let header = MEMO_RE
+        .get_or_init(|| Regex::new(r"(?i)\bGD\s*:|(?:n[oộ]i dung giao d[iị]ch|content)\s*:").unwrap())
+        .find(&clean_text)
+        .map_or(clean_text.as_str(), |m| &clean_text[..m.start()]);
     static SMS_HDR_RE: OnceLock<Regex> = OnceLock::new();
     let sms_hdr_caps = SMS_HDR_RE
         .get_or_init(|| {
             Regex::new(
-                r"(?i)\bTK\s+([0-9xX*]{6,19})(?:\s*\(([A-Za-z]{3})\))?\s*([+-]\s*[0-9][0-9.,]*)\s*(?:VND|vnd|đ|Đ|₫)?(?:\s+(?:luc|lúc)\s+(\d{1,2}:\d{2}(?::\d{2})?[,\s]+\d{1,2}[/-]\d{1,2}[/-]\d{2,4}|\d{1,2}[/-]\d{1,2}[/-]\d{2,4}[,\s]+\d{1,2}:\d{2}(?::\d{2})?|[^\r\n.]+))?",
+                r"(?i)\bTK\s+([0-9xX*]{6,19})(?:\s*\(\s*([A-Za-z]{3})\s*\))?\s*([+-]\s*[0-9][0-9.,]*)\s*(?:VND|vnd|đ|Đ|₫)?(?:\s+(?:luc|lúc)\s+(\d{1,2}:\d{2}(?::\d{2})?[,\s]+\d{1,2}[/-]\d{1,2}[/-]\d{2,4}|\d{1,2}[/-]\d{1,2}[/-]\d{2,4}[,\s]+\d{1,2}:\d{2}(?::\d{2})?|[^\r\n.]+))?",
             )
             .unwrap()
         })
-        .captures(&clean_text);
+        .captures(header);
     let mut sms_luc_date: Option<String> = None;
     if let Some(ref c) = sms_hdr_caps {
         if res.account_number.is_none() {
@@ -352,20 +348,13 @@ pub fn parse_acb_email(
         if let Some(c) = RE
             .get_or_init(|| {
                 Regex::new(
-                    r"(?i)(?:giao d[iị]ch m[oớ]i nh[aấ]t|latest transaction)[:\s]*(?:ghi c[oó]|ghi n[oợ]|credit|debit)?[:\s]*([+-]?\s*[0-9.,]{1,20}\s*(?:đ|vnd|d)?)",
+                    r"(?i)(?:giao d[iị]ch m[oớ]i nh[aấ]t|latest transaction)[:\s]*((?:ghi c[oó]|ghi n[oợ]|credit|debit)?[:\s]*[+-]?\s*[0-9.,]{1,20}\s*(?:đ|vnd|d)?)",
                 )
                 .unwrap()
             })
-            .captures(&clean_text)
+            .captures(header)
         {
             raw_amount = Some(c[1].to_string());
-        }
-    }
-    if direction_hint.is_none() {
-        if credit_re.is_match(&clean_text) {
-            direction_hint = Some(TransactionDirection::Credit);
-        } else if debit_re.is_match(&clean_text) {
-            direction_hint = Some(TransactionDirection::Debit);
         }
     }
     if raw_balance.is_none() {
@@ -519,13 +508,18 @@ pub fn parse_acb_email(
         }
     }
 
-    let (amt, amt_dir) = parse_numeric_vnd(raw_amount.as_deref());
+    static SIGNED_AMOUNT: OnceLock<Regex> = OnceLock::new();
+    let amount_field = raw_amount.as_deref().map(|raw| {
+        SIGNED_AMOUNT
+            .get_or_init(|| Regex::new(r"[+-]\s*[0-9][0-9.,]*").unwrap())
+            .find(raw)
+            .map_or(raw, |m| m.as_str())
+    });
+    let (amt, amt_dir) = parse_numeric_vnd(amount_field);
     let (bal, _) = parse_numeric_vnd(raw_balance.as_deref());
     res.amount = amt;
     res.balance_after = if bal > 0 { Some(bal) } else { None };
-    res.transaction_type = direction_hint
-        .or(amt_dir)
-        .unwrap_or(TransactionDirection::Credit);
+    res.transaction_type = amt_dir.unwrap_or(TransactionDirection::Credit);
     res.order_id = extract_order_id(res.description.as_deref(), custom_prefixes, None)
         .or_else(|| extract_order_id(Some(&clean_text), custom_prefixes, None));
     res.is_transaction = res.amount > 0;

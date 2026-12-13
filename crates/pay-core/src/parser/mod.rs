@@ -38,7 +38,8 @@ pub fn parse_bank_email(
     } else {
         html_to_clean_text(&html)
     };
-    let body_probe: String = body_src.chars().take(800).collect::<String>().to_lowercase();
+    let body_probe = body_src.chars().take(800).collect::<String>()
+        .replace(['\u{00a0}', '\u{202f}'], " ").to_lowercase();
 
     if header_probe.contains("cake.vn")
         || header_probe.contains("[cake]")
@@ -58,7 +59,7 @@ pub fn parse_bank_email(
     let acb_prefix_re = ACB_BODY_PREFIX_RE.get_or_init(|| Regex::new(r"(?m)^\s*acb\s*:").unwrap());
     let acb_tk_prefix_re = ACB_TK_PREFIX_RE.get_or_init(|| Regex::new(r"\bacb\s*:\s*tk\b").unwrap());
     let acb_tk_re = ACB_TK_VND_RE
-        .get_or_init(|| Regex::new(r"\btk\s+[0-9x*]{6,19}\s*\(vnd\)\s*[+-]").unwrap());
+        .get_or_init(|| Regex::new(r"\btk\s+[0-9x*]{6,19}\s*\(\s*vnd\s*\)\s*[+-]").unwrap());
     if header_probe.contains("acb.com.vn")
         || acb_word_re.is_match(&header_probe)
         || body_probe.contains("acb trân trọng thông báo")

@@ -5,9 +5,11 @@ use super::{
     DbError, DbExecutor, DbRow, DbValue,
 };
 use crate::crypto::{generate_random_secret, sha256_hex};
-use crate::parser::{parse_bank_notification, split_notification_batch};
+use crate::parser::{parse_bank_notification, split_notification_batch, to_nfc};
 use crate::types::TransactionDirection;
+use regex_lite::Regex;
 use serde::{Deserialize, Serialize};
+use std::sync::OnceLock;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum DeviceError {
@@ -211,13 +213,37 @@ pub async fn observe(
         parsed.reference_code.as_deref().unwrap_or(""), msg, &account, parsed.amount,
         parsed.order_id.as_deref().unwrap_or(""),
     );
-    let receipt = reference.as_ref().map(|r| sha256_hex(&format!("{bank}:{account}:{r}")));
+    // Only collapse complete ACB push replays in the review inbox.
+    // This digest is never a bank reference or evidence for settlement.
+    let receipt = if let Some(r) = &reference {
+        Some(sha256_hex(&format!("{bank}:{account}:{r}")))
+    } else if bank == "ACB" && parsed.reference_code.is_none() && parsed.description.is_some() {
+        static PUSH: OnceLock<Regex> = OnceLock::new();
+        let normalized = to_nfc(Some(msg))
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        let push = PUSH.get_or_init(|| {
+            Regex::new(r"(?i)\bTK [0-9]{6,19} *\( *VND *\) *\+ *[0-9.,]+ *(?:VND|đ|₫)? l[uú]c (\d{1,2}:\d{2}(?::\d{2})?[, ]+\d{1,2}[/-]\d{1,2}[/-]\d{2,4})\.? S[oố] d[uư] *:? *[0-9.,]+ GD *: *(.+)$").unwrap()
+        });
+        match (
+            &parsed.transaction_date,
+            parsed.balance_after,
+            push.captures(&normalized),
+        ) {
+            (Some(_), Some(balance), Some(caps)) => Some(sha256_hex(&format!(
+                "acb-push-v1|{account}|{}|{}|{balance}|{}", parsed.amount, &caps[1], &caps[2]
+            ))),
+            _ => None,
+        }
+    } else {
+        None
+    };
     let tail = reference.as_ref().map_or("", |r| &r[r.len() - 4..]);
     let event = sha256_hex(&input.event_id);
     let body = sha256_hex(msg);
     // Bind event ID and any second-device alias in one write. The first
     // observation owns receipt_hash; later aliases retain only duplicate_of.
-    // No reference means no cross-event merging, even for equal instalments.
     let inserted = db.query_one(
         &format!("INSERT INTO iphone_observations
                     (device_id,event_hash,payload_hash,receipt_hash,duplicate_of,amount,reference_tail,received_at)

@@ -185,3 +185,39 @@ fn missing_reference_does_not_merge_two_distinct_events() {
         assert!(rows.iter().all(|row| row_str_or_empty(row, "reference_tail").is_empty()));
     });
 }
+
+#[test]
+fn acb_complete_push_replay_needs_more_than_equal_amounts() {
+    block_on(async {
+        let db = SqliteTestDb::new_migrated();
+        seed(&db).await;
+        let (_, a) = key(&db, 1, 41).await;
+        let (_, b) = key(&db, 1, 42).await;
+        let (_, c) = key(&db, 2, 43).await;
+        let sms = "TK 10203040(VND) + 2,000 luc 22:19 01/12/2026. So du 74,611. GD: GHI NO DH1234";
+        let weak = sms.replace(" So du 74,611.", "");
+        for (token, id, text, status) in [
+            (&a, "acb-sms-01", sms.to_string(), "review"),
+            (&a, "acb-sms-02", sms.to_string(), "duplicate"),
+            (&b, "acb-sms-03", sms.replace("(VND)", "( VND )"), "duplicate"),
+            (&a, "acb-sms-04", sms.replace("74,611", "76,611"), "review"),
+            (&a, "acb-sms-05", sms.replace("22:19", "22:20"), "review"),
+            (&a, "acb-sms-06", sms.replace("DH1234", "DH1235"), "review"),
+            (&c, "acb-sms-07", sms.replace("10203040", "99203040"), "review"),
+            (&a, "acb-sms-09", weak.clone(), "review"),
+            (&b, "acb-sms-10", weak, "review"),
+            (&a, "acb-sms-11", sms.replace("luc 22:19", "lúc 22:19:31"), "review"),
+            (&b, "acb-sms-12", sms.replace("luc 22:19", "lúc 22:19:31"), "duplicate"),
+        ] {
+            assert_eq!(submit(&db, token, notification(id, &text), NOW).await, Ok(status), "{id}");
+        }
+        let debit = sms.replace('+', "-").replace("GHI NO", "CREDIT");
+        assert_eq!(submit(&db, &a, notification("acb-sms-08", &debit), NOW).await, Err(DeviceError::Mismatch));
+        let changed = sms.replace("74,611", "76,611");
+        assert_eq!(submit(&db, &b, notification("acb-sms-03", &changed), NOW).await, Err(DeviceError::Conflict));
+        let rows = iphone::list(&db, NOW).await.unwrap().observations;
+        assert_eq!(rows.len(), 8);
+        assert!(rows.iter().all(|row| row_str_or_empty(row, "reference_tail").is_empty()));
+        assert!(db.query_all("SELECT * FROM transactions", &[]).await.unwrap().is_empty());
+    });
+}
