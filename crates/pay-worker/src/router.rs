@@ -500,6 +500,15 @@ async fn normalize_router_response(mut resp: Response<Body>) -> Response<Body> {
     resp
 }
 
+fn docs_shell_uri(method: &Method, uri: &http::Uri) -> Option<http::Uri> {
+    if !matches!(*method, Method::GET | Method::HEAD) || !matches!(uri.path(), "/docs" | "/docs/") {
+        return None;
+    }
+    let mut parts = uri.clone().into_parts();
+    parts.path_and_query = Some(http::uri::PathAndQuery::from_static("/"));
+    http::Uri::from_parts(parts).ok()
+}
+
 #[worker::send]
 async fn fallback_handler(
     State(state): State<AppState>,
@@ -530,10 +539,22 @@ async fn fallback_handler(
     }
 
     if let Some(assets) = state.env.assets() {
-        let _ = method;
         let (parts, _body) = req.into_parts();
+        let shell = docs_shell_uri(&method, &parts.uri).map(|uri| {
+            let mut shell = parts.clone();
+            shell.uri = uri;
+            Request::from_parts(shell, worker::Body::empty())
+        });
         let worker_req = Request::from_parts(parts, worker::Body::empty());
         if let Ok(mut asset_res) = assets.fetch_request(worker_req).await {
+            // Some static bindings do not provide Workers Assets' SPA fallback.
+            if asset_res.status() == StatusCode::NOT_FOUND {
+                if let Some(shell) = shell {
+                    if let Ok(res) = assets.fetch_request(shell).await {
+                        asset_res = res;
+                    }
+                }
+            }
             apply_security_headers(asset_res.headers_mut());
             if path == "/sw.js" {
                 asset_res.headers_mut().insert(
@@ -563,4 +584,33 @@ async fn fallback_handler(
         StatusCode::OK,
         &[],
     )
+}
+
+#[cfg(test)]
+mod docs_tests {
+    use super::*;
+
+    #[test]
+    fn only_docs_get_and_head_can_fall_back_to_the_same_origin_shell() {
+        for path in ["/docs?view=api", "/docs/"] {
+            let uri = format!("https://demo.invalid:7443{path}").parse().unwrap();
+            for method in [Method::GET, Method::HEAD] {
+                let shell = docs_shell_uri(&method, &uri).unwrap();
+                assert_eq!(shell, "https://demo.invalid:7443/");
+            }
+            assert_eq!(docs_shell_uri(&Method::POST, &uri), None);
+        }
+        assert_eq!(docs_shell_uri(&Method::GET, &"/docs/x.js".parse().unwrap()), None);
+    }
+
+    #[test]
+    fn public_spec_describes_the_native_stream_and_links() {
+        let spec = pay_core::open_api::build_open_api_v1_spec("https://demo.invalid", "Demo");
+        assert_eq!(spec["openapi"], "3.1.0");
+        let paths = &spec["paths"];
+        let summary = paths["/api/v1/stream"]["get"]["summary"].as_str().unwrap();
+        assert!(summary.contains("links:read"));
+        assert!(paths["/api/v1/payment-links"]["get"].is_object());
+        assert!(paths["/api/v1/transactions"]["get"].is_object());
+    }
 }

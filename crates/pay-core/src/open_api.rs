@@ -489,7 +489,7 @@ pub fn build_open_api_v1_spec(origin: &str, app_title: &str) -> Value {
         "info": {
             "title": format!("{app_title} — Open API & Realtime Stream v1"),
             "version": APP_VERSION,
-            "description": "Scoped REST & WebSocket Hibernation API for Pay Personal. Zero idle compute on Cloudflare Free."
+            "description": "Scoped REST & WebSocket Hibernation API for Pay Personal. Hibernation can reduce idle duration charges; plan limits still apply."
         },
         "servers": [
             { "url": clean_origin, "description": "HTTPS REST API" },
@@ -509,7 +509,7 @@ pub fn build_open_api_v1_spec(origin: &str, app_title: &str) -> Value {
             },
             "/api/v1/stream": {
                 "get": {
-                    "summary": "WebSocket Hibernation Realtime Stream (events:stream or transactions:read)",
+                    "summary": "WebSocket Hibernation Realtime Stream (events:stream, transactions:read or links:read)",
                     "description": "Upgrade to WebSocket. Authenticate via Authorization: Bearer ppk_..., X-Api-Key: ppk_..., or Sec-WebSocket-Protocol: pay-v1, ppk_.... Pass ?since_id=N to replay up to 100 missed events from DO SQLite.",
                     "parameters": [
                         {

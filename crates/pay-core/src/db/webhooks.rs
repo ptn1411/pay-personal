@@ -3,6 +3,7 @@ use crate::db::executor::{
     DbStatement, DbValue,
 };
 use crate::db::schema::ensure_schema;
+use crate::dispatcher::direct::{self, DirectConfig};
 use crate::openai_compat::is_masked_secret_placeholder;
 use crate::ssrf::assert_allowed_webhook_url;
 use crate::types::{
@@ -32,6 +33,8 @@ pub fn map_webhook_row(row: &DbRow) -> WebhookRule {
     let payload_format = match row_opt_str(row, "payload_format").as_deref() {
         Some("standard") => WebhookPayloadFormat::Standard,
         Some("custom") => WebhookPayloadFormat::Custom,
+        Some("lark") => WebhookPayloadFormat::Lark,
+        Some("ladipage") => WebhookPayloadFormat::LadiPage,
         _ => WebhookPayloadFormat::Sepay,
     };
     let auth_type = match row_opt_str(row, "auth_type").as_deref() {
@@ -113,21 +116,32 @@ pub async fn get_webhook_by_id(
 ) -> Result<Option<WebhookRule>, DbError> {
     ensure_schema(db, now_iso).await?;
     let row = db
-        .query_one("SELECT * FROM webhooks WHERE id = ?", &[DbValue::Integer(id)])
+        .query_one(
+            "SELECT * FROM webhooks WHERE id = ?",
+            &[DbValue::Integer(id)],
+        )
         .await?;
     Ok(row.as_ref().map(map_webhook_row))
+}
+
+// Distinguish an omitted field (preserve on PATCH) from an explicit null (clear).
+fn nullable_field<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    Ok(Some(Option::<String>::deserialize(d)?.unwrap_or_default()))
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct WebhookInput {
     pub name: Option<String>,
+    #[serde(default, deserialize_with = "nullable_field")]
     pub url: Option<String>,
     pub http_method: Option<String>,
     pub payload_format: Option<String>,
     pub auth_type: Option<String>,
+    #[serde(default, deserialize_with = "nullable_field")]
     pub secret_key: Option<String>,
     pub api_key: Option<String>,
     pub extra_headers: Option<String>,
+    #[serde(default, deserialize_with = "nullable_field")]
     pub custom_template: Option<String>,
     pub filter_type: Option<String>,
     pub filter_banks: Option<serde_json::Value>,
@@ -139,7 +153,10 @@ pub struct WebhookInput {
     pub is_active: Option<bool>,
 }
 
-fn sanitize_string_array_val(val: Option<&serde_json::Value>, field: &str) -> Result<Vec<String>, String> {
+fn sanitize_string_array_val(
+    val: Option<&serde_json::Value>,
+    field: &str,
+) -> Result<Vec<String>, String> {
     let Some(v) = val else {
         return Ok(Vec::new());
     };
@@ -165,7 +182,11 @@ fn parse_nonneg_i64(val: Option<&serde_json::Value>, fallback: i64) -> i64 {
     match val {
         Some(serde_json::Value::Number(n)) => n
             .as_i64()
-            .or_else(|| n.as_f64().filter(|f| f.is_finite()).map(|f| f.round() as i64))
+            .or_else(|| {
+                n.as_f64()
+                    .filter(|f| f.is_finite())
+                    .map(|f| f.round() as i64)
+            })
             .unwrap_or(fallback)
             .max(0),
         Some(serde_json::Value::String(s)) => s
@@ -188,7 +209,10 @@ pub async fn create_webhook(
         .await
         .map_err(|e| e.to_string())?;
     let payload_format = input.payload_format.as_deref().unwrap_or("sepay");
-    if !matches!(payload_format, "sepay" | "standard" | "custom") {
+    if !matches!(
+        payload_format,
+        "sepay" | "standard" | "custom" | "lark" | "ladipage"
+    ) {
         return Err("Định dạng payload_format không hợp lệ".to_string());
     }
     let auth_type = input.auth_type.as_deref().unwrap_or("hmac");
@@ -202,8 +226,20 @@ pub async fn create_webhook(
     let filter_banks = sanitize_string_array_val(input.filter_banks.as_ref(), "filter_banks")?;
     let code_prefixes = sanitize_string_array_val(input.code_prefixes.as_ref(), "code_prefixes")?;
     let min_amount = parse_nonneg_i64(input.min_amount.as_ref(), 0);
-    let name = input.name.as_deref().unwrap_or("Webhook").trim().to_string();
-    let url = input.url.as_deref().unwrap_or("").trim().to_string();
+    let name = input
+        .name
+        .as_deref()
+        .unwrap_or("Webhook")
+        .trim()
+        .to_string();
+    let url = if payload_format == "ladipage" {
+        if input.url.is_some() {
+            return Err("URL LadiPage chỉ được cấu hình trong Worker.".into());
+        }
+        "ladipage:disabled".to_string()
+    } else {
+        input.url.as_deref().unwrap_or("").trim().to_string()
+    };
     let method = input
         .http_method
         .as_deref()
@@ -217,6 +253,25 @@ pub async fn create_webhook(
         .filter(|s| !s.is_empty())
         .map(ToString::to_string);
 
+    let secret = input.secret_key.as_deref().filter(|s| !s.is_empty());
+    let template = input.custom_template.as_deref().filter(|s| !s.is_empty());
+    DirectConfig {
+        format: payload_format,
+        url: &url,
+        method: &method,
+        auth: auth_type,
+        secret,
+        extra: input.api_key.is_some()
+            || input.extra_headers.is_some()
+            || input.require_sepay_ack == Some(true),
+        template,
+        banks: &filter_banks,
+        account: filter_acc.as_deref(),
+        credit_only: filter_type == "credit",
+        prefixes: &code_prefixes,
+    }
+    .validate()?;
+    let enabled = !matches!(payload_format, "lark" | "ladipage") && input.is_active.unwrap_or(true);
     let res = db
         .execute(
             r#"INSERT INTO webhooks (
@@ -231,22 +286,28 @@ pub async fn create_webhook(
                 DbValue::Text(method),
                 DbValue::Text(payload_format.to_string()),
                 DbValue::Text(auth_type.to_string()),
-                DbValue::from(input.secret_key.clone()),
+                DbValue::from(secret),
                 DbValue::from(input.api_key.clone()),
                 DbValue::from(input.extra_headers.clone()),
-                DbValue::from(input.custom_template.clone()),
+                DbValue::from(template),
                 DbValue::Text(filter_type.to_string()),
                 DbValue::Text(serde_json::to_string(&filter_banks).unwrap_or_else(|_| "[]".into())),
                 DbValue::from(filter_acc),
-                DbValue::Text(serde_json::to_string(&code_prefixes).unwrap_or_else(|_| "[]".into())),
-                DbValue::Integer(if input.only_with_code == Some(true) { 1 } else { 0 }),
+                DbValue::Text(
+                    serde_json::to_string(&code_prefixes).unwrap_or_else(|_| "[]".into()),
+                ),
+                DbValue::Integer(if input.only_with_code == Some(true) {
+                    1
+                } else {
+                    0
+                }),
                 DbValue::Integer(min_amount),
                 DbValue::Integer(if input.require_sepay_ack == Some(true) {
                     1
                 } else {
                     0
                 }),
-                DbValue::Integer(if input.is_active.unwrap_or(true) { 1 } else { 0 }),
+                DbValue::Integer(if enabled { 1 } else { 0 }),
                 DbValue::Text(now_iso.to_string()),
                 DbValue::Text(now_iso.to_string()),
             ],
@@ -268,6 +329,17 @@ pub async fn update_webhook(
     now_iso: &str,
     allow_local: bool,
 ) -> Result<Option<WebhookRule>, String> {
+    update_webhook_with_ladi(db, id, patch, now_iso, allow_local, None).await
+}
+
+pub async fn update_webhook_with_ladi(
+    db: &dyn DbExecutor,
+    id: i64,
+    patch: &WebhookInput,
+    now_iso: &str,
+    allow_local: bool,
+    ladi_url: Option<&str>,
+) -> Result<Option<WebhookRule>, String> {
     let Some(existing) = get_webhook_by_id(db, id, now_iso)
         .await
         .map_err(|e| e.to_string())?
@@ -275,14 +347,18 @@ pub async fn update_webhook(
         return Ok(None);
     };
 
-    let existing_fmt = match existing.payload_format {
-        WebhookPayloadFormat::Sepay => "sepay",
-        WebhookPayloadFormat::Standard => "standard",
-        WebhookPayloadFormat::Custom => "custom",
-    };
+    let existing_fmt = existing.payload_format.as_webhook_str();
     let payload_format = patch.payload_format.as_deref().unwrap_or(existing_fmt);
-    if !matches!(payload_format, "sepay" | "standard" | "custom") {
+    if !matches!(
+        payload_format,
+        "sepay" | "standard" | "custom" | "lark" | "ladipage"
+    ) {
         return Err("Định dạng payload_format không hợp lệ".to_string());
+    }
+    if payload_format != existing_fmt
+        && (existing.payload_format.is_direct() || matches!(payload_format, "lark" | "ladipage"))
+    {
+        return Err("Tạo kết nối riêng khi đổi dịch vụ.".into());
     }
 
     let existing_auth = match existing.auth_type {
@@ -326,7 +402,7 @@ pub async fn update_webhook(
         .unwrap_or(&existing.name)
         .trim()
         .to_string();
-    let url = patch
+    let mut url = patch
         .url
         .as_deref()
         .unwrap_or(&existing.url)
@@ -350,6 +426,28 @@ pub async fn update_webhook(
         .filter(|s| !is_masked_secret_placeholder(s))
         .map(ToString::to_string);
 
+    let is_active = patch.is_active.unwrap_or(existing.is_active);
+    if payload_format == "ladipage" {
+        if patch.url.is_some() {
+            return Err("URL LadiPage chỉ được cấu hình trong Worker.".into());
+        }
+        if is_active {
+            let pin = direct::pin(direct::ladi_endpoint(ladi_url)?);
+            if existing.is_active && existing.url != pin {
+                return Err("URL đã đổi. Hãy tắt, kiểm tra và bật lại kết nối.".into());
+            }
+            url = pin;
+        }
+    }
+    if payload_format == "lark"
+        && url != existing.url
+        && auth_type == "hmac"
+        && clean_patch_secret
+            .as_deref()
+            .is_none_or(|s| s.trim().is_empty())
+    {
+        return Err("Vui lòng nhập lại khóa của bot Lark mới.".into());
+    }
     if patch.url.is_some() {
         let old_origin = assert_allowed_webhook_url(&existing.url, allow_local)
             .ok()
@@ -384,10 +482,16 @@ pub async fn update_webhook(
         }
     }
 
-    let secret_key = clean_patch_secret.or(existing.secret_key);
+    let secret_key = clean_patch_secret
+        .or(existing.secret_key)
+        .filter(|s| !s.is_empty());
     let api_key = clean_patch_api_key.or(existing.api_key);
     let extra_headers = patch.extra_headers.clone().or(existing.extra_headers);
-    let custom_template = patch.custom_template.clone().or(existing.custom_template);
+    let custom_template = patch
+        .custom_template
+        .clone()
+        .or(existing.custom_template)
+        .filter(|s| !s.is_empty());
     let filter_account = match &patch.filter_account {
         Some(s) => {
             let t = s.trim();
@@ -400,8 +504,23 @@ pub async fn update_webhook(
         None => existing.filter_account,
     };
     let only_with_code = patch.only_with_code.unwrap_or(existing.only_with_code);
-    let require_sepay_ack = patch.require_sepay_ack.unwrap_or(existing.require_sepay_ack);
-    let is_active = patch.is_active.unwrap_or(existing.is_active);
+    let require_sepay_ack = patch
+        .require_sepay_ack
+        .unwrap_or(existing.require_sepay_ack);
+    DirectConfig {
+        format: payload_format,
+        url: &url,
+        method: &method,
+        auth: auth_type,
+        secret: secret_key.as_deref(),
+        extra: api_key.is_some() || extra_headers.is_some() || require_sepay_ack,
+        template: custom_template.as_deref(),
+        banks: &filter_banks,
+        account: filter_account.as_deref(),
+        credit_only: filter_type == "credit",
+        prefixes: &code_prefixes,
+    }
+    .validate()?;
 
     db.execute(
         r#"UPDATE webhooks SET
@@ -448,7 +567,10 @@ pub async fn delete_webhook(db: &dyn DbExecutor, id: i64, now_iso: &str) -> Resu
             "DELETE FROM webhook_deliveries WHERE webhook_id = ?",
             vec![DbValue::Integer(id)],
         ),
-        DbStatement::new("DELETE FROM webhooks WHERE id = ?", vec![DbValue::Integer(id)]),
+        DbStatement::new(
+            "DELETE FROM webhooks WHERE id = ?",
+            vec![DbValue::Integer(id)],
+        ),
     ])
     .await?;
     db.invalidate_dashboard();
@@ -505,24 +627,37 @@ pub async fn create_delivery_lease(
     lease_iso: &str,
     now_iso: &str,
 ) -> Result<i64, DbError> {
-    let res = db
-        .execute(
-            r#"INSERT INTO webhook_deliveries (
-          transaction_id, webhook_id, webhook_name, url, payload_json,
-          status, attempt_number, next_attempt_at, created_at
-        ) VALUES (?, ?, ?, ?, ?, 'pending', 0, ?, ?)"#,
-            &[
-                DbValue::Integer(transaction_id),
-                DbValue::Integer(webhook_id),
-                DbValue::Text(webhook_name.to_string()),
-                DbValue::Text(url.to_string()),
-                DbValue::Text(payload_json.to_string()),
-                DbValue::Text(lease_iso.to_string()),
-                DbValue::Text(now_iso.to_string()),
-            ],
-        )
-        .await?;
-    Ok(res.last_row_id)
+    // An event can match more than one shop rule, or be processed by two Workers.
+    // Keep the first one-shot receipt even when concurrent dispatches overlap.
+    let ecom = url.starts_with("ladipage:");
+    let sql = if ecom {
+        "INSERT INTO webhook_deliveries (transaction_id, webhook_id, webhook_name, url, payload_json,
+            status, attempt_number, next_attempt_at, created_at)
+         SELECT ?, ?, ?, ?, ?, 'pending', 0, ?, ? WHERE NOT EXISTS (
+            SELECT 1 FROM webhook_deliveries WHERE transaction_id=? AND url LIKE 'ladipage:%')"
+    } else {
+        "INSERT INTO webhook_deliveries (transaction_id, webhook_id, webhook_name, url, payload_json,
+            status, attempt_number, next_attempt_at, created_at)
+         VALUES (?, ?, ?, ?, ?, 'pending', 0, ?, ?)"
+    };
+    let mut args = vec![
+        transaction_id.into(),
+        webhook_id.into(),
+        webhook_name.into(),
+        url.into(),
+        payload_json.into(),
+        lease_iso.into(),
+        now_iso.into(),
+    ];
+    if ecom {
+        args.push(transaction_id.into());
+    }
+    let res = db.execute(sql, &args).await?;
+    Ok(if ecom && res.changes == 0 {
+        0
+    } else {
+        res.last_row_id
+    })
 }
 
 pub async fn set_transaction_webhook_status(
@@ -610,7 +745,7 @@ pub async fn reset_deliveries_for_retry_lease(
         .iter()
         .map(|&id| {
             DbStatement::new(
-                "UPDATE webhook_deliveries SET status = 'pending', attempt_number = 0, next_attempt_at = ? WHERE id = ?",
+                "UPDATE webhook_deliveries SET status = 'pending', attempt_number = 0, next_attempt_at = ? WHERE id = ? AND url NOT LIKE 'ladipage:%'",
                 vec![DbValue::Text(lease_iso.to_string()), DbValue::Integer(id)],
             )
         })

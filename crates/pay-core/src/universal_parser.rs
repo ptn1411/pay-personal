@@ -1,5 +1,8 @@
 use crate::banks::find_bank;
-use crate::parser::filters::{extract_order_id, html_to_clean_text, to_nfc};
+use crate::parser::filters::{
+    explicit_zero_balance, extract_order_id, html_to_clean_text, parse_rule_date_time_to_iso, to_nfc,
+    MAX_EXACT_AMOUNT,
+};
 use crate::parser::parse_bank_email;
 use crate::types::{
     BuilderFieldExtractor, MatchedRuleSummary, ParsedTransactionResult, TransactionDirection,
@@ -56,7 +59,7 @@ pub fn sanitize_owner_id(raw: Option<&str>) -> String {
     }
 }
 
-fn is_generic_ios_device_title(raw: &str) -> bool {
+pub(crate) fn is_generic_ios_device_title(raw: &str) -> bool {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(r"(?i)^(?:i\s*phone|ios(?:\s+shortcut)?|ph[ií]m\s+t[aắ]t|shortcuts?)$").unwrap()
@@ -607,13 +610,13 @@ pub fn compile_template_to_regex(template: &str) -> Result<String, String> {
             "amount" => {
                 has_field = true;
                 out.push_str(
-                    r"(?P<amount>[+-]?\s*[0-9]{1,3}(?:[.,][0-9]{3})*(?:[.,][0-9]{1,2})?|[+-]?\s*[0-9]{1,15}(?:[.,][0-9]{1,2})?)",
+                    r"(?P<amount>[+-]?\s*[0-9]{1,3}(?:[.,][0-9]{3})+(?:[.,][0-9]{1,2})?|[+-]?\s*[0-9]{1,15}(?:[.,][0-9]{1,2})?)",
                 );
             }
             "balance" => {
                 has_field = true;
                 out.push_str(
-                    r"(?P<balance>[0-9]{1,3}(?:[.,][0-9]{3})*(?:[.,][0-9]{1,2})?|[0-9]{1,15}(?:[.,][0-9]{1,2})?)",
+                    r"(?P<balance>[0-9]{1,3}(?:[.,][0-9]{3})+(?:[.,][0-9]{1,2})?|[0-9]{1,15}(?:[.,][0-9]{1,2})?)",
                 );
             }
             "account" => {
@@ -638,7 +641,7 @@ pub fn compile_template_to_regex(template: &str) -> Result<String, String> {
             }
             "occurredAt" => {
                 has_field = true;
-                out.push_str(r"(?P<occurredAt>[0-9T:./\s-]{8,32})");
+                out.push_str(r"(?P<occurredAt>[0-9TtZz+:./\s-]{8,35})");
             }
             "senderName" => {
                 has_field = true;
@@ -687,11 +690,11 @@ pub fn compile_template_to_regex(template: &str) -> Result<String, String> {
 fn builder_kind_group(kind: &str) -> &'static str {
     match kind {
         "amount" => {
-            r"([+-]?\s*[0-9]{1,3}(?:[.,][0-9]{3})*(?:[.,][0-9]{1,2})?|[+-]?\s*[0-9]{1,15}(?:[.,][0-9]{1,2})?)"
+            r"([+-]?\s*[0-9]{1,3}(?:[.,][0-9]{3})+(?:[.,][0-9]{1,2})?|[+-]?\s*[0-9]{1,15}(?:[.,][0-9]{1,2})?)"
         }
         "digits" => r"([0-9xX*]{4,24})",
         "token" => r"([A-Za-z0-9_.-]{3,48})",
-        "datetime" => r"([0-9T:./\s-]{8,32})",
+        "datetime" => r"([0-9TtZz+:./\s-]{8,35})",
         _ => r"([^\r\n]+?)",
     }
 }
@@ -724,13 +727,20 @@ fn value_str(map: &serde_json::Map<String, Value>, keys: &[&str]) -> String {
 }
 
 pub fn normalize_notification_input(raw_message: &str, html: &str) -> String {
+    clean_notification_input(raw_message, html).0
+}
+
+fn clean_notification_input(raw_message: &str, html: &str) -> (String, bool) {
     static CTRL_RE: OnceLock<Regex> = OnceLock::new();
-    let src = if !raw_message.trim().is_empty() {
-        raw_message.to_string()
+    let cleaned_html;
+    let src = if raw_message.trim().is_empty() {
+        cleaned_html = html_to_clean_text(html);
+        cleaned_html.as_str()
     } else {
-        html_to_clean_text(html)
+        raw_message
     };
-    let ios_cleaned = strip_ios_notification_artifacts(&src);
+    let ios_cleaned = strip_ios_notification_artifacts(src);
+    let stripped = ios_cleaned != src;
     let nfc = to_nfc(Some(&ios_cleaned))
         .replace('\u{00a0}', " ")
         .replace("\r\n", "\n")
@@ -738,12 +748,8 @@ pub fn normalize_notification_input(raw_message: &str, html: &str) -> String {
     let cleaned = CTRL_RE
         .get_or_init(|| Regex::new(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]").unwrap())
         .replace_all(&nfc, " ");
-    cleaned
-        .chars()
-        .take(MAX_PARSER_INPUT_CHARS)
-        .collect::<String>()
-        .trim()
-        .to_string()
+    let text: String = cleaned.chars().take(MAX_PARSER_INPUT_CHARS).collect();
+    (text.trim().to_string(), stripped)
 }
 
 pub fn adapt_input_source(
@@ -816,7 +822,7 @@ pub fn adapt_input_source_full(
                 }
                 if let Some(ts_sec) = msg_obj.get("date").and_then(|v| v.as_i64()) {
                     if let Some(dt) = chrono::DateTime::from_timestamp(ts_sec, 0) {
-                        occurred_at_hint = Some(dt.to_rfc3339());
+                        occurred_at_hint = Some(dt.to_rfc3339_opts(chrono::SecondsFormat::Millis, true));
                     }
                 }
             } else if obj.contains_key("sms_body")
@@ -1007,18 +1013,7 @@ pub fn adapt_input_source_full(
         raw_message = trimmed_raw;
     }
 
-    let normalized_text = normalize_notification_input(&raw_message, &html);
-    let cleaned_html = if raw_message.trim().is_empty() {
-        html_to_clean_text(&html)
-    } else {
-        String::new()
-    };
-    let pre_strip_source = if raw_message.trim().is_empty() {
-        cleaned_html.as_str()
-    } else {
-        raw_message.as_str()
-    };
-    let stripped_ios_noise = strip_ios_notification_artifacts(pre_strip_source) != pre_strip_source;
+    let (normalized_text, stripped_ios_noise) = clean_notification_input(&raw_message, &html);
 
     AdaptedSourceEnvelope {
         source: if detected_source.is_empty() {
@@ -1107,7 +1102,7 @@ pub fn parse_flexible_amount(raw: Option<&str>) -> (Option<f64>, Option<Universa
         num_str.parse::<f64>().ok()
     };
 
-    let Some(val) = parsed.filter(|v| v.is_finite() && *v > 0.0) else {
+    let Some(val) = parsed.filter(|v| v.is_finite() && *v > 0.0 && *v <= MAX_EXACT_AMOUNT as f64) else {
         return (None, dir_hint);
     };
     let abs_v = val.abs();
@@ -1120,30 +1115,7 @@ pub fn parse_flexible_amount(raw: Option<&str>) -> (Option<f64>, Option<Universa
 }
 
 pub fn parse_flexible_datetime(raw: Option<&str>) -> Option<String> {
-    let val = raw.map(str::trim).filter(|s| !s.is_empty())?;
-    let opt = crate::parser::filters::parse_vn_date_time_to_iso(Some(val));
-    if opt.is_some() {
-        return opt;
-    }
-    static ACB_RE: OnceLock<Regex> = OnceLock::new();
-    if let Some(c) = ACB_RE
-        .get_or_init(|| Regex::new(r"\b(\d{2})(\d{2})(\d{2})-(\d{2}):(\d{2}):(\d{2})\b").unwrap())
-        .captures(val)
-    {
-        let dd: u32 = c[1].parse().ok()?;
-        let mm: u32 = c[2].parse().ok()?;
-        let yy: u32 = c[3].parse().ok()?;
-        if (1..=12).contains(&mm) && (1..=31).contains(&dd) {
-            return Some(format!(
-                "{}-{mm:02}-{dd:02}T{}:{}:{}+07:00",
-                2000 + yy,
-                &c[4],
-                &c[5],
-                &c[6]
-            ));
-        }
-    }
-    None
+    parse_rule_date_time_to_iso(raw)
 }
 
 fn normalize_currency(raw: Option<&str>, default_currency: &str) -> String {
@@ -1228,7 +1200,7 @@ fn extract_via_builder(rule: &UniversalParserRule, text: &str) -> (bool, BTreeMa
             format!(r"{}\s*", escape_regex_literal_with_ws(&ext.prefix, r"\s*"))
         };
         let suf = if ext.suffix.is_empty() {
-            String::new()
+            if ext.kind == "line" { "$".to_string() } else { String::new() }
         } else {
             format!(r"\s*{}", escape_regex_literal_with_ws(&ext.suffix, r"\s*"))
         };
@@ -1380,6 +1352,9 @@ pub fn rule_matches_conditions(
         if !hay.contains(&sf) {
             return Err("sender_mismatch".to_string());
         }
+    }
+    if rule.include_keywords.is_empty() && rule.exclude_keywords.is_empty() {
+        return Ok(());
     }
     let body_lower = format!("{}\n{}\n{}", envelope.sender, envelope.subject, envelope.normalized_text)
         .to_lowercase();
@@ -1599,7 +1574,10 @@ pub fn run_universal_parser_engine(
         }
 
         let (amt_val, amt_dir) = parse_flexible_amount(mapped.get("amount").map(String::as_str));
-        let (bal_val, _) = parse_flexible_amount(mapped.get("balance").map(String::as_str));
+        let balance = mapped.get("balance").map(String::as_str);
+        let bal_val = parse_flexible_amount(balance)
+            .0
+            .or_else(|| balance.filter(|raw| explicit_zero_balance(raw)).map(|_| 0.0));
         let occurred_iso = parse_flexible_datetime(mapped.get("occurredAt").map(String::as_str))
             .or_else(|| parse_flexible_datetime(Some(&envelope.normalized_text)))
             .or_else(|| envelope.occurred_at_hint.clone());

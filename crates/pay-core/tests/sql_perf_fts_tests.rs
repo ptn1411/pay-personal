@@ -1,10 +1,12 @@
 mod support;
 
 use futures_lite::future::block_on;
+use pay_core::db::transactions::DASHBOARD_ACCOUNT_ACTIVITY_SQL;
 use pay_core::db::{
     build_fts_match_query, build_transaction_where, bulk_delete_transactions, ensure_schema,
-    epoch_ms_to_iso, get_dashboard_summary, list_transactions, DbExecutor, DbStatement, DbValue,
-    TransactionQueryFilters, TX_SUMMARY_COLUMNS,
+    epoch_ms_to_iso, get_dashboard_summary, list_sepay_api_transactions, list_transactions,
+    DbExecutor, DbStatement, DbValue, SepayApiTxFilters, TransactionQueryFilters,
+    TX_SUMMARY_COLUMNS,
 };
 use support::SqliteTestDb;
 
@@ -110,6 +112,83 @@ async fn seed_25k_transactions(db: &SqliteTestDb) {
 }
 
 #[test]
+fn dashboard_preserves_latest_event_and_balance_across_masked_accounts_ties_and_nulls() {
+    block_on(async {
+        let db = SqliteTestDb::new_migrated();
+        let now_ms = 1_796_385_600_000;
+        ensure_schema(&db, &epoch_ms_to_iso(now_ms)).await.unwrap();
+        db.exec_script(
+            "INSERT INTO bank_accounts (bank_code, bank_bin, bank_name, account_number, account_holder)
+             VALUES ('VCB', '970436', 'Vietcombank', '00110010', 'SHOP');
+             INSERT INTO transactions
+               (amount, bank_code, bank_name, account_number, transaction_date, balance_after, exclude_from_report)
+             VALUES
+               (100, 'VCB', 'Vietcombank', '00110010', '2026-12-02T12:00:00.000Z', 1234, 0),
+               (100, 'VCB', 'Vietcombank', '00110010', '2026-12-02T12:00:00.000Z', 0, 0),
+               (100, 'VCB', 'Vietcombank', '***0010', '2026-12-01T12:00:00.000Z', 5678, 0),
+               (100, 'VCB', 'Vietcombank', '***0010', '2026-12-04T12:00:00.000Z', NULL, 1),
+               (100, 'VCB', 'Vietcombank', '00220020', '2026-12-02T12:00:00.000Z', NULL, 0),
+               (100, 'MB', 'MB Bank', NULL, '2026-12-01T12:00:00.000Z', 4321, 0),
+               (100, 'MB', 'MB Bank', NULL, '2026-12-02T12:00:00.000Z', NULL, 0);",
+        )
+        .await
+        .unwrap();
+
+        let dash = get_dashboard_summary(&db, now_ms).await.unwrap();
+        assert_eq!(dash.today_count, 0);
+        assert_eq!(dash.account_summaries.len(), 3);
+        for (bank, number, last_at, balance) in [
+            ("VCB", Some("00110010"), "2026-12-04T12:00:00.000Z", Some(0)),
+            ("VCB", Some("00220020"), "2026-12-02T12:00:00.000Z", None),
+            ("MB", None, "2026-12-02T12:00:00.000Z", Some(4321)),
+        ] {
+            let row = dash
+                .account_summaries
+                .iter()
+                .find(|a| a.bank_code == bank && number.is_none_or(|n| a.account_number == n))
+                .expect("account in dashboard");
+            assert_eq!(row.last_tx_at.as_deref(), Some(last_at));
+            assert_eq!(row.latest_balance, balance);
+        }
+    });
+}
+
+#[test]
+fn sepay_account_filter_uses_exact_short_values_and_normalized_literal_suffixes() {
+    block_on(async {
+        let db = SqliteTestDb::new_migrated();
+        let now = "2026-12-04T12:00:00.000Z";
+        ensure_schema(&db, now).await.unwrap();
+        db.exec_script(
+            "INSERT INTO transactions (id, amount, bank_code, bank_name, account_number, transaction_date)
+             VALUES (1, 100, 'VCB', 'VCB', '0012345678', '2026-12-03'),
+                    (2, 100, 'VCB', 'VCB', '***345678', '2026-12-03'),
+                    (3, 100, 'VCB', 'VCB', '678', '2026-12-03'),
+                    (4, 100, 'VCB', 'VCB', '0022995678', '2026-12-03'),
+                    (5, 100, 'VCB', 'VCB', 'SHOP_01', '2026-12-03'),
+                    (6, 100, 'VCB', 'VCB', 'SHOPX01', '2026-12-03');",
+        )
+        .await
+        .unwrap();
+        for (account, expected) in [
+            ("678", vec![3]),
+            ("5678", vec![4, 2, 1]),
+            (" 0012.345-678 ", vec![2, 1]),
+            ("SHOP_01", vec![5]),
+        ] {
+            let filters = SepayApiTxFilters {
+                account_number: Some(account),
+                ..Default::default()
+            };
+            let rows = list_sepay_api_transactions(&db, filters, now)
+                .await
+                .unwrap();
+            assert_eq!(rows.iter().map(|tx| tx.id).collect::<Vec<_>>(), expected);
+        }
+    });
+}
+
+#[test]
 fn verifies_25k_row_explain_plans_stats_triggers_fts_and_chunked_bulk_delete() {
     block_on(async {
         let db = SqliteTestDb::new_migrated();
@@ -186,16 +265,19 @@ fn verifies_25k_row_explain_plans_stats_triggers_fts_and_chunked_bulk_delete() {
                 || reconcile_plan.contains("sqlite_autoindex_payment_links_")
         );
 
-        let ranked_plan = explain_detail(
+        let account_plan = explain_detail(
             db.query_all(
-                "EXPLAIN QUERY PLAN WITH ranked_bal AS (SELECT bank_code, account_number, bank_name, balance_after, transaction_date, ROW_NUMBER() OVER (PARTITION BY bank_code, account_number ORDER BY transaction_date DESC, id DESC) AS rn FROM transactions WHERE balance_after IS NOT NULL) SELECT bank_code, account_number, bank_name, balance_after, transaction_date FROM ranked_bal WHERE rn = 1",
+                &format!("EXPLAIN QUERY PLAN {DASHBOARD_ACCOUNT_ACTIVITY_SQL}"),
                 &[],
             )
             .await
             .unwrap(),
         );
-        assert!(ranked_plan.contains("USING INDEX idx_transactions_acc_bal_date"));
-        assert!(!ranked_plan.contains("TEMP B-TREE"));
+        assert!(account_plan.contains("USING COVERING INDEX idx_transactions_acc_date"));
+        assert!(
+            account_plan.contains("SEARCH transactions USING INDEX idx_transactions_acc_bal_date")
+        );
+        assert!(!account_plan.contains("TEMP B-TREE"));
 
         // 3. Vietnamese diacritic-insensitive FTS5 search
         let fts_res = list_transactions(

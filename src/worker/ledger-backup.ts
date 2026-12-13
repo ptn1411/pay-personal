@@ -9,7 +9,7 @@ import {
 } from '../shared/ledger-backup';
 import { ensureDebtSchema } from './debt-schema';
 import { sha256Hex } from './crypto';
-import { ensureSchema, invalidateDashboardCache, invalidateSettingsCache } from './db';
+import { ensureSchema, invalidateBankAccountsCache, invalidateSettingsCache } from './db';
 
 // Deliberately excludes domain locks, credentials, sessions and operational state.
 const transferable = [
@@ -345,7 +345,7 @@ export async function applySnapshot(db: D1Database, before: Snapshot, next: Snap
   );
   batch.push(...assertSnapshot(db, next));
   await db.batch(batch);
-  invalidateDashboardCache(db);
+  invalidateBankAccountsCache(db);
   invalidateSettingsCache(db);
 }
 

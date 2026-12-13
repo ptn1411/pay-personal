@@ -13,6 +13,7 @@ function isNeverCachedPath(pathname) {
     pathname.startsWith('/cdn-cgi/') ||
     pathname.startsWith('/pay/') ||
     pathname.startsWith('/iphone-setup') ||
+    pathname === '/staff' ||
     pathname.startsWith('/staff/') ||
     pathname === '/openapi.json' ||
     pathname === '/img' ||

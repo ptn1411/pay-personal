@@ -37,6 +37,10 @@ const VAPID_PUBLIC_SETTING_KEY = 'vapid_public_key';
 const VAPID_PRIVATE_SETTING_KEY = 'vapid_private_jwk';
 const MAX_SUBS_PER_ROLE = 10;
 const NEUTRAL_VAPID_SUBJECT = 'mailto:webpush@pay-personal.app';
+const VAPID_CACHE_TTL_MS = 60_000;
+const MAX_VAPID_CRYPTO_KEYS = 8;
+const vapidKeysCache = new WeakMap<object, { expiresAt: number; keys: { publicKey: string; privateJwk: JsonWebKey } }>();
+const vapidSigningKeyCache = new Map<string, CryptoKey>();
 
 const ALLOWED_PUSH_EXACT_HOSTS = new Set([
   'fcm.googleapis.com',
@@ -103,6 +107,13 @@ export async function getOrCreateVapidKeys(
   db: D1Database,
 ): Promise<{ publicKey: string; privateJwk: JsonWebKey }> {
   await ensureSchema(db);
+  const dbKey = db as unknown as object;
+  const now = Date.now();
+  const cached = vapidKeysCache.get(dbKey);
+  if (cached && cached.expiresAt > now) {
+    return cached.keys;
+  }
+
   const [pubRow, privRow] = await db.batch([
     db.prepare('SELECT value FROM settings WHERE key = ?').bind(VAPID_PUBLIC_SETTING_KEY),
     db.prepare('SELECT value FROM settings WHERE key = ?').bind(VAPID_PRIVATE_SETTING_KEY),
@@ -111,7 +122,9 @@ export async function getOrCreateVapidKeys(
   const existingPriv = (privRow.results[0] as { value?: string } | undefined)?.value?.trim();
   if (existingPub && existingPriv) {
     try {
-      return { publicKey: existingPub, privateJwk: JSON.parse(existingPriv) as JsonWebKey };
+      const keys = { publicKey: existingPub, privateJwk: JSON.parse(existingPriv) as JsonWebKey };
+      vapidKeysCache.set(dbKey, { expiresAt: now + VAPID_CACHE_TTL_MS, keys });
+      return keys;
     } catch {
       // regenerate if corrupted
     }
@@ -143,10 +156,12 @@ export async function getOrCreateVapidKeys(
   ]);
   const finalPub = (persistedPub.results[0] as { value?: string } | undefined)?.value?.trim() || pubB64;
   const finalPrivRaw = (persistedPriv.results[0] as { value?: string } | undefined)?.value?.trim() || privStr;
-  return {
+  const result = {
     publicKey: finalPub,
     privateJwk: JSON.parse(finalPrivRaw) as JsonWebKey,
   };
+  vapidKeysCache.set(dbKey, { expiresAt: Date.now() + VAPID_CACHE_TTL_MS, keys: result });
+  return result;
 }
 
 export function validatePushSubscriptionInput(
@@ -369,13 +384,21 @@ export async function buildVapidAuthHeader(
   );
   const signingInput = `${headerB64}.${payloadB64}`;
 
-  const privateKey = await crypto.subtle.importKey(
-    'jwk',
-    vapidPrivateJwk,
-    { name: 'ECDSA', namedCurve: 'P-256' },
-    false,
-    ['sign'],
-  );
+  let privateKey = vapidSigningKeyCache.get(vapidPublicKey);
+  if (!privateKey) {
+    privateKey = await crypto.subtle.importKey(
+      'jwk',
+      vapidPrivateJwk,
+      { name: 'ECDSA', namedCurve: 'P-256' },
+      false,
+      ['sign'],
+    );
+    if (vapidSigningKeyCache.size >= MAX_VAPID_CRYPTO_KEYS) {
+      const oldest = vapidSigningKeyCache.keys().next().value;
+      if (oldest !== undefined) vapidSigningKeyCache.delete(oldest);
+    }
+    vapidSigningKeyCache.set(vapidPublicKey, privateKey);
+  }
   const sig = new Uint8Array(
     await crypto.subtle.sign({ name: 'ECDSA', hash: 'SHA-256' }, privateKey, te.encode(signingInput)),
   );

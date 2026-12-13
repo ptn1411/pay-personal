@@ -1648,7 +1648,7 @@ pub async fn get_admin_open_api_keys(
         latest_event_id,
         stream_url: format!("{ws_origin}/api/v1/stream"),
         openapi_url: format!("{origin}/api/v1/openapi.json"),
-        docs_url: format!("{origin}/#open-api"),
+        docs_url: format!("{origin}/docs"),
     };
     let scope_strings: Vec<&str> = OPEN_API_SCOPES.iter().map(|s| s.as_str()).collect();
 

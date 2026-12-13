@@ -988,6 +988,23 @@ fn resolve_account_summary_entry(
     key
 }
 
+// Group once, then seek the newest non-null balance in the partial index.
+// IS also matches missing account numbers. A later event may have no balance.
+pub const DASHBOARD_ACCOUNT_ACTIVITY_SQL: &str = r#"WITH latest_tx AS (
+        SELECT bank_code, account_number, MAX(transaction_date) AS last_tx_at
+        FROM transactions
+        GROUP BY bank_code, account_number
+      )
+      SELECT a.bank_code, a.account_number, a.last_tx_at,
+        b.transaction_date AS balance_at, b.balance_after
+      FROM latest_tx a
+      LEFT JOIN transactions b ON b.id = (
+        SELECT id FROM transactions
+        WHERE bank_code = a.bank_code AND account_number IS a.account_number
+          AND balance_after IS NOT NULL
+        ORDER BY transaction_date DESC, id DESC LIMIT 1
+      )"#;
+
 pub async fn get_dashboard_summary(
     db: &dyn DbExecutor,
     now_ms: i64,
@@ -1050,22 +1067,7 @@ pub async fn get_dashboard_summary(
                 BANK_ACCOUNTS_SQL,
                 vec![],
             ),
-            DbStatement::new(
-                "SELECT bank_code, account_number, MAX(transaction_date) AS last_tx_at FROM transactions GROUP BY bank_code, account_number",
-                vec![],
-            ),
-            DbStatement::new(
-                r#"WITH ranked_bal AS (
-        SELECT bank_code, account_number, bank_name, balance_after, transaction_date,
-          ROW_NUMBER() OVER (PARTITION BY bank_code, account_number ORDER BY transaction_date DESC, id DESC) AS rn
-        FROM transactions
-        WHERE balance_after IS NOT NULL
-      )
-      SELECT bank_code, account_number, bank_name, balance_after, transaction_date
-      FROM ranked_bal
-      WHERE rn = 1"#,
-                vec![],
-            ),
+            DbStatement::new(DASHBOARD_ACCOUNT_ACTIVITY_SQL, vec![]),
         ])
         .await?;
 
@@ -1138,6 +1140,7 @@ pub async fn get_dashboard_summary(
             .or_insert_with(|| tx.bank_name.clone());
     }
 
+    let mut latest_bal_dates: HashMap<String, String> = HashMap::new();
     for r in &results[6] {
         let code = row_opt_str(r, "bank_code")
             .unwrap_or_else(|| "OTHER".to_string())
@@ -1165,35 +1168,16 @@ pub async fn get_dashboard_summary(
                     entry.last_tx_at = Some(lt);
                 }
             }
-        }
-    }
 
-    let mut latest_bal_dates: HashMap<String, String> = HashMap::new();
-    for r in &results[7] {
-        let Some(bal) = row_opt_i64(r, "balance_after") else {
-            continue;
-        };
-        let code = row_str_or_empty(r, "bank_code");
-        let acc = row_opt_str(r, "account_number");
-        let bname = row_opt_str(r, "bank_name");
-        let tx_date = row_str_or_empty(r, "transaction_date");
-        let key = resolve_account_summary_entry(
-            &saved_accounts,
-            &mut acc_map,
-            &code,
-            acc.as_deref(),
-            bname.as_deref(),
-        );
-        if !acc_order.contains(&key) {
-            acc_order.push(key.clone());
-        }
-        let replace = latest_bal_dates
-            .get(&key)
-            .is_none_or(|prev| tx_date.as_str() > prev.as_str());
-        if replace {
-            latest_bal_dates.insert(key.clone(), tx_date);
-            if let Some(entry) = acc_map.get_mut(&key) {
-                entry.latest_balance = Some(bal);
+            // Several raw numbers may resolve to a single saved account.
+            if let (Some(balance), Some(at)) = (
+                row_opt_i64(r, "balance_after"),
+                row_opt_str(r, "balance_at"),
+            ) {
+                if latest_bal_dates.get(&key).is_none_or(|prev| &at > prev) {
+                    latest_bal_dates.insert(key, at);
+                    entry.latest_balance = Some(balance);
+                }
             }
         }
     }
@@ -1336,18 +1320,22 @@ pub async fn list_sepay_api_transactions(
     let mut clauses: Vec<&'static str> = Vec::new();
     let mut params: Vec<DbValue> = Vec::new();
 
-    if let Some(acc) = filters.account_number.map(str::trim).filter(|s| !s.is_empty()) {
-        clauses.push("(account_number = ? OR account_number LIKE ?)");
+    if let Some(acc) = filters
+        .account_number
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let clean = normalize_account_number(Some(acc));
+        let start = clean.char_indices().rev().nth(5).map_or(0, |(i, _)| i);
+        let suffix = &clean[start..];
         params.push(DbValue::Text(acc.to_string()));
-        let suffix: String = acc
-            .chars()
-            .rev()
-            .take(6)
-            .collect::<Vec<_>>()
-            .into_iter()
-            .rev()
-            .collect();
-        params.push(DbValue::Text(format!("%{suffix}")));
+        if suffix.chars().count() >= 4 {
+            clauses.push(r"(account_number = ? OR account_number LIKE ? ESCAPE '\')");
+            let escaped = crate::db::open_api_store::escape_sql_like(suffix);
+            params.push(DbValue::Text(format!("%{escaped}")));
+        } else {
+            clauses.push("account_number = ?");
+        }
     }
     if let Some(since_id) = filters.since_id {
         if since_id > 0 {

@@ -5,6 +5,7 @@ import { readFile, readdir } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { checkCommerce } from './test-commerce-parity.mjs';
 import { checkNamedStaff } from './test-named-staff.mjs';
 import { ledgerReference } from './ledger-reference.mjs';
 
@@ -157,6 +158,10 @@ try {
     assert.deepEqual(returned.tables, reverse.tables);
     assert.equal(returned.checksum, reverse.checksum);
     assert.equal((await ts.api('data/domains')).enabled, false);
+    if (allocations) {
+      assert.deepEqual(await checkCommerce(ts), await checkCommerce(rust));
+      console.log('TS and Rust WASM passed: commerce CLI, payment-link API, public checkout and split credits.');
+    }
     console.log('TS -> Rust WASM -> TS passed: snapshots, preferences, modules, import, tags, CSV, domains and reset.');
   }
 } finally {

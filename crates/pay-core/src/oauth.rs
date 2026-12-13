@@ -530,12 +530,21 @@ pub fn extract_basic_client_credentials(
 }
 
 pub fn consent_csp_header(redirect_origin: Option<&str>) -> String {
+    consent_csp_with_turnstile(redirect_origin, false)
+}
+
+pub fn consent_csp_with_turnstile(redirect_origin: Option<&str>, enabled: bool) -> String {
     let form_action = match redirect_origin {
         Some(o) if !o.is_empty() => format!("'self' {o}"),
         _ => "'self'".to_string(),
     };
+    let challenge = if enabled {
+        "script-src https://challenges.cloudflare.com; frame-src https://challenges.cloudflare.com"
+    } else {
+        "script-src 'none'"
+    };
     format!(
-        "default-src 'none'; style-src 'unsafe-inline'; script-src 'none'; img-src 'self' data:; form-action {form_action}; base-uri 'none'; frame-ancestors 'none'"
+        "default-src 'none'; style-src 'unsafe-inline'; {challenge}; img-src 'self' data:; form-action {form_action}; base-uri 'none'; frame-ancestors 'none'"
     )
 }
 
@@ -570,6 +579,23 @@ pub fn render_error_html(title: &str, message: &str) -> String {
 }
 
 pub fn render_consent_html(opts: &ConsentHtmlParams<'_>) -> String {
+    render_consent_with_turnstile(opts, None)
+}
+
+pub fn render_consent_with_turnstile(
+    opts: &ConsentHtmlParams<'_>,
+    site_key: Option<&str>,
+) -> String {
+    let (script, widget) = match site_key.filter(|key| !opts.is_admin_authenticated && !key.is_empty()) {
+        Some(key) => (
+            r#"<script src="https://challenges.cloudflare.com/turnstile/v0/api.js" async defer></script>"#,
+            format!(
+                r#"<div class="field"><div class="cf-turnstile" data-sitekey="{}" data-action="login" data-theme="dark"></div></div>"#,
+                escape_html(key),
+            ),
+        ),
+        None => ("", String::new()),
+    };
     let read_checked = if opts.default_scope == "mcp:read" {
         "checked"
     } else {
@@ -620,7 +646,7 @@ pub fn render_consent_html(opts: &ConsentHtmlParams<'_>) -> String {
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Cấp quyền MCP · {app_title}</title>
+  <title>Cấp quyền MCP · {app_title}</title>{script}
   <style>
     * {{ box-sizing: border-box; }}
     body {{ margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: #0b1426; color: #e2e8f0; min-height: 100vh; display: flex; align-items: center; justify-content: center; padding: 20px; }}
@@ -695,7 +721,7 @@ pub fn render_consent_html(opts: &ConsentHtmlParams<'_>) -> String {
         </label>
       </div>
 
-      {auth_section}
+      {auth_section}{widget}
 
       <div class="actions">
         <button type="submit" name="decision" value="deny" class="btn-deny" formnovalidate>Từ chối</button>
@@ -725,4 +751,40 @@ pub fn build_redirect_location(target_uri: &str, params: &[(&str, &str)]) -> Res
 
 pub fn hash_oauth_secret(raw: &str) -> String {
     sha256_bytes_hex(raw.as_bytes())
+}
+
+#[cfg(test)]
+mod consent_widget_tests {
+    use super::*;
+
+    #[test]
+    fn turnstile_only_renders_for_configured_password_consent() {
+        let mut form = ConsentHtmlParams {
+            app_title: "Demo",
+            client_name: "Test shop",
+            client_id: "fixture",
+            is_cimd: false,
+            redirect_uri: "https://shop.invalid/callback",
+            redirect_host: "shop.invalid",
+            code_challenge: "fixture-challenge",
+            state: "fixture-state",
+            resource: "",
+            default_scope: "mcp:read",
+            is_admin_authenticated: false,
+            csrf_token: "fixture-form",
+            error_message: None,
+        };
+        assert!(!render_consent_html(&form).contains("cf-turnstile"));
+        let page = render_consent_with_turnstile(&form, Some("demo-site"));
+        assert!(page.contains(r#"data-sitekey="demo-site" data-action="login""#));
+        assert!(page.contains(r#"name="csrf_token" value="fixture-form""#));
+        assert!(consent_csp_header(None).contains("script-src 'none'"));
+        let policy = consent_csp_with_turnstile(None, true);
+        assert!(policy.contains("script-src https://challenges.cloudflare.com;"));
+        assert!(policy.contains("frame-src https://challenges.cloudflare.com;"));
+        form.is_admin_authenticated = true;
+        let signed_in = render_consent_with_turnstile(&form, Some("demo-site"));
+        assert!(!signed_in.contains("challenges.cloudflare.com"));
+        assert!(signed_in.contains("session-pill"));
+    }
 }

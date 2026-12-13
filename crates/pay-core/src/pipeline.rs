@@ -2242,27 +2242,57 @@ pub async fn ingest_webhook_json(
             let mut outcomes = Vec::with_capacity(segments.len());
             let mut pending_dispatches = Vec::new();
 
+            // Resolve rules once for the batch. The payload never selects a rule owner.
+            let rules = load_override_rules(db, None, now_ms).await;
+            let wall_clock = || db.current_epoch_ms().unwrap_or(now_ms) as f64;
+            let ios_title = crate::universal_parser::is_generic_ios_device_title(&title_hint);
+            let batch_source = value_as_nonempty_str(body.get("source")).unwrap_or_else(|| {
+                if ios_title { "ios_shortcut" } else { "webhook" }.to_string()
+            });
+            let rule_sender = if ios_title && sender == title_hint {
+                "iOS Shortcut"
+            } else {
+                &sender
+            };
             for (i, seg) in segments.iter().enumerate() {
-                let seg_regex = parse_bank_notification(
-                    &sender,
-                    if title_hint.is_empty() {
-                        None
-                    } else {
-                        Some(&title_hint)
-                    },
-                    seg,
-                    Some(&effective_prefixes),
-                );
-                let seg_parsed = ai_hook
-                    .maybe_refine(
-                        &settings,
-                        &sender,
-                        &title_hint,
-                        seg,
-                        seg_regex,
+                // Pass only this segment, even when the original envelope contains a full batch.
+                let rule_result = rules.as_ref().and_then(|cfg| {
+                    apply_override_rules(
+                        cfg,
+                        &Value::String(seg.clone()),
+                        &batch_source,
+                        Some(rule_sender),
                         &effective_prefixes,
+                        &wall_clock,
                     )
-                    .await;
+                });
+                let seg_parsed = match rule_result {
+                    Some(UniversalRuleOverride { stop: true, parsed: Some(parsed), .. }) => parsed,
+                    otherwise => {
+                        let seg_regex = parse_bank_notification(
+                            &sender,
+                            (!title_hint.is_empty()).then_some(title_hint.as_str()),
+                            seg,
+                            Some(&effective_prefixes),
+                        );
+                        let mut parsed = ai_hook
+                            .maybe_refine(
+                                &settings,
+                                &sender,
+                                &title_hint,
+                                seg,
+                                seg_regex,
+                                &effective_prefixes,
+                            )
+                            .await;
+                        if !parsed.is_transaction || parsed.amount <= 0 {
+                            if let Some(err) = otherwise.and_then(|o| o.validation_error_fallback) {
+                                parsed.raw_fields.insert("_validation_error".to_string(), err);
+                            }
+                        }
+                        parsed
+                    }
+                };
                 let item_ev_id = if base_event_id.is_empty() {
                     String::new()
                 } else {
@@ -2461,32 +2491,56 @@ pub async fn try_universal_rules_override(
     now_ms: i64,
     wall_clock: &dyn Fn() -> f64,
 ) -> Option<UniversalRuleOverride> {
+    let rules = load_override_rules(db, owner_id, now_ms).await?;
+    apply_override_rules(&rules, payload, source, sender, custom_prefixes, wall_clock)
+}
+
+struct OverrideRules {
+    config: UniversalParserConfig,
+    owner: String,
+    allow_builtin: bool,
+}
+
+async fn load_override_rules(
+    db: &dyn DbExecutor,
+    owner_id: Option<&str>,
+    now_ms: i64,
+) -> Option<OverrideRules> {
     let now_iso = epoch_ms_to_iso(now_ms);
-    let mut cfg = get_universal_parser_config(db, &now_iso, now_ms).await.ok()?;
-    let target_owner = sanitize_owner_id(owner_id);
-    if !cfg
+    let mut config = get_universal_parser_config(db, &now_iso, now_ms).await.ok()?;
+    let owner = sanitize_owner_id(owner_id);
+    if !config
         .rules
         .iter()
-        .any(|r| r.enabled && sanitize_owner_id(Some(&r.owner_id)) == target_owner)
+        .any(|r| r.enabled && sanitize_owner_id(Some(&r.owner_id)) == owner)
     {
         return None;
     }
 
-    let allow_builtin = cfg.builtin_fallback_enabled;
-    cfg.builtin_fallback_enabled = false;
-    cfg.saved_samples.clear();
+    let allow_builtin = config.builtin_fallback_enabled;
+    config.builtin_fallback_enabled = false;
+    config.saved_samples.clear();
+    Some(OverrideRules { config, owner, allow_builtin })
+}
 
+fn apply_override_rules(
+    rules: &OverrideRules,
+    payload: &Value,
+    source: &str,
+    sender: Option<&str>,
+    custom_prefixes: &[String],
+    wall_clock: &dyn Fn() -> f64,
+) -> Option<UniversalRuleOverride> {
     let res = run_universal_parser_engine(
         payload,
         Some(source),
         sender,
-        Some(&target_owner),
-        &cfg,
+        Some(&rules.owner),
+        &rules.config,
         None,
         custom_prefixes,
         wall_clock,
     );
-
     if res.matched && !res.used_builtin_fallback && res.validation.valid {
         return Some(UniversalRuleOverride {
             parsed: Some(universal_to_legacy_parsed(&res, custom_prefixes)),
@@ -2495,31 +2549,33 @@ pub async fn try_universal_rules_override(
         });
     }
 
-    if let Some(failed_trace) = res.rule_traces.iter().find(|t| t.matched && !t.valid) {
-        let err_msg = if failed_trace.validation_errors.is_empty() {
+    let error = res.rule_traces.iter().find(|t| t.matched && !t.valid).map(|trace| {
+        if trace.validation_errors.is_empty() {
             "Dữ liệu trích xuất không hợp lệ".to_string()
         } else {
-            failed_trace.validation_errors.join("; ")
-        };
-        if !allow_builtin {
-            let mut legacy = universal_to_legacy_parsed(&res, custom_prefixes);
-            legacy.is_transaction = false;
-            legacy.amount = 0;
-            legacy.raw_fields.insert("_validation_error".to_string(), err_msg);
-            return Some(UniversalRuleOverride {
-                parsed: Some(legacy),
-                validation_error_fallback: None,
-                stop: true,
-            });
+            trace.validation_errors.join("; ")
         }
+    });
+    if !rules.allow_builtin {
+        let reason = error
+            .or_else(|| res.rule_traces.iter().find_map(|t| t.skipped_reason.clone()))
+            .unwrap_or_else(|| "Không khớp quy tắc Universal Parser (đã tắt fallback mặc định)".into());
+        let mut legacy = universal_to_legacy_parsed(&res, custom_prefixes);
+        legacy.is_transaction = false;
+        legacy.amount = 0;
+        legacy.raw_fields.insert("_validation_error".to_string(), reason);
         return Some(UniversalRuleOverride {
-            parsed: None,
-            validation_error_fallback: Some(err_msg),
-            stop: false,
+            parsed: Some(legacy),
+            validation_error_fallback: None,
+            stop: true,
         });
     }
 
-    None
+    error.map(|msg| UniversalRuleOverride {
+        parsed: None,
+        validation_error_fallback: Some(msg),
+        stop: false,
+    })
 }
 
 #[derive(Debug, Clone)]

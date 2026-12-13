@@ -1,3 +1,5 @@
+pub mod direct;
+
 use crate::crypto::hmac_sha256_hex;
 use crate::db::auth::epoch_ms_to_iso;
 use crate::db::executor::{DbError, DbExecutor, DbValue};
@@ -6,6 +8,7 @@ use crate::db::webhooks::{
     list_webhooks, recompute_transaction_webhook_status, reset_deliveries_for_retry_lease,
     set_transaction_webhook_status,
 };
+use crate::parser::filters::MAX_EXACT_AMOUNT;
 use crate::ssrf::{assert_allowed_webhook_url, normalize_webhook_method};
 use crate::types::{
     AppSettings, TransactionDirection, TransactionRecord, WebhookAuthType, WebhookDeliveryRecord,
@@ -22,6 +25,7 @@ use std::sync::OnceLock;
 
 pub const RETRY_DELAYS_SECONDS: [i64; 8] = [0, 5, 15, 45, 120, 300, 480, 780];
 pub const MAX_ATTEMPTS: i64 = 8;
+pub const MAX_RESPONSE_BYTES: usize = 32 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -157,22 +161,40 @@ fn escape_json_inner(val: &str) -> String {
 // account aliases and references that cannot serve as bank evidence.
 fn bank_fields_match(tx: &TransactionRecord, input: &Map<String, Value>) -> bool {
     let raw = |key: &str| input.get(key).and_then(Value::as_str);
-    let Some(booked) = raw("transaction_date").and_then(|s| DateTime::parse_from_rfc3339(s).ok()) else {
+    let Some(booked) = raw("transaction_date").and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+    else {
         return false;
     };
-    input.keys().all(|k| matches!(k.as_str(),
-        "event_id" | "source" | "bank_code" | "account_number" | "reference_code" |
-        "transaction_type" | "transaction_date" | "amount" | "order_id" | "description" | "currency"))
-        && (!input.contains_key("source") || raw("source") == Some("webhook"))
-        && tx.source == "webhook" && tx.transaction_type == TransactionDirection::Credit
+    input.keys().all(|k| {
+        matches!(
+            k.as_str(),
+            "event_id"
+                | "source"
+                | "bank_code"
+                | "account_number"
+                | "reference_code"
+                | "transaction_type"
+                | "transaction_date"
+                | "amount"
+                | "order_id"
+                | "description"
+                | "currency"
+        )
+    }) && (!input.contains_key("source") || raw("source") == Some("webhook"))
+        && tx.source == "webhook"
+        && tx.transaction_type == TransactionDirection::Credit
         && raw("transaction_type") == Some("credit")
         && (!input.contains_key("currency") || raw("currency") == Some("VND"))
-        && input.get("amount").and_then(Value::as_i64) == Some(tx.amount) && tx.amount > 0
+        && input.get("amount").and_then(Value::as_i64) == Some(tx.amount)
+        && (1..=MAX_EXACT_AMOUNT).contains(&tx.amount)
         && raw("bank_code") == Some(tx.bank_code.as_str())
         && raw("account_number") == tx.account_number.as_deref()
-        && raw("account_number").is_some_and(|n| (6..=19).contains(&n.len()) && n.bytes().all(|b| b.is_ascii_digit()))
-        && raw("description").is_some() && raw("description") == tx.description.as_deref()
-        && (!input.contains_key("order_id") || (raw("order_id").is_some() && raw("order_id") == tx.order_id.as_deref()))
+        && raw("account_number")
+            .is_some_and(|n| (6..=19).contains(&n.len()) && n.bytes().all(|b| b.is_ascii_digit()))
+        && raw("description").is_some()
+        && raw("description") == tx.description.as_deref()
+        && (!input.contains_key("order_id")
+            || (raw("order_id").is_some() && raw("order_id") == tx.order_id.as_deref()))
         && epoch_ms_to_iso(booked.timestamp_millis()) == tx.transaction_date
 }
 
@@ -192,6 +214,9 @@ fn build_with_input(
     fallback_ms: i64,
     bank_input: Option<&Map<String, Value>>,
 ) -> String {
+    if rule.payload_format.is_direct() {
+        return direct::payload(rule, tx, fallback_ms);
+    }
     if rule.payload_format == WebhookPayloadFormat::Sepay {
         return serde_json::to_string(&build_sepay_payload(tx, matched_code, fallback_ms))
             .unwrap_or_else(|_| "{}".to_string());
@@ -207,7 +232,8 @@ fn build_with_input(
         if let Some(ref tpl) = rule.custom_template {
             if !tpl.trim().is_empty() {
                 static TPL_RE: OnceLock<Regex> = OnceLock::new();
-                let tpl_re = TPL_RE.get_or_init(|| Regex::new(r"\{\{\s*([a-zA-Z0-9_]+)\s*\}\}").unwrap());
+                let tpl_re =
+                    TPL_RE.get_or_init(|| Regex::new(r"\{\{\s*([a-zA-Z0-9_]+)\s*\}\}").unwrap());
                 let tx_type_str = match tx.transaction_type {
                     TransactionDirection::Debit => "debit",
                     TransactionDirection::Credit => "credit",
@@ -222,8 +248,8 @@ fn build_with_input(
                     .unwrap_or_else(|| format!("FT{}", tx.id));
                 let evidence = bank_input.filter(|body| bank_fields_match(tx, body));
                 let raw = |key: &str| evidence.and_then(|b| b.get(key)).and_then(Value::as_str);
-                let replaced = tpl_re.replace_all(tpl, |caps: &regex_lite::Captures| {
-                    match &caps[1] {
+                let replaced =
+                    tpl_re.replace_all(tpl, |caps: &regex_lite::Captures| match &caps[1] {
                         "id" => tx.id.to_string(),
                         "order_id" => escape_json_inner(code.as_deref().unwrap_or("")),
                         "amount" => tx.amount.to_string(),
@@ -232,26 +258,26 @@ fn build_with_input(
                         "account_number" => {
                             escape_json_inner(tx.account_number.as_deref().unwrap_or(""))
                         }
-                        "sender_name" => {
-                            escape_json_inner(tx.sender_name.as_deref().unwrap_or(""))
-                        }
+                        "sender_name" => escape_json_inner(tx.sender_name.as_deref().unwrap_or("")),
                         "transaction_type" => escape_json_inner(tx_type_str),
                         "transfer_type" => escape_json_inner(transfer_type_str),
                         "transaction_date" => escape_json_inner(&tx.transaction_date),
-                        "description" => {
-                            escape_json_inner(tx.description.as_deref().unwrap_or(""))
-                        }
+                        "description" => escape_json_inner(tx.description.as_deref().unwrap_or("")),
                         "reference_code" => escape_json_inner(&ref_code),
                         "source" if evidence.is_some() => "webhook".into(),
                         "source" if tx.source == "simulation" => "simulation".into(),
                         "source" => "unverified".into(),
-                        "bank_reference" => escape_json_inner(raw("reference_code")
-                            .filter(|r| Some(*r) == tx.reference_code.as_deref()).unwrap_or("")),
-                        "bank_timestamp" => escape_json_inner(raw("transaction_date").unwrap_or("")),
+                        "bank_reference" => escape_json_inner(
+                            raw("reference_code")
+                                .filter(|r| Some(*r) == tx.reference_code.as_deref())
+                                .unwrap_or(""),
+                        ),
+                        "bank_timestamp" => {
+                            escape_json_inner(raw("transaction_date").unwrap_or(""))
+                        }
                         "bank_order_id" => escape_json_inner(raw("order_id").unwrap_or("")),
                         _ => String::new(),
-                    }
-                });
+                    });
                 return replaced.into_owned();
             }
         }
@@ -276,6 +302,13 @@ fn build_with_input(
 
 pub fn match_webhook_rule(rule: &WebhookRule, tx: &TransactionRecord) -> (bool, Option<String>) {
     if !rule.is_active {
+        return (false, None);
+    }
+    if rule.payload_format.is_direct()
+        && (direct::validate(rule).is_err()
+            || rule.filter_banks.first() != Some(&tx.bank_code)
+            || rule.filter_account != tx.account_number)
+    {
         return (false, None);
     }
     if rule.filter_type == WebhookFilterType::Credit
@@ -304,8 +337,7 @@ pub fn match_webhook_rule(rule: &WebhookRule, tx: &TransactionRecord) -> (bool, 
                     || masked_re.captures(tx_acc).is_some_and(|caps| {
                         let pfx = caps.get(1).map(|m| m.as_str()).unwrap_or("");
                         let sfx = caps.get(2).map(|m| m.as_str()).unwrap_or("");
-                        (pfx.is_empty() || target_acc.starts_with(pfx))
-                            && target_acc.ends_with(sfx)
+                        (pfx.is_empty() || target_acc.starts_with(pfx)) && target_acc.ends_with(sfx)
                     }));
             if !matched_acc {
                 return (false, None);
@@ -342,7 +374,8 @@ pub fn match_webhook_rule(rule: &WebhookRule, tx: &TransactionRecord) -> (bool, 
                     continue;
                 }
                 let escaped = regex_lite::escape(trimmed);
-                if let Ok(re) = Regex::new(&format!(r"(?i)\b({escaped}[-_\s]?[A-Za-z0-9_-]{{2,36}})\b"))
+                if let Ok(re) =
+                    Regex::new(&format!(r"(?i)\b({escaped}[-_\s]?[A-Za-z0-9_-]{{2,36}})\b"))
                 {
                     if let Some(caps) = re.captures(desc) {
                         if let Some(m) = caps.get(1) {
@@ -379,8 +412,20 @@ fn is_valid_header_token(name: &str) -> bool {
         b.is_ascii_alphanumeric()
             || matches!(
                 b,
-                b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'.' | b'^'
-                    | b'_' | b'`' | b'|' | b'~'
+                b'!' | b'#'
+                    | b'$'
+                    | b'%'
+                    | b'&'
+                    | b'\''
+                    | b'*'
+                    | b'+'
+                    | b'-'
+                    | b'.'
+                    | b'^'
+                    | b'_'
+                    | b'`'
+                    | b'|'
+                    | b'~'
             )
     })
 }
@@ -467,7 +512,13 @@ fn parse_extra_headers(raw: Option<&str>) -> Vec<(String, String)> {
         if let Some(sv) = val_str {
             let cleaned: String = sv
                 .chars()
-                .map(|c| if matches!(c, '\r' | '\n' | '\0') { ' ' } else { c })
+                .map(|c| {
+                    if matches!(c, '\r' | '\n' | '\0') {
+                        ' '
+                    } else {
+                        c
+                    }
+                })
                 .collect::<String>()
                 .trim()
                 .to_string();
@@ -506,7 +557,12 @@ pub fn build_signed_headers(
         set_hdr("X-Delivery-Attempt", &attempt.to_string());
     }
     if rule.auth_type == WebhookAuthType::Hmac {
-        if let Some(secret) = rule.secret_key.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(secret) = rule
+            .secret_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             let ts = now_sec.to_string();
             if let (Ok(sepay_sig), Ok(raw_sig)) = (
                 hmac_sha256_hex(secret, &format!("{ts}.{serialized_body}")),
@@ -518,11 +574,21 @@ pub fn build_signed_headers(
             }
         }
     } else if rule.auth_type == WebhookAuthType::ApiKey {
-        if let Some(key) = rule.api_key.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(key) = rule
+            .api_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             set_hdr("Authorization", &format!("Apikey {key}"));
         }
     } else if rule.auth_type == WebhookAuthType::Bearer {
-        if let Some(key) = rule.api_key.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(key) = rule
+            .api_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             set_hdr("Authorization", &format!("Bearer {key}"));
         }
     }
@@ -564,6 +630,38 @@ pub async fn fetch_webhook_with_safe_apps_script_redirect(
     Ok(resp)
 }
 
+// Evaluate the complete bounded response before shortening the diagnostic preview.
+fn webhook_error(
+    rule: Option<&WebhookRule>,
+    resp: &OutboundHttpResponse,
+) -> Option<(String, String)> {
+    let status = resp.status;
+    if (300..400).contains(&status) {
+        return Some((
+            "REDIRECT_BLOCKED".into(),
+            format!("HTTP {status} redirect không được phép"),
+        ));
+    }
+    if !(200..300).contains(&status) {
+        return Some((format!("HTTP_{status}"), format!("HTTP {status}")));
+    }
+    if rule.is_some_and(|r| r.payload_format == WebhookPayloadFormat::Sepay && r.require_sepay_ack)
+    {
+        let accepted = matches!(status, 200 | 201)
+            && resp.body.len() <= MAX_RESPONSE_BYTES
+            && serde_json::from_str::<Value>(&resp.body)
+                .ok()
+                .is_some_and(|v| v.get("success").and_then(Value::as_bool) == Some(true));
+        if !accepted {
+            return Some((
+                "INVALID_SEPAY_ACK".into(),
+                r#"Cần HTTP 200 hoặc 201 và phản hồi {"success": true}"#.into(),
+            ));
+        }
+    }
+    None
+}
+
 pub async fn execute_delivery_by_id(
     db: &dyn DbExecutor,
     transport: &dyn WebhookHttpTransport,
@@ -571,12 +669,46 @@ pub async fn execute_delivery_by_id(
     allow_local: bool,
     now_ms_fn: &dyn Fn() -> i64,
 ) -> Result<Option<WebhookDeliveryRecord>, DbError> {
+    let Some(outcome) =
+        run_delivery_attempt(db, transport, delivery_id, allow_local, now_ms_fn, None).await?
+    else {
+        return Ok(None);
+    };
+    if let Some(tx_id) = outcome.transaction_id {
+        recompute_transaction_webhook_status(db, tx_id).await?;
+    }
+    if !outcome.recorded {
+        return Ok(None);
+    }
+    get_delivery_by_id(db, delivery_id, &epoch_ms_to_iso(now_ms_fn())).await
+}
+
+struct Attempt {
+    transaction_id: Option<i64>,
+    recorded: bool,
+}
+
+async fn run_delivery_attempt(
+    db: &dyn DbExecutor,
+    transport: &dyn WebhookHttpTransport,
+    delivery_id: i64,
+    allow_local: bool,
+    now_ms_fn: &dyn Fn() -> i64,
+    original: Option<&direct::Original<'_>>,
+) -> Result<Option<Attempt>, DbError> {
     let start_ms = now_ms_fn();
     let now_iso_init = epoch_ms_to_iso(start_ms);
     let Some(delivery) = get_delivery_by_id(db, delivery_id, &now_iso_init).await? else {
         return Ok(None);
     };
     let rule = get_webhook_by_id(db, delivery.webhook_id, &now_iso_init).await?;
+    let ecom = delivery.url.starts_with("ladipage:");
+    if ecom && !direct::claim_ladi(db, &delivery, rule.as_ref(), original, &now_iso_init).await? {
+        return Ok(Some(Attempt {
+            transaction_id: delivery.transaction_id,
+            recorded: false,
+        }));
+    }
     let attempt = delivery.attempt_number + 1;
 
     let mut response_code: Option<i64> = None;
@@ -586,80 +718,93 @@ pub async fn execute_delivery_by_id(
     let mut succeeded = false;
     let mut headers_sent: Vec<(String, String)> = Vec::new();
 
-    match assert_allowed_webhook_url(&delivery.url, allow_local) {
-        Err(msg) => {
-            error_code = Some("NETWORK_ERROR".to_string());
-            error_message = Some(msg.chars().take(300).collect());
-        }
-        Ok(target_url) => {
-            headers_sent = if let Some(ref r) = rule {
-                build_signed_headers(
-                    r,
-                    &delivery.payload_json,
-                    Some((delivery.id, attempt)),
-                    start_ms / 1000,
-                )
-            } else {
-                vec![("Content-Type".to_string(), "application/json".to_string())]
-            };
-            let method = rule
-                .as_ref()
-                .map(|r| r.http_method.as_str())
-                .unwrap_or("POST");
-            match fetch_webhook_with_safe_apps_script_redirect(
+    if ecom
+        || delivery.url.starts_with("lark:")
+        || rule.as_ref().is_some_and(|r| r.payload_format.is_direct())
+    {
+        if let Some(r) = rule.as_ref().filter(|r| {
+            r.is_active && r.payload_format.is_direct() && direct::target(r) == delivery.url
+        }) {
+            match direct::post(
                 transport,
-                &target_url,
-                method,
-                &headers_sent,
+                r,
                 &delivery.payload_json,
-                allow_local,
+                original,
+                start_ms / 1000,
             )
             .await
             {
-                Err(msg) => {
-                    let lower = msg.to_ascii_lowercase();
-                    error_code = Some(
-                        if lower.contains("timeout") || lower.contains("abort") {
-                            "TIMEOUT"
-                        } else {
-                            "NETWORK_ERROR"
-                        }
-                        .to_string(),
-                    );
-                    error_message = Some(msg.chars().take(300).collect());
+                Ok(result) => {
+                    headers_sent.push(("Content-Type".into(), "application/json".into()));
+                    succeeded = result.error.is_none();
+                    response_code = Some(result.status.into());
+                    response_body = result.summary;
+                    error_code = result.error;
+                    if !succeeded {
+                        error_message = Some(response_body.clone());
+                    }
                 }
-                Ok(resp) => {
-                    response_code = Some(i64::from(resp.status));
-                    response_body = resp.body.chars().take(1000).collect();
-
-                    if (300..400).contains(&resp.status) {
-                        error_code = Some("REDIRECT_BLOCKED".to_string());
-                        error_message =
-                            Some(format!("HTTP {} redirect không được phép", resp.status));
-                    } else if rule.as_ref().is_some_and(|r| {
-                        r.payload_format == WebhookPayloadFormat::Sepay && r.require_sepay_ack
-                    }) {
-                        let ack_ok = serde_json::from_str::<serde_json::Value>(&response_body)
-                            .ok()
-                            .and_then(|v| v.get("success").and_then(|s| s.as_bool()))
-                            == Some(true);
-                        succeeded = (resp.status == 200 || resp.status == 201) && ack_ok;
-                        if !succeeded {
-                            if (200..300).contains(&resp.status) {
-                                error_code = Some("INVALID_SEPAY_ACK".to_string());
-                                error_message =
-                                    Some("Phản hồi thiếu {\"success\": true}".to_string());
+                Err(()) => {
+                    error_code = Some("NETWORK_ERROR".into());
+                    error_message = Some("Không thể gửi tới dịch vụ.".into());
+                }
+            }
+        } else {
+            error_code = Some("SUPERSEDED".into());
+            error_message = Some("Kết nối đã tắt hoặc thay đổi.".into());
+        }
+    } else {
+        match assert_allowed_webhook_url(&delivery.url, allow_local) {
+            Err(msg) => {
+                error_code = Some("NETWORK_ERROR".to_string());
+                error_message = Some(msg.chars().take(300).collect());
+            }
+            Ok(target_url) => {
+                headers_sent = if let Some(ref r) = rule {
+                    build_signed_headers(
+                        r,
+                        &delivery.payload_json,
+                        Some((delivery.id, attempt)),
+                        start_ms / 1000,
+                    )
+                } else {
+                    vec![("Content-Type".to_string(), "application/json".to_string())]
+                };
+                let method = rule
+                    .as_ref()
+                    .map(|r| r.http_method.as_str())
+                    .unwrap_or("POST");
+                match fetch_webhook_with_safe_apps_script_redirect(
+                    transport,
+                    &target_url,
+                    method,
+                    &headers_sent,
+                    &delivery.payload_json,
+                    allow_local,
+                )
+                .await
+                {
+                    Err(msg) => {
+                        let lower = msg.to_ascii_lowercase();
+                        error_code = Some(
+                            if lower.contains("timeout") || lower.contains("abort") {
+                                "TIMEOUT"
                             } else {
-                                error_code = Some(format!("HTTP_{}", resp.status));
-                                error_message = Some(format!("HTTP {}", resp.status));
+                                "NETWORK_ERROR"
                             }
+                            .to_string(),
+                        );
+                        error_message = Some(msg.chars().take(300).collect());
+                    }
+                    Ok(resp) => {
+                        response_code = Some(i64::from(resp.status));
+                        if let Some((code, message)) = webhook_error(rule.as_ref(), &resp) {
+                            error_code = Some(code);
+                            error_message = Some(message);
+                        } else {
+                            succeeded = true;
                         }
-                    } else {
-                        succeeded = (200..300).contains(&resp.status);
-                        if !succeeded {
-                            error_code = Some(format!("HTTP_{}", resp.status));
-                            error_message = Some(format!("HTTP {}", resp.status));
-                        }
+                        response_body = resp.body.chars().take(1000).collect();
                     }
                 }
             }
@@ -669,7 +814,8 @@ pub async fn execute_delivery_by_id(
     let end_ms = now_ms_fn();
     let duration_ms = (end_ms - start_ms).max(0);
     let now_iso = epoch_ms_to_iso(end_ms);
-    let is_terminal = attempt >= MAX_ATTEMPTS;
+    let is_terminal =
+        attempt >= MAX_ATTEMPTS || ecom || error_code.as_deref() == Some("SUPERSEDED");
     let status = if succeeded {
         "success"
     } else if is_terminal {
@@ -684,8 +830,8 @@ pub async fn execute_delivery_by_id(
     } else {
         epoch_ms_to_iso(end_ms + delay_sec * 1000)
     };
-    let redacted_headers_json =
-        serde_json::to_string(&redact_headers_for_log(&headers_sent)).unwrap_or_else(|_| "{}".into());
+    let redacted_headers_json = serde_json::to_string(&redact_headers_for_log(&headers_sent))
+        .unwrap_or_else(|_| "{}".into());
 
     db.execute(
         r#"UPDATE webhook_deliveries SET
@@ -713,10 +859,30 @@ pub async fn execute_delivery_by_id(
     )
     .await?;
 
-    if let Some(tx_id) = delivery.transaction_id {
-        recompute_transaction_webhook_status(db, tx_id).await?;
-    }
-    get_delivery_by_id(db, delivery_id, &epoch_ms_to_iso(now_ms_fn())).await
+    Ok(Some(Attempt {
+        transaction_id: delivery.transaction_id,
+        recorded: true,
+    }))
+}
+
+// Batch callers need a single final status, not a reload plus a status read/write per item.
+async fn run_batch(
+    db: &dyn DbExecutor,
+    transport: &dyn WebhookHttpTransport,
+    ids: &[i64],
+    tx_id: i64,
+    allow_local: bool,
+    now_ms_fn: &dyn Fn() -> i64,
+    original: Option<&direct::Original<'_>>,
+) -> Result<(), DbError> {
+    use futures_util::StreamExt;
+    futures_util::stream::iter(ids.iter().copied())
+        .for_each_concurrent(6, |id| async move {
+            let _ = run_delivery_attempt(db, transport, id, allow_local, now_ms_fn, original).await;
+        })
+        .await;
+    recompute_transaction_webhook_status(db, tx_id).await?;
+    Ok(())
 }
 
 pub async fn dispatch_webhooks_for_transaction(
@@ -728,7 +894,17 @@ pub async fn dispatch_webhooks_for_transaction(
     allow_local: bool,
     now_ms_fn: &dyn Fn() -> i64,
 ) -> Result<Vec<i64>, DbError> {
-    dispatch_with_input(db, transport, telegram, tx, settings, allow_local, now_ms_fn, None).await
+    dispatch_with_input(
+        db,
+        transport,
+        telegram,
+        tx,
+        settings,
+        allow_local,
+        now_ms_fn,
+        None,
+    )
+    .await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -742,67 +918,129 @@ pub async fn dispatch_with_input(
     now_ms_fn: &dyn Fn() -> i64,
     bank_input: Option<&Map<String, Value>>,
 ) -> Result<Vec<i64>, DbError> {
-    if settings.telegram_enabled
-        && !settings.telegram_bot_token.trim().is_empty()
-        && !settings.telegram_chat_id.trim().is_empty()
-    {
-        telegram.send_telegram_alert(settings, tx).await;
-    }
+    dispatch_with_endpoint(
+        db,
+        transport,
+        telegram,
+        tx,
+        settings,
+        allow_local,
+        now_ms_fn,
+        bank_input,
+        None,
+    )
+    .await
+}
 
-    let now_ms = now_ms_fn();
-    let now_iso = epoch_ms_to_iso(now_ms);
-    let lease_iso = epoch_ms_to_iso(now_ms + 30_000);
-    let rules = list_webhooks(db, true, &now_iso).await?;
-    let mut created_ids = Vec::new();
-
-    for rule in &rules {
-        let (matches, matched_code) = match_webhook_rule(rule, tx);
-        if !matches {
-            continue;
-        }
-        // The general rule supports partial accounts and aliases; never send another
-        // account's details to the shop. Do not freshly sign an edited transaction.
-        if rule.payload_format == WebhookPayloadFormat::Custom
-            && rule.custom_template.as_deref().is_some_and(|t| t.contains("\"ppwc_version\""))
+#[allow(clippy::too_many_arguments)]
+pub async fn dispatch_with_endpoint(
+    db: &dyn DbExecutor,
+    transport: &dyn WebhookHttpTransport,
+    telegram: &dyn TelegramTransport,
+    tx: &TransactionRecord,
+    settings: &AppSettings,
+    allow_local: bool,
+    now_ms_fn: &dyn Fn() -> i64,
+    bank_input: Option<&Map<String, Value>>,
+    ladi_url: Option<&str>,
+) -> Result<Vec<i64>, DbError> {
+    let telegram_work = async {
+        if settings.telegram_enabled
+            && !settings.telegram_bot_token.trim().is_empty()
+            && !settings.telegram_chat_id.trim().is_empty()
         {
-            let Some(input) = bank_input else { continue };
-            if tx.source != "webhook" || tx.transaction_type != TransactionDirection::Credit
-                || rule.auth_type != WebhookAuthType::Hmac
-                || rule.secret_key.as_deref().unwrap_or("").trim().len() < 32
-                || rule.http_method != "POST" || !rule.url.starts_with("https://")
-                || rule.filter_banks.len() != 1 || rule.filter_banks[0] != tx.bank_code
-                || rule.filter_account.is_none() || rule.filter_account != tx.account_number
-                || input.get("account_number").and_then(Value::as_str) != tx.account_number.as_deref()
-                || input.get("bank_code").and_then(Value::as_str) != Some(tx.bank_code.as_str())
-            {
+            telegram.send_telegram_alert(settings, tx).await;
+        }
+    };
+    let webhook_work = async {
+        let now_ms = now_ms_fn();
+        let now_iso = epoch_ms_to_iso(now_ms);
+        let lease_iso = epoch_ms_to_iso(now_ms + 30_000);
+        let rules = list_webhooks(db, true, &now_iso).await?;
+        let mut created_ids = Vec::new();
+        let mut original = None;
+        for rule in &rules {
+            let (matches, matched_code) = match_webhook_rule(rule, tx);
+            if !matches {
                 continue;
             }
+            // The general rule supports partial accounts and aliases; never send another
+            // account's details to the shop. Do not freshly sign an edited transaction.
+            if rule.payload_format == WebhookPayloadFormat::Custom
+                && rule
+                    .custom_template
+                    .as_deref()
+                    .is_some_and(|t| t.contains("\"ppwc_version\""))
+            {
+                let Some(input) = bank_input else { continue };
+                if tx.source != "webhook"
+                    || !(1..=MAX_EXACT_AMOUNT).contains(&tx.amount)
+                    || tx.transaction_type != TransactionDirection::Credit
+                    || rule.auth_type != WebhookAuthType::Hmac
+                    || rule.secret_key.as_deref().unwrap_or("").trim().len() < 32
+                    || rule.http_method != "POST"
+                    || !rule.url.starts_with("https://")
+                    || rule.filter_banks.len() != 1
+                    || rule.filter_banks[0] != tx.bank_code
+                    || rule.filter_account.is_none()
+                    || rule.filter_account != tx.account_number
+                    || input.get("account_number").and_then(Value::as_str)
+                        != tx.account_number.as_deref()
+                    || input.get("bank_code").and_then(Value::as_str) != Some(tx.bank_code.as_str())
+                {
+                    continue;
+                }
+            }
+            if rule.payload_format == WebhookPayloadFormat::LadiPage {
+                if original.is_some() || !direct::eligible_ladi(rule, tx, bank_input) {
+                    continue;
+                }
+                let Ok(endpoint) = direct::ladi_endpoint(ladi_url) else {
+                    continue;
+                };
+                if rule.url != direct::pin(endpoint) {
+                    continue;
+                }
+                original = Some(direct::Original { tx, endpoint });
+            }
+            let payload_json =
+                build_with_input(rule, tx, matched_code.as_deref(), now_ms, bank_input);
+            let id = create_delivery_lease(
+                db,
+                tx.id,
+                rule.id,
+                &rule.name,
+                &direct::target(rule),
+                &payload_json,
+                &lease_iso,
+                &now_iso,
+            )
+            .await?;
+            if id > 0 {
+                created_ids.push(id);
+            }
         }
-        let payload_json = build_with_input(rule, tx, matched_code.as_deref(), now_ms, bank_input);
-        let id = create_delivery_lease(
+
+        if created_ids.is_empty() {
+            if original.is_none() {
+                set_transaction_webhook_status(db, tx.id, "no_endpoint").await?;
+            }
+            return Ok(Vec::new());
+        }
+        run_batch(
             db,
+            transport,
+            &created_ids,
             tx.id,
-            rule.id,
-            &rule.name,
-            &rule.url,
-            &payload_json,
-            &lease_iso,
-            &now_iso,
+            allow_local,
+            now_ms_fn,
+            original.as_ref(),
         )
         .await?;
-        created_ids.push(id);
-    }
-
-    if created_ids.is_empty() {
-        set_transaction_webhook_status(db, tx.id, "no_endpoint").await?;
-        return Ok(Vec::new());
-    }
-
-    for &id in &created_ids {
-        let _ = execute_delivery_by_id(db, transport, id, allow_local, now_ms_fn).await;
-    }
-    recompute_transaction_webhook_status(db, tx.id).await?;
-    Ok(created_ids)
+        Ok(created_ids)
+    };
+    let (_, result) = futures_util::future::join(telegram_work, webhook_work).await;
+    result
 }
 
 pub async fn retry_transaction_deliveries(
@@ -840,9 +1078,10 @@ pub async fn retry_transaction_deliveries(
     let eligible_ids: Vec<i64> = existing_failed
         .into_iter()
         .filter(|d| {
-            !(d.status == "pending"
-                && d.attempt_number == 0
-                && d.next_attempt_at.as_str() > now_iso.as_str())
+            !d.url.starts_with("ladipage:")
+                && !(d.status == "pending"
+                    && d.attempt_number == 0
+                    && d.next_attempt_at.as_str() > now_iso.as_str())
         })
         .map(|d| d.id)
         .collect();
@@ -852,11 +1091,16 @@ pub async fn retry_transaction_deliveries(
 
     let lease_iso = epoch_ms_to_iso(now_ms + 30_000);
     reset_deliveries_for_retry_lease(db, &eligible_ids, &lease_iso).await?;
-    for id in eligible_ids {
-        let _ = execute_delivery_by_id(db, transport, id, allow_local, now_ms_fn).await;
-    }
-    recompute_transaction_webhook_status(db, tx.id).await?;
-    Ok(())
+    run_batch(
+        db,
+        transport,
+        &eligible_ids,
+        tx.id,
+        allow_local,
+        now_ms_fn,
+        None,
+    )
+    .await
 }
 
 pub async fn retry_due_deliveries(
@@ -976,9 +1220,41 @@ pub async fn send_test_webhook(
         deliveries: None,
     };
 
-    let payload_str = build_webhook_payload(rule, &sample_tx, sample_tx.order_id.as_deref(), start_ms);
+    let payload_str =
+        build_webhook_payload(rule, &sample_tx, sample_tx.order_id.as_deref(), start_ms);
     let parsed_payload = serde_json::from_str::<serde_json::Value>(&payload_str)
         .unwrap_or_else(|_| serde_json::Value::String(payload_str.clone()));
+
+    if rule.payload_format.is_direct() {
+        let mut preview = TestWebhookResult {
+            ok: false,
+            status: None,
+            response_time_ms: 0,
+            response_body: String::new(),
+            request_headers: BTreeMap::new(),
+            payload: parsed_payload,
+            error: None,
+        };
+        if rule.payload_format == WebhookPayloadFormat::LadiPage {
+            preview.error = Some("Chỉ xem mẫu. Không gửi giao dịch thử tới LadiPage.".into());
+        } else if !rule.is_active {
+            preview.error = Some("Bật bot trước khi gửi thử.".into());
+        } else {
+            match direct::post(transport, rule, &payload_str, None, start_ms / 1000).await {
+                Ok(result) => {
+                    preview.ok = result.error.is_none();
+                    preview.status = Some(result.status);
+                    preview.response_body = result.summary;
+                    preview
+                        .request_headers
+                        .insert("Content-Type".into(), "application/json".into());
+                }
+                Err(()) => preview.error = Some("Không thể gửi tin thử tới Lark.".into()),
+            }
+            preview.response_time_ms = (now_ms_fn() - start_ms).max(0);
+        }
+        return preview;
+    }
 
     let target_url = match assert_allowed_webhook_url(&rule.url, allow_local) {
         Ok(u) => u,
@@ -1008,15 +1284,18 @@ pub async fn send_test_webhook(
     )
     .await
     {
-        Ok(resp) => TestWebhookResult {
-            ok: (200..300).contains(&resp.status),
-            status: Some(resp.status),
-            response_time_ms: (now_ms_fn() - start_ms).max(0),
-            response_body: resp.body.chars().take(1500).collect(),
-            request_headers: redacted,
-            payload: parsed_payload,
-            error: None,
-        },
+        Ok(resp) => {
+            let error = webhook_error(Some(rule), &resp).map(|(_, message)| message);
+            TestWebhookResult {
+                ok: error.is_none(),
+                status: Some(resp.status),
+                response_time_ms: (now_ms_fn() - start_ms).max(0),
+                response_body: resp.body.chars().take(1500).collect(),
+                request_headers: redacted,
+                payload: parsed_payload,
+                error,
+            }
+        }
         Err(err) => TestWebhookResult {
             ok: false,
             status: None,

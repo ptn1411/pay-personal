@@ -348,7 +348,12 @@ export function discoverArrayPaths(payload: unknown): string[] {
 }
 
 /** Discovers flat & 1-level nested / array-index keys (e.g. variants.0.price) from sample item objects. */
-export function discoverSampleKeys(rows: unknown[]): string[] {
+export function discoverSampleKeys(rows: unknown[], order: 'input' | 'sorted' = 'input'): string[] {
+  function fieldNames(row: Record<string, unknown>) {
+    const fields = Object.keys(row);
+    return order === 'sorted' ? fields.sort() : fields;
+  }
+
   const keys: string[] = [];
   const seen = new Set<string>();
   const addKey = (k: string) => {
@@ -360,14 +365,15 @@ export function discoverSampleKeys(rows: unknown[]): string[] {
 
   for (const row of rows.slice(0, 3)) {
     if (!isPlainRecord(row)) continue;
-    for (const [k, v] of Object.entries(row)) {
+    for (const k of fieldNames(row)) {
+      const v = row[k];
       if (BLOCKED_PATH_SEGMENTS.has(k)) continue;
       if (isPlainRecord(v)) {
-        for (const subK of Object.keys(v)) {
+        for (const subK of fieldNames(v)) {
           if (!BLOCKED_PATH_SEGMENTS.has(subK)) addKey(`${k}.${subK}`);
         }
       } else if (Array.isArray(v) && v.length > 0 && isPlainRecord(v[0])) {
-        for (const subK of Object.keys(v[0])) {
+        for (const subK of fieldNames(v[0])) {
           if (!BLOCKED_PATH_SEGMENTS.has(subK)) addKey(`${k}.0.${subK}`);
         }
       } else {
@@ -410,6 +416,7 @@ export interface CatalogInspectionResult {
 export function inspectCatalogPayload(
   payload: unknown,
   mapping?: Partial<CatalogFieldMapping>,
+  sampleKeyOrder: 'input' | 'sorted' = 'input',
 ): CatalogInspectionResult {
   const cfg = mapping ? sanitizeCatalogMapping(mapping) : DEFAULT_CATALOG_MAPPING;
   const detected_array_paths = discoverArrayPaths(payload);
@@ -417,7 +424,7 @@ export function inspectCatalogPayload(
   if (rawList.length === 0 && !cfg.items_path && detected_array_paths.length > 0) {
     rawList = extractRawCatalogArray(payload, detected_array_paths[0]);
   }
-  const sample_keys = discoverSampleKeys(rawList);
+  const sample_keys = discoverSampleKeys(rawList, sampleKeyOrder);
   const raw_sample = compactSampleRows(rawList);
   const items = normalizeCatalogPayload(payload, cfg);
   return {

@@ -382,6 +382,7 @@ pub fn to_public_mcp_settings(s: &AppSettings, can_write: bool) -> Value {
 }
 
 pub fn redact_webhook_rule_for_mcp(mut rule: WebhookRule) -> WebhookRule {
+    crate::dispatcher::direct::redact_endpoint(&mut rule);
     if rule.secret_key.is_some() {
         rule.secret_key = Some("***".to_string());
     }

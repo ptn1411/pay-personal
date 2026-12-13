@@ -4,8 +4,8 @@ use pay_core::db::{
     validate_telegram_bot_token, DbExecutor,
 };
 use pay_core::dispatcher::{
-    build_telegram_transaction_alert_html, dispatch_with_input, OutboundHttpResponse,
-    TelegramTransport, WebhookHttpTransport,
+    build_telegram_transaction_alert_html, dispatch_with_endpoint, OutboundHttpResponse,
+    TelegramTransport, WebhookHttpTransport, MAX_RESPONSE_BYTES,
 };
 use pay_core::pipeline::PendingTxDispatch;
 use pay_core::types::{AppSettings, PaymentLinkRecord, TransactionRecord};
@@ -15,10 +15,30 @@ use worker::{Headers, Method, Request, RequestInit, RequestRedirect};
 
 use crate::d1::D1Executor;
 use crate::env::AppEnv;
-use crate::js_shims::{fetch_with_timeout, now_iso, now_ms, read_response_text_truncated};
+use crate::js_shims::{fetch_with_timeout, now_iso, now_ms};
 
 const OUTBOUND_HTTP_TIMEOUT_MS: u64 = 8_000;
-const MAX_OUTBOUND_TEXT_BYTES: usize = 16 * 1024;
+
+// Read one byte past the limit to distinguish a complete 32 KiB reply from a
+// partial JSON prefix. Dropping the stream ends consumption of larger replies.
+async fn read_provider_body(response: &mut worker::Response) -> String {
+    use futures_util::StreamExt;
+    let Ok(mut stream) = response.stream() else {
+        return String::new();
+    };
+    let mut bytes = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        let Ok(chunk) = chunk else {
+            return String::new();
+        };
+        let remaining = MAX_RESPONSE_BYTES + 1 - bytes.len();
+        bytes.extend_from_slice(&chunk[..chunk.len().min(remaining)]);
+        if bytes.len() > MAX_RESPONSE_BYTES {
+            break;
+        }
+    }
+    String::from_utf8_lossy(&bytes).into_owned()
+}
 
 pub struct WorkerWebhookTransport;
 
@@ -54,7 +74,7 @@ impl WebhookHttpTransport for WorkerWebhookTransport {
         let mut resp = fetch_with_timeout(req, OUTBOUND_HTTP_TIMEOUT_MS).await?;
         let status = resp.status_code();
         let location = resp.headers().get("location").ok().flatten();
-        let resp_body = read_response_text_truncated(&mut resp, MAX_OUTBOUND_TEXT_BYTES).await;
+        let resp_body = read_provider_body(&mut resp).await;
         Ok(OutboundHttpResponse {
             status,
             body: resp_body,
@@ -92,7 +112,9 @@ pub async fn send_telegram_message(
     if chats.is_empty() {
         return (false, Some("Thiếu Chat ID".to_string()));
     }
-    let sends = chats.into_iter().map(|id| send_telegram_to_chat(token, id, html_text));
+    let sends = chats
+        .into_iter()
+        .map(|id| send_telegram_to_chat(token, id, html_text));
     futures_util::future::join_all(sends)
         .await
         .into_iter()
@@ -121,16 +143,23 @@ async fn send_telegram_to_chat(token: &str, chat: &str, html_text: &str) -> (boo
     let Ok(req) = Request::new_with_init(&url, &init) else {
         return (false, Some("Lỗi tạo request Telegram".to_string()));
     };
-    let Ok(mut resp) = fetch_with_timeout(req, OUTBOUND_HTTP_TIMEOUT_MS).await else {
-        return (false, Some("Không thể kết nối tới Telegram API".to_string()));
+    let Ok(mut resp) = fetch_with_timeout(req, 6_000).await else {
+        return (
+            false,
+            Some("Không thể kết nối tới Telegram API".to_string()),
+        );
     };
     let status = resp.status_code();
-    let text = read_response_text_truncated(&mut resp, MAX_OUTBOUND_TEXT_BYTES * 2).await;
-    let parsed: Option<Value> = serde_json::from_str(&text).ok();
+    let text = read_provider_body(&mut resp).await;
+    let parsed: Option<Value> = if text.len() <= MAX_RESPONSE_BYTES {
+        serde_json::from_str(&text).ok()
+    } else {
+        None
+    };
     let tg_ok = parsed
         .as_ref()
         .and_then(|v| v.get("ok").and_then(|b| b.as_bool()))
-        != Some(false);
+        == Some(true);
     let desc = parsed
         .as_ref()
         .and_then(|v| v.get("description").and_then(|s| s.as_str()))
@@ -143,7 +172,12 @@ pub async fn send_telegram_transaction_alert(
     tx: &TransactionRecord,
 ) -> (bool, Option<String>) {
     let html = build_telegram_transaction_alert_html(tx, now_ms());
-    send_telegram_message(&settings.telegram_bot_token, &settings.telegram_chat_id, &html).await
+    send_telegram_message(
+        &settings.telegram_bot_token,
+        &settings.telegram_chat_id,
+        &html,
+    )
+    .await
 }
 
 pub struct WorkerTelegramTransport;
@@ -245,9 +279,15 @@ pub async fn broadcast_realtime_payment_link(env: &AppEnv, link: &PaymentLinkRec
             pay_core::types::PaymentLinkStatus::Paid | pay_core::types::PaymentLinkStatus::Overpaid
         )
     {
-        let _ = crate::routes::telegram::invoke(&env.raw, &serde_json::json!({"sweepQr":true})).await;
+        let _ =
+            crate::routes::telegram::invoke(&env.raw, &serde_json::json!({"sweepQr":true})).await;
     }
-    post_do_internal(env, "/_internal/broadcast-link", &BroadcastLinkBody { link }).await;
+    post_do_internal(
+        env,
+        "/_internal/broadcast-link",
+        &BroadcastLinkBody { link },
+    )
+    .await;
 }
 
 pub async fn revoke_staff_realtime_sockets(env: &AppEnv) {
@@ -305,6 +345,7 @@ pub async fn run_pending_dispatches(env: AppEnv, dispatches: Vec<PendingTxDispat
     let db = D1Executor::new(d1_raw);
     let transport = WorkerWebhookTransport;
     let telegram = WorkerTelegramTransport;
+    let ladi_endpoint = env.str_opt("LADIPAGE_WEBHOOK_URL");
 
     for pd in dispatches {
         let link_fut = async {
@@ -324,7 +365,7 @@ pub async fn run_pending_dispatches(env: AppEnv, dispatches: Vec<PendingTxDispat
             &pd.settings,
             pd.allow_local,
         );
-        let wh_fut = dispatch_with_input(
+        let wh_fut = dispatch_with_endpoint(
             &db,
             &transport,
             &telegram,
@@ -333,8 +374,10 @@ pub async fn run_pending_dispatches(env: AppEnv, dispatches: Vec<PendingTxDispat
             pd.allow_local,
             &now_ms,
             pd.bank_input.as_ref(),
+            ladi_endpoint.as_deref(),
         );
-        let (_, _, _, wh_res) = futures_util::future::join4(link_fut, tx_fut, push_fut, wh_fut).await;
+        let (_, _, _, wh_res) =
+            futures_util::future::join4(link_fut, tx_fut, push_fut, wh_fut).await;
         let created_ids = wh_res.unwrap_or_default();
 
         if !created_ids.is_empty() {

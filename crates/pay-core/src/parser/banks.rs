@@ -1,5 +1,6 @@
 use crate::banks::find_bank;
 use crate::parser::filters::{
+    compact_acb_time, local_time_iso, parse_vnd_balance,
     decode_html_entities, extract_html_table_key_values_ordered, extract_order_id,
     extract_unsigned_vnd_amount, fold_vietnamese, html_to_clean_text,
     is_explicit_non_transaction_notice, is_order_boundary_byte, next_byte_at, normalize_key,
@@ -238,9 +239,8 @@ pub fn parse_cake_email(
     }
 
     let (amt, amt_dir) = parse_numeric_vnd(raw_amount.as_deref());
-    let (bal, _) = parse_numeric_vnd(raw_balance.as_deref());
     res.amount = amt;
-    res.balance_after = if bal > 0 { Some(bal) } else { None };
+    res.balance_after = parse_vnd_balance(raw_balance.as_deref());
 
     static DEBIT_LABEL_RE: OnceLock<Regex> = OnceLock::new();
     static INTEREST_RE: OnceLock<Regex> = OnceLock::new();
@@ -327,7 +327,7 @@ pub fn parse_acb_email(
     let sms_hdr_caps = SMS_HDR_RE
         .get_or_init(|| {
             Regex::new(
-                r"(?i)\bTK\s+([0-9xX*]{6,19})(?:\s*\(\s*([A-Za-z]{3})\s*\))?\s*([+-]\s*[0-9][0-9.,]*)\s*(?:VND|vnd|đ|Đ|₫)?(?:\s+(?:luc|lúc)\s+(\d{1,2}:\d{2}(?::\d{2})?[,\s]+\d{1,2}[/-]\d{1,2}[/-]\d{2,4}|\d{1,2}[/-]\d{1,2}[/-]\d{2,4}[,\s]+\d{1,2}:\d{2}(?::\d{2})?|[^\r\n.]+))?",
+                r"(?i)\bTK\s+([0-9xX*]{6,19})(?:\s*\(\s*([A-Za-z]{3})\s*\))?\s*([+-]\s*[0-9][0-9.,]*)\s*(?:VND|vnd|đ|Đ|₫)?(?:\s+(?:luc|lúc)\s+(\d{1,2}:\d{2}(?::\d{2})?[,\s]+\d{1,2}[/-]\d{1,2}[/-]\d{2,4}|\d{1,2}[/-]\d{1,2}[/-]\d{2,4}[,\s]+\d{1,2}:\d{2}(?::\d{2})?|[^\r\n]+))?",
             )
             .unwrap()
         })
@@ -464,25 +464,8 @@ pub fn parse_acb_email(
         }
     }
 
-    static TIME_RE: OnceLock<Regex> = OnceLock::new();
-    if let Some(c) = TIME_RE
-        .get_or_init(|| Regex::new(r"\b(\d{2})(\d{2})(\d{2})-(\d{2}):(\d{2}):(\d{2})\b").unwrap())
-        .captures(desc_or_text)
-    {
-        let mut day = c[1].parse::<u32>().unwrap_or(1);
-        let mut month = c[2].parse::<u32>().unwrap_or(1);
-        let year = 2000 + c[3].parse::<u32>().unwrap_or(0);
-        if month > 12 && day <= 12 {
-            std::mem::swap(&mut day, &mut month);
-        }
-        res.transaction_date = Some(format!(
-            "{year}-{month:02}-{day:02}T{}:{}:{}+07:00",
-            &c[4], &c[5], &c[6]
-        ));
-    } else {
-        res.transaction_date =
-            parse_vn_date_time_to_iso(sms_luc_date.as_deref().or(Some(&clean_text)));
-    }
+    res.transaction_date = compact_acb_time(desc_or_text, true)
+        .or_else(|| parse_vn_date_time_to_iso(sms_luc_date.as_deref().or(Some(&clean_text))));
 
     if let Some(desc) = &res.description {
         static SENDER_RE: OnceLock<Regex> = OnceLock::new();
@@ -516,9 +499,8 @@ pub fn parse_acb_email(
             .map_or(raw, |m| m.as_str())
     });
     let (amt, amt_dir) = parse_numeric_vnd(amount_field);
-    let (bal, _) = parse_numeric_vnd(raw_balance.as_deref());
     res.amount = amt;
-    res.balance_after = if bal > 0 { Some(bal) } else { None };
+    res.balance_after = parse_vnd_balance(raw_balance.as_deref());
     res.transaction_type = amt_dir.unwrap_or(TransactionDirection::Credit);
     res.order_id = extract_order_id(res.description.as_deref(), custom_prefixes, None)
         .or_else(|| extract_order_id(Some(&clean_text), custom_prefixes, None));
@@ -612,8 +594,7 @@ pub fn parse_timo_email(
         })
         .captures(&clean_text)
     {
-        let (pb, _) = parse_numeric_vnd(Some(&c[1]));
-        res.balance_after = if pb > 0 { Some(pb) } else { None };
+        res.balance_after = parse_vnd_balance(Some(&c[1]));
     }
 
     static DESC_RE: OnceLock<Regex> = OnceLock::new();
@@ -660,9 +641,7 @@ pub fn parse_timo_email(
         let hh = c.get(4).map(|g| g.as_str()).unwrap_or("00");
         let mi = c.get(5).map(|g| g.as_str()).unwrap_or("00");
         let ss = c.get(6).map(|g| g.as_str()).unwrap_or("00");
-        res.transaction_date = Some(format!(
-            "{yyyy}-{mm:0>2}-{dd:0>2}T{hh:0>2}:{mi:0>2}:{ss:0>2}+07:00"
-        ));
+        res.transaction_date = local_time_iso(yyyy, mm, dd, hh, mi, ss);
     }
 
     res.order_id = extract_order_id(res.description.as_deref(), custom_prefixes, None)
@@ -956,13 +935,20 @@ pub fn parse_generic_bank_content(
         if let Some(c) = BAL_RE
             .get_or_init(|| {
                 Regex::new(
-                    r"(?i)(?:SD(?:\s+kh[aả]\s+d[uụ]ng|\s+kha\s+dung)?|s[oố]\s*d[uư](?:\s+cu[oố]i|\s+m[oớ]i|\s+hi[eệ]n\s+t[aạ]i|\s+sau\s+giao\s+d[iị]ch|\s+kh[aả]\s+d[uụ]ng)?|so\s*du(?:\s+cuoi|\s+moi|\s+hien\s+tai|\s+kha\s+dung)?)(?:\s+c[uủ]a\s+t[aà]i\s+kho[aả]n\s+[^\n\r:]{1,40}?)?(?:\s+l[aà]\b)?[:\s]*([0-9]{1,3}(?:[.,][0-9]{3})+)\s*(?:VND|vnd|đ|Đ|₫|d)?",
+                    r"(?i)(?:SD(?:\s+kh[aả]\s+d[uụ]ng|\s+kha\s+dung)?|s[oố]\s*d[uư](?:\s+cu[oố]i|\s+m[oớ]i|\s+hi[eệ]n\s+t[aạ]i|\s+sau\s+giao\s+d[iị]ch|\s+kh[aả]\s+d[uụ]ng)?|so\s*du(?:\s+cuoi|\s+moi|\s+hien\s+tai|\s+kha\s+dung)?)(?:\s+c[uủ]a\s+t[aà]i\s+kho[aả]n\s+[^\n\r:]{1,40}?)?(?:\s+l[aà]\b)?[:\s]*([0-9]{1,3}(?:[.,][0-9]{3})+|0(?:[.,]0{1,2})?)\s*(?:VND|vnd|đ|Đ|₫|d)?",
                 )
                 .unwrap()
             })
             .captures(&clean)
         {
-            raw_balance = Some(c[1].to_string());
+            if let Some(value) = c.get(1) {
+                // Do not read the leading zero of a longer amount as a zero balance.
+                let partial = matches!(&clean.as_bytes()[value.end()..],
+                    [b'0'..=b'9', ..] | [b'.' | b',', b'0'..=b'9', ..]);
+                if !value.as_str().starts_with('0') || !partial {
+                    raw_balance = Some(value.as_str().to_string());
+                }
+            }
         }
     }
 
@@ -1151,9 +1137,8 @@ pub fn parse_generic_bank_content(
     }
 
     let (amt, amt_dir) = parse_numeric_vnd(raw_amount.as_deref());
-    let (bal, _) = parse_numeric_vnd(raw_balance.as_deref());
     res.amount = amt;
-    res.balance_after = if bal > 0 { Some(bal) } else { None };
+    res.balance_after = parse_vnd_balance(raw_balance.as_deref());
 
     static CREDIT_CUE_RE: OnceLock<Regex> = OnceLock::new();
     static DEBIT_CUE_RE: OnceLock<Regex> = OnceLock::new();

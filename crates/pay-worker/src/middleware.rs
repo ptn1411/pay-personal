@@ -131,6 +131,17 @@ pub fn request_origin(uri: &Uri, headers: &HeaderMap) -> (String, bool) {
     )
 }
 
+pub(crate) fn same_origin_referer(headers: &HeaderMap, expected_origin: &str) -> bool {
+    let Some(value) = headers.get(header::REFERER) else {
+        return true;
+    };
+    value
+        .to_str()
+        .ok()
+        .and_then(|raw| url::Url::parse(raw).ok())
+        .is_some_and(|url| url.origin().ascii_serialization() == expected_origin)
+}
+
 pub fn is_same_origin_mutation(method: &Method, headers: &HeaderMap, expected_origin: &str) -> bool {
     if matches!(method, &Method::GET | &Method::HEAD | &Method::OPTIONS) {
         return true;
@@ -144,6 +155,8 @@ pub fn is_same_origin_mutation(method: &Method, headers: &HeaderMap, expected_or
         if origin != expected_origin {
             return false;
         }
+    } else if !same_origin_referer(headers, expected_origin) {
+        return false;
     }
     if let Some(fetch_site) = headers
         .get("sec-fetch-site")

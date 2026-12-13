@@ -1,4 +1,8 @@
 import { segmentVietnameseChunks } from '../shared/vn-speech';
+import { readResponseBytesBounded } from './catalog-fetcher';
+
+const MAX_TTS_CHUNK_BYTES = 2 * 1024 * 1024;
+const MAX_TTS_JSON_BYTES = 4 * 1024 * 1024;
 
 const GOOGLE_CLOUD_VOICES = new Set([
   'vi-VN-Neural2-A',
@@ -50,9 +54,13 @@ async function fetchGoogleTranslateChunk(chunk: string, speed: string): Promise<
       });
       lastStatus = resp.status;
       if (resp.ok) {
-        const buf = await resp.arrayBuffer();
-        if (buf.byteLength > 0) {
-          return new Uint8Array(buf);
+        const bytes = await readResponseBytesBounded(
+          resp,
+          MAX_TTS_CHUNK_BYTES,
+          'Google TTS chunk vượt quá giới hạn 2MB',
+        );
+        if (bytes.byteLength > 0) {
+          return bytes;
         }
       }
     } catch {
@@ -92,7 +100,12 @@ export async function synthesizeVietnameseSpeech(params: {
     if (!resp.ok) {
       throw new Error(`Google Cloud TTS lỗi HTTP ${resp.status}`);
     }
-    const json = (await resp.json()) as { audioContent?: string };
+    const rawBytes = await readResponseBytesBounded(
+      resp,
+      MAX_TTS_JSON_BYTES,
+      'Google Cloud TTS phản hồi vượt quá giới hạn 4MB',
+    );
+    const json = JSON.parse(new TextDecoder().decode(rawBytes)) as { audioContent?: string };
     if (!json.audioContent) {
       throw new Error('Google Cloud TTS không trả về dữ liệu âm thanh');
     }

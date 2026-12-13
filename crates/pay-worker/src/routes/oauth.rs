@@ -13,10 +13,10 @@ use pay_core::db::{
 };
 use pay_core::oauth::{
     build_authorization_server_metadata, build_protected_resource_metadata,
-    build_redirect_location, compute_pkce_s256, consent_csp_header,
+    build_redirect_location, compute_pkce_s256, consent_csp_with_turnstile,
     extract_basic_client_credentials, is_redirect_uri_allowed, is_valid_code_challenge,
     is_valid_code_verifier, is_valid_resource, normalize_client_name, parse_cimd_metadata_json,
-    render_consent_html, render_error_html, resolve_well_known_chatgpt_cimd_fallback,
+    render_consent_with_turnstile, render_error_html, resolve_well_known_chatgpt_cimd_fallback,
     sign_authorize_csrf_token, validate_oauth_client_redirect_uri, verify_authorize_csrf_token,
     ConsentHtmlParams, ResolvedOauthClient, ACCESS_TOKEN_TTL_SEC, MAX_CIMD_BYTES,
     MAX_OAUTH_BODY_BYTES,
@@ -97,8 +97,9 @@ fn oauth_html_response(
     status: StatusCode,
     redirect_origin: Option<&str>,
     referrer_policy: &str,
+    turnstile: bool,
 ) -> Response<Body> {
-    let csp = consent_csp_header(redirect_origin);
+    let csp = consent_csp_with_turnstile(redirect_origin, turnstile);
     Response::builder()
         .status(status)
         .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
@@ -117,6 +118,7 @@ fn error_html_response(title: &str, message: &str, status: StatusCode) -> Respon
         status,
         None,
         "no-referrer",
+        false,
     )
 }
 
@@ -618,6 +620,12 @@ pub async fn handle_oauth_authorize(
                     StatusCode::FORBIDDEN,
                 );
             }
+        } else if !crate::middleware::same_origin_referer(&headers, &origin) {
+            return error_html_response(
+                "Từ chối yêu cầu chéo nguồn",
+                "Referer của yêu cầu POST không khớp với máy chủ.",
+                StatusCode::FORBIDDEN,
+            );
         }
         match parse_form_or_json_params(&headers, body).await {
             Ok(p) => p,
@@ -740,7 +748,13 @@ pub async fn handle_oauth_authorize(
         "mcp:read"
     };
 
-    if method == Method::GET {
+    let turnstile_secret = if is_admin_authenticated {
+        None
+    } else {
+        state.env.str_opt("TURNSTILE_SECRET_KEY")
+    };
+    let site_key = turnstile_secret.as_ref().and_then(|_| state.env.str_opt("TURNSTILE_SITE_KEY"));
+    let render_form = |scope: &str, message: Option<&str>| {
         let csrf = sign_authorize_csrf_token(
             &secrets.session_secret,
             &client.client_id,
@@ -748,7 +762,7 @@ pub async fn handle_oauth_authorize(
             code_challenge,
             sec,
         );
-        let html = render_consent_html(&ConsentHtmlParams {
+        let form = ConsentHtmlParams {
             app_title: &app_title,
             client_name: &client.client_name,
             client_id: &client.client_id,
@@ -758,17 +772,21 @@ pub async fn handle_oauth_authorize(
             code_challenge,
             state: &state_param,
             resource: &normalized_resource,
-            default_scope,
+            default_scope: scope,
             is_admin_authenticated,
             csrf_token: &csrf,
-            error_message: None,
-        });
-        return oauth_html_response(
-            html,
-            StatusCode::OK,
+            error_message: message,
+        };
+        oauth_html_response(
+            render_consent_with_turnstile(&form, site_key.as_deref()),
+            if message.is_some() { StatusCode::UNAUTHORIZED } else { StatusCode::OK },
             redirect_origin.as_deref(),
             "same-origin",
-        );
+            site_key.is_some(),
+        )
+    };
+    if method == Method::GET {
+        return render_form(default_scope, None);
     }
 
     // POST /oauth/authorize
@@ -796,48 +814,22 @@ pub async fn handle_oauth_authorize(
     let submitted_csrf = params.get("csrf_token").map(|s| s.trim()).unwrap_or("");
     let submitted_password = params.get("password").map(String::as_str).unwrap_or("");
 
-    if is_admin_authenticated {
-        let ok = verify_authorize_csrf_token(
+    if (is_admin_authenticated || !submitted_csrf.is_empty())
+        && !verify_authorize_csrf_token(
             submitted_csrf,
             &secrets.session_secret,
             &client.client_id,
             redirect_uri,
             code_challenge,
             sec,
+        )
+    {
+        return render_form(
+            submitted_scope,
+            Some("Phiên xác nhận đã hết hạn hoặc thiếu CSRF token hợp lệ. Vui lòng thử lại."),
         );
-        if !ok {
-            let fresh_csrf = sign_authorize_csrf_token(
-                &secrets.session_secret,
-                &client.client_id,
-                redirect_uri,
-                code_challenge,
-                sec,
-            );
-            let html = render_consent_html(&ConsentHtmlParams {
-                app_title: &app_title,
-                client_name: &client.client_name,
-                client_id: &client.client_id,
-                is_cimd: client.is_cimd,
-                redirect_uri,
-                redirect_host: &redirect_host,
-                code_challenge,
-                state: &state_param,
-                resource: &normalized_resource,
-                default_scope: submitted_scope,
-                is_admin_authenticated,
-                csrf_token: &fresh_csrf,
-                error_message: Some(
-                    "Phiên xác nhận đã hết hạn hoặc thiếu CSRF token hợp lệ. Vui lòng thử lại.",
-                ),
-            });
-            return oauth_html_response(
-                html,
-                StatusCode::UNAUTHORIZED,
-                redirect_origin.as_deref(),
-                "same-origin",
-            );
-        }
-    } else {
+    }
+    if !is_admin_authenticated {
         let client_ip = get_client_ip(&headers);
         if let Ok((allowed, retry_after_sec)) =
             check_login_rate_limit(&db, &client_ip, sec, &iso).await
@@ -852,38 +844,24 @@ pub async fn handle_oauth_authorize(
                 );
             }
         }
+        if let Some(secret) = turnstile_secret.as_deref() {
+            let token = params
+                .get("cf-turnstile-response")
+                .or_else(|| params.get("turnstile_token"))
+                .map_or("", String::as_str);
+            let parsed = Url::parse(&origin).ok();
+            let host = parsed.as_ref().and_then(Url::host_str).unwrap_or_default();
+            if let Err(message) =
+                crate::security::verify_turnstile_token(token, &client_ip, host, secret).await
+            {
+                return render_form(submitted_scope, Some(&message));
+            }
+        }
         if submitted_password.is_empty()
             || !verify_admin_password_input(submitted_password, &secrets)
         {
             let _ = record_login_failure(&db, &client_ip, sec, &iso).await;
-            let fresh_csrf = sign_authorize_csrf_token(
-                &secrets.session_secret,
-                &client.client_id,
-                redirect_uri,
-                code_challenge,
-                sec,
-            );
-            let html = render_consent_html(&ConsentHtmlParams {
-                app_title: &app_title,
-                client_name: &client.client_name,
-                client_id: &client.client_id,
-                is_cimd: client.is_cimd,
-                redirect_uri,
-                redirect_host: &redirect_host,
-                code_challenge,
-                state: &state_param,
-                resource: &normalized_resource,
-                default_scope: submitted_scope,
-                is_admin_authenticated: false,
-                csrf_token: &fresh_csrf,
-                error_message: Some("Mật khẩu quản trị viên không chính xác."),
-            });
-            return oauth_html_response(
-                html,
-                StatusCode::UNAUTHORIZED,
-                redirect_origin.as_deref(),
-                "same-origin",
-            );
+            return render_form(submitted_scope, Some("Mật khẩu quản trị viên không chính xác."));
         }
         let _ = clear_login_failures(&db, &client_ip, &iso).await;
         if secrets.admin_password_generated && !secrets.admin_password_claimed {

@@ -1,3 +1,6 @@
+import { publicEndpoint } from './direct-webhooks';
+import { iphoneAdmin, iphoneIngress } from './iphone-devices';
+import { STAFF_COOKIE, STAFF_TTL_SECONDS, staffAdminRequest, staffRequest } from './staff-accounts';
 import { readPreferences, writePreferences } from './preferences';
 import { enabled } from '../shared/preferences';
 import { importStatement } from './statement';
@@ -7,10 +10,9 @@ import { tagRequest } from './transaction-tags';
 import { passkeyRequest } from './passkeys';
 import { debtRequest, linkedDebt } from './debts';
 import { finishTelegramQrSessions } from './telegram-transport';
+import { parseShortcutForm } from './shortcut-form';
 import { telegramRequest } from './telegram-api';
 import QRCode from 'qrcode';
-import { parseShortcutForm } from './shortcut-form';
-import { APP_VERSION, normalizeUpstreamRepo } from '../shared/version';
 import { findBank, VIETQR_BANKS } from '../shared/banks';
 import { BANK_APP_DEEPLINKS } from '../shared/deeplinks';
 import { bytesToBase64, sanitizeHalftonePreset } from '../shared/halftone';
@@ -22,6 +24,7 @@ import type {
   CatalogFieldMapping,
   EdgeCapabilities,
   OrderLineItem,
+  ParsedTransactionResult,
   PublicLegalInfo,
   QrStudioTemplate,
   SystemDiagnosticsSnapshot,
@@ -87,9 +90,10 @@ import {
   getTransactionDetail,
   getUniversalParserConfig,
   getWebhookById,
+  invalidateBankAccountsCache,
+  isFtsAvailable,
   listActiveAdminSessions,
   invalidateDashboardCache,
-  isFtsAvailable,
   listBankAccounts,
   listDeliveries,
   listInboundEvents,
@@ -157,6 +161,7 @@ import {
   parseMacroDroidTextEnvelope,
   parseWebhookPayload,
   resolveMergedOrderPrefixes,
+  tryUniversalRulesOverride,
   unwrapNestedNotificationJson,
 } from './pipeline';
 import { verifyCloudflareAccessJwt, verifyGoogleIdToken, verifyTurnstileToken } from './security';
@@ -184,6 +189,7 @@ import {
   validatePushSubscriptionInput,
 } from './web-push';
 import { matchesImageMagicBytes, scanMenuImageWithVision, verifyTransferReceiptImage, VisionInputError } from './vision';
+import { APP_VERSION, normalizeUpstreamRepo } from '../shared/version';
 import { checkSystemVersion } from './updater';
 import { isTxVisibleToKey, matchesIfNoneMatch } from '../shared/open-api';
 import {
@@ -309,7 +315,7 @@ async function saveBankAccount(
     }
     throw err;
   }
-  invalidateDashboardCache(db);
+  invalidateBankAccountsCache(db);
   return json({ data: await listBankAccounts(db) }, id === null ? 201 : 200);
 }
 
@@ -320,7 +326,25 @@ function isSameOriginMutation(request: Request, expectedOrigin: string): boolean
   if (origin && origin !== expectedOrigin) return false;
   const fetchSite = request.headers.get('sec-fetch-site')?.toLowerCase();
   if (fetchSite && fetchSite !== 'same-origin' && fetchSite !== 'none') return false;
+  if (!origin) {
+    const referer = request.headers.get('referer');
+    if (referer) {
+      try {
+        if (new URL(referer).origin !== expectedOrigin) return false;
+      } catch {
+        return false;
+      }
+    }
+  }
   return true;
+}
+
+function safeDecodePathSegment(raw: string): string | null {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return null;
+  }
 }
 
 function getClientIp(request: Request): string {
@@ -1095,6 +1119,22 @@ async function handleApiRequest(
   }
 
   // ─── Inbound Gateways (Email HTTP & Webhook HTTP) ────────────────────────
+  if (path === '/api/ingest/iphone') {
+    if (method !== 'POST') return json({ error: 'Chỉ nhận POST.' }, 405, { Allow: 'POST' });
+    if (url.search) return json({ error: 'Không dùng tham số URL.' }, 400);
+    if (request.headers.get('content-type')?.split(';')[0].trim().toLowerCase() !== 'application/json') {
+      return json({ error: 'Cần nội dung JSON.' }, 415);
+    }
+    await ensureSchema(env.DB);
+    const [status, result] = await iphoneIngress(env.DB, request.headers.get('X-PP-Device-Key') || '',
+      () => readJsonBody(request, 24 * 1024));
+    if (status === 401) {
+      const rate = await consumeActionRateLimit(env.DB, 'iphone:bad:' + getClientIp(request), 8, 60);
+      if (!rate.allowed) return json({ error: 'Quá nhiều lần sai khóa.' }, 429);
+    }
+    return json(result, status);
+  }
+
   if (method === 'POST' && path === '/api/ingest/webhook') {
     const rawBody = await readBoundedText(request, MAX_JSON_BYTES);
     const auth = await verifyIngestAuth(request, rawBody, env);
@@ -1109,6 +1149,7 @@ async function handleApiRequest(
     }
 
     const outcome = await ingestWebhookJson({
+      staffIngress: true,
       db: env.DB,
       env,
       rawBody,
@@ -1134,14 +1175,14 @@ async function handleApiRequest(
       } catch {
         return json({ error: 'Payload JSON email không hợp lệ' }, 400);
       }
-      const outcome = await ingestJsonEmail({ db: env.DB, env, body, waitUntil });
+      const outcome = await ingestJsonEmail({ db: env.DB, env, staffIngress: true, body, waitUntil });
       return json({ success: true, ...outcome });
     } else {
       const rawBuffer = await readBoundedBuffer(request, MAX_EMAIL_BYTES);
       const rawText = new TextDecoder().decode(rawBuffer);
       const auth = await verifyIngestAuth(request, rawText, env);
       if (!auth.ok) return json({ error: auth.reason || 'Unauthorized' }, 401);
-      const outcome = await ingestRawMimeEmail({ db: env.DB, env, rawBuffer, waitUntil });
+      const outcome = await ingestRawMimeEmail({ db: env.DB, env, staffIngress: true, rawBuffer, waitUntil });
       return json({ success: true, ...outcome });
     }
   }
@@ -1628,6 +1669,24 @@ async function handleApiRequest(
     );
   }
 
+  // Named cashiers never inherit admin authority or accept a shared link.
+  if (path.startsWith('/api/staff/auth/') || path === '/api/staff/history') {
+    if (env.STAFF_ACCOUNTS_ENABLED !== 'true') return json({ error: 'Cổng cá nhân chưa bật.' }, 404);
+    if (!isSameOriginMutation(request, url.origin)) return json({ error: 'Yêu cầu khác nguồn.' }, 403);
+    if (method === 'POST' && !request.headers.get('content-type')?.toLowerCase().startsWith('application/json')) {
+      return json({ error: 'Yêu cầu JSON.' }, 415);
+    }
+    await ensureSchema(env.DB);
+    const [status, data, cookie] = await staffRequest(env.DB, {
+      path, method, token: readCookie(request, STAFF_COOKIE), ip: getClientIp(request),
+      body: method === 'POST' ? await readJsonBody(request, 8192) : {},
+      before: url.searchParams.get('before'),
+    });
+    return json(data, status, cookie === undefined ? undefined : {
+      'Set-Cookie': `${STAFF_COOKIE}=${cookie}; Path=/api/staff; HttpOnly; SameSite=Strict; Max-Age=${cookie ? STAFF_TTL_SECONDS : 0}${url.protocol === 'https:' ? '; Secure' : ''}`,
+    });
+  }
+
   // ─── Staff / Cashier Read-Only Feed (Hides balance_after & debits) ───────
   if (method === 'GET' && path === '/api/staff/feed') {
     const staff = await verifyStaffToken(request, env, true);
@@ -1908,6 +1967,22 @@ async function handleVisionVerifyReceipt(params: {
 
   await ensureSchema(env.DB);
   const allowLocal = env.ALLOW_LOCAL_WEBHOOKS === 'true';
+
+  if (path === '/api/admin/iphone-devices' || path.startsWith('/api/admin/iphone-devices/')) {
+    if (!isSameOriginMutation(request, url.origin)) return json({ error: 'Yêu cầu khác nguồn.' }, 403);
+    const [status, result] = await iphoneAdmin(env.DB, method, path,
+      method === 'POST' ? await readJsonBody(request, 2048) : {});
+    return json(result, status);
+  }
+
+  if (path.startsWith('/api/admin/staff/')) {
+    if (env.STAFF_ACCOUNTS_ENABLED !== 'true') return json({ error: 'Cổng cá nhân chưa bật.' }, 404);
+    if (!isSameOriginMutation(request, url.origin)) return json({ error: 'Yêu cầu khác nguồn.' }, 403);
+    const [status, data] = await staffAdminRequest(env.DB, {
+      path, method, body: method === 'POST' ? await readJsonBody(request, 8192) : {},
+    });
+    return json(data, status);
+  }
 
   if (path === '/api/preferences') {
     if (method === 'GET') return json(await readPreferences(env.DB));
@@ -2277,6 +2352,7 @@ async function handleVisionVerifyReceipt(params: {
       if (!updateRes) return json({ error: 'Không tìm thấy giao dịch' }, 404);
 
       const resendWebhooks = body.resend_webhooks === true;
+      let needsRefresh = false;
       if (updateRes.core_changed || resendWebhooks) {
         const nowIso = new Date().toISOString();
         const sup = await env.DB
@@ -2285,8 +2361,11 @@ async function handleVisionVerifyReceipt(params: {
           )
           .bind(nowIso, txId)
           .run();
-        if (Number(sup.meta.changes || 0) > 0 && !resendWebhooks) {
-          await recomputeTransactionWebhookStatus(env.DB, txId);
+        if (Number(sup.meta.changes || 0) > 0) {
+          needsRefresh = true;
+          if (!resendWebhooks) {
+            await recomputeTransactionWebhookStatus(env.DB, txId);
+          }
         }
       }
 
@@ -2295,15 +2374,15 @@ async function handleVisionVerifyReceipt(params: {
       }
 
       if (resendWebhooks) {
+        needsRefresh = true;
         const settings = await getSettings(env.DB, env);
-        const freshForDispatch = await getTransactionDetail(env.DB, txId);
-        if (freshForDispatch) {
-          await dispatchWebhooksForTransaction(env.DB, freshForDispatch, settings, allowLocal);
-        }
+        await dispatchWebhooksForTransaction(env.DB, updateRes.transaction, settings, allowLocal);
         await syncRealtimeAlarmFromDb(env);
       }
 
-      const finalDetail = (await getTransactionDetail(env.DB, txId)) || updateRes.transaction;
+      const finalDetail = needsRefresh
+        ? (await getTransactionDetail(env.DB, txId)) || updateRes.transaction
+        : updateRes.transaction;
       await broadcastRealtimeTransactionUpdate(env, {
         ...finalDetail,
         raw_data: null,
@@ -2363,14 +2442,19 @@ async function handleVisionVerifyReceipt(params: {
         ...w,
         secret_key: w.secret_key?.trim() ? maskSecretPreview(w.secret_key) : w.secret_key,
         api_key: w.api_key?.trim() ? maskSecretPreview(w.api_key) : w.api_key,
+        ...publicEndpoint(w),
       }));
       return json({ data: rules });
     }
     if (method === 'POST') {
       const body = await readJsonBody<Record<string, unknown>>(request);
+      if (body.payload_format === 'ladipage') {
+        if (body.url !== undefined) return json({ error: 'URL LadiPage chỉ được cấu hình trong Worker.' }, 400);
+        body.url = 'ladipage:disabled';
+      }
       if (!body.name || !body.url) return json({ error: 'Tên và URL là bắt buộc' }, 400);
       try {
-        assertAllowedWebhookUrl(String(body.url), allowLocal);
+        if (body.payload_format !== 'ladipage') assertAllowedWebhookUrl(String(body.url), allowLocal);
         body.http_method = normalizeWebhookMethod(body.http_method as string | undefined);
         const created = await createWebhook(env.DB, body);
         return json(
@@ -2379,6 +2463,7 @@ async function handleVisionVerifyReceipt(params: {
               ...created,
               secret_key: created.secret_key?.trim() ? maskSecretPreview(created.secret_key) : created.secret_key,
               api_key: created.api_key?.trim() ? maskSecretPreview(created.api_key) : created.api_key,
+              ...publicEndpoint(created),
             },
           },
           201,
@@ -2400,13 +2485,14 @@ async function handleVisionVerifyReceipt(params: {
         if (body.http_method !== undefined) {
           body.http_method = normalizeWebhookMethod(body.http_method as string | undefined);
         }
-        const updated = await updateWebhook(env.DB, whId, body, allowLocal);
+        const updated = await updateWebhook(env.DB, whId, body, allowLocal, env.LADIPAGE_WEBHOOK_URL);
         if (!updated) return json({ error: 'Webhook không tồn tại' }, 404);
         return json({
           data: {
             ...updated,
             secret_key: updated.secret_key?.trim() ? maskSecretPreview(updated.secret_key) : updated.secret_key,
             api_key: updated.api_key?.trim() ? maskSecretPreview(updated.api_key) : updated.api_key,
+            ...publicEndpoint(updated),
           },
         });
       } catch (err) {
@@ -2449,6 +2535,9 @@ async function handleVisionVerifyReceipt(params: {
       .first<Record<string, unknown>>();
     if (!existingRow) return json({ error: 'Không tìm thấy bản ghi gửi Webhook' }, 404);
     const existingDelivery = mapDeliveryRow(existingRow);
+    if (existingDelivery.url.startsWith('ladipage:')) {
+      return json({ error: 'Không gửi lại khoản thu LadiPage. Vui lòng đối chiếu đơn tại Ecom Store.' }, 409);
+    }
     const nowMs = Date.now();
     const nowIso = new Date(nowMs).toISOString();
     if (
@@ -2537,12 +2626,12 @@ async function handleVisionVerifyReceipt(params: {
       env.DB.prepare('UPDATE bank_accounts SET is_default = 0'),
       env.DB.prepare('UPDATE bank_accounts SET is_default = 1 WHERE id = ?').bind(id),
     ]);
-    invalidateDashboardCache(env.DB);
+    invalidateBankAccountsCache(env.DB);
     return json({ data: await listBankAccounts(env.DB) });
   }
   if (method === 'DELETE' && bankAccMatch && !bankAccMatch[2]) {
     await env.DB.prepare('DELETE FROM bank_accounts WHERE id = ?').bind(Number(bankAccMatch[1])).run();
-    invalidateDashboardCache(env.DB);
+    invalidateBankAccountsCache(env.DB);
     return json({ ok: true });
   }
 
@@ -3033,7 +3122,7 @@ async function handleVisionVerifyReceipt(params: {
     if (!contentType.includes('application/json')) {
       const rawBuffer = await readBoundedBuffer(request, MAX_EMAIL_BYTES);
       if (commit) {
-        const outcome = await ingestRawMimeEmail({ db: env.DB, env, rawBuffer, waitUntil });
+        const outcome = await ingestRawMimeEmail({ db: env.DB, env, rawBuffer, waitUntil, origin: 'simulation' });
         return json({ data: outcome });
       }
       // Dry-run parse .eml
@@ -3064,6 +3153,7 @@ async function handleVisionVerifyReceipt(params: {
       if (shouldCommit) {
         const rawStr = JSON.stringify(body.webhook_payload);
         const outcome = await ingestWebhookJson({
+          origin: 'simulation',
           db: env.DB,
           env,
           rawBody: rawStr,
@@ -3073,19 +3163,40 @@ async function handleVisionVerifyReceipt(params: {
         return json({ data: outcome });
       }
       const wp = unwrapNestedNotificationJson(body.webhook_payload);
+      const effectivePrefixes = await resolveMergedOrderPrefixes(env.DB, settings);
       const freeText = String(wp.message || wp.text || wp.body || wp.content || wp.description || '');
       const isBatchCandidate =
         !wp.transaction && wp.transferAmount === undefined && wp.gateway === undefined && wp.amount === undefined;
+      const wpSource = typeof wp.source === 'string' && wp.source.trim() ? wp.source : 'webhook';
+      const wpOwner = resolveParserOwner(adminAuth, url);
       const segments = isBatchCandidate ? splitNotificationBatch(freeText) : [];
       if (segments.length > 1) {
         const titleHint = String(wp.title || wp.subject || '');
         const sender = String(wp.sender || wp.appName || wp.bank || wp.from || titleHint || 'Webhook');
-        const batchParsed = segments.map((seg) =>
-          parseBankNotification({
-            sender,
-            subject: titleHint,
-            text: seg,
-            customPrefixes: settings.order_prefixes,
+        const batchParsed = await Promise.all(
+          segments.map(async (seg) => {
+            const segUni = await tryUniversalRulesOverride({
+              db: env.DB,
+              payload: { ...wp, message: seg, text: seg },
+              source: wpSource,
+              sender,
+              ownerId: wpOwner,
+              customPrefixes: effectivePrefixes,
+            });
+            if (segUni?.stop && segUni.parsed) return segUni.parsed;
+            const segParsed = parseBankNotification({
+              sender,
+              subject: titleHint,
+              text: seg,
+              customPrefixes: effectivePrefixes,
+            });
+            if ((!segParsed.is_transaction || segParsed.amount <= 0) && segUni?.validationErrorFallback) {
+              return {
+                ...segParsed,
+                raw_fields: { ...segParsed.raw_fields, _validation_error: segUni.validationErrorFallback },
+              };
+            }
+            return segParsed;
           }),
         );
         return json({
@@ -3098,35 +3209,55 @@ async function handleVisionVerifyReceipt(params: {
           },
         });
       }
+      const singleUni = await tryUniversalRulesOverride({
+        db: env.DB,
+        payload: wp,
+        source: wpSource,
+        sender: typeof wp.sender === 'string' ? wp.sender : typeof wp.from === 'string' ? wp.from : '',
+        ownerId: wpOwner,
+        customPrefixes: effectivePrefixes,
+      });
       const { parsed: initialParsed, sender: wpSender, subject: wpSubject } = parseWebhookPayload(
         wp,
-        settings.order_prefixes,
+        effectivePrefixes,
       );
-      const parsed =
-        isBatchCandidate &&
-        settings.ai_fallback_enabled &&
-        isAiRuntimeAvailable(env, settings) &&
-        shouldInvokeAiFallback(initialParsed, wpSubject || '', freeText)
-          ? (
-              await classifyWithWorkersAi({
-                waitUntil,
-                ai: env.AI,
-                model: settings.ai_model,
-                settings,
-                allowLocal,
-                sender: wpSender,
-                subject: wpSubject || '',
-                text: freeText,
-                customPrefixes: settings.order_prefixes,
-                fallback: initialParsed,
-              })
-            ).result
-          : initialParsed;
+      let parsed: ParsedTransactionResult;
+      if (singleUni?.stop && singleUni.parsed) {
+        parsed = singleUni.parsed;
+      } else {
+        parsed =
+          isBatchCandidate &&
+          settings.ai_fallback_enabled &&
+          isAiRuntimeAvailable(env, settings) &&
+          shouldInvokeAiFallback(initialParsed, wpSubject || '', freeText)
+            ? (
+                await classifyWithWorkersAi({
+                  waitUntil,
+                  ai: env.AI,
+                  model: settings.ai_model,
+                  settings,
+                  allowLocal,
+                  sender: wpSender,
+                  subject: wpSubject || '',
+                  text: freeText,
+                  customPrefixes: effectivePrefixes,
+                  fallback: initialParsed,
+                })
+              ).result
+            : initialParsed;
+        if ((!parsed.is_transaction || parsed.amount <= 0) && singleUni?.validationErrorFallback) {
+          parsed = {
+            ...parsed,
+            raw_fields: { ...parsed.raw_fields, _validation_error: singleUni.validationErrorFallback },
+          };
+        }
+      }
       return json({ data: { status: 'dry_run', parsed, batch_count: 1 } });
     }
 
     if (shouldCommit) {
       const outcome = await ingestJsonEmail({
+        origin: 'simulation',
         db: env.DB,
         env,
         body: {
@@ -3281,7 +3412,10 @@ async function handleVisionVerifyReceipt(params: {
     if (!isSameOriginMutation(request, url.origin)) {
       return json({ error: 'Yêu cầu chéo nguồn bị từ chối' }, 403);
     }
-    const ruleId = decodeURIComponent(parserRuleActionMatch[1]);
+    const ruleId = safeDecodePathSegment(parserRuleActionMatch[1]);
+    if (ruleId === null) {
+      return json({ error: 'ID quy tắc chứa ký tự URL không hợp lệ' }, 400);
+    }
     const action = parserRuleActionMatch[2];
     const body = await readJsonBody<Record<string, unknown>>(request, 16 * 1024).catch(
       () => ({} as Record<string, unknown>),
@@ -3370,7 +3504,10 @@ async function handleVisionVerifyReceipt(params: {
     if (!isSameOriginMutation(request, url.origin)) {
       return json({ error: 'Yêu cầu chéo nguồn bị từ chối' }, 403);
     }
-    const ruleId = decodeURIComponent(parserRuleMatch[1]);
+    const ruleId = safeDecodePathSegment(parserRuleMatch[1]);
+    if (ruleId === null) {
+      return json({ error: 'ID quy tắc chứa ký tự URL không hợp lệ' }, 400);
+    }
     if (method === 'PUT') {
       const body = await readJsonBody<Record<string, unknown>>(request, 512 * 1024);
       const ownerId = resolveParserOwner(adminAuth, url, body.owner_id);
@@ -3445,7 +3582,10 @@ async function handleVisionVerifyReceipt(params: {
     if (!isSameOriginMutation(request, url.origin)) {
       return json({ error: 'Yêu cầu chéo nguồn bị từ chối' }, 403);
     }
-    const sampleId = decodeURIComponent(parserSampleMatch[1]);
+    const sampleId = safeDecodePathSegment(parserSampleMatch[1]);
+    if (sampleId === null) {
+      return json({ error: 'ID mẫu kiểm thử chứa ký tự URL không hợp lệ' }, 400);
+    }
     const ownerId = resolveParserOwner(adminAuth, url);
     const cfg = await getUniversalParserConfig(env.DB);
     const nextSamples = cfg.saved_samples.filter(
@@ -3526,6 +3666,7 @@ async function handleVisionVerifyReceipt(params: {
         ? { ...cfg, builtin_fallback_enabled: false, rules: [draftRule] }
         : undefined;
       const outcome = await ingestUniversalPayload({
+        origin: 'simulation',
         db: env.DB,
         env,
         rawBody: JSON.stringify(payloadVal),
@@ -3873,7 +4014,10 @@ const worker = {
     const gptActionMatch = url.pathname.match(/^\/api\/gpt\/actions\/([^/]+)$/);
     if (gptActionMatch) {
       try {
-        const toolName = decodeURIComponent(gptActionMatch[1]);
+        const toolName = safeDecodePathSegment(gptActionMatch[1]);
+        if (toolName === null) {
+          return json({ ok: false, error: 'Tên action không hợp lệ (lỗi mã hoá URL)' }, 400);
+        }
         const isSameOriginAdmin =
           request.method.toUpperCase() === 'POST'
             ? await isAdminAuthenticated(request, env, undefined, waitUntil)
@@ -3930,7 +4074,13 @@ const worker = {
     }
 
     if (env.ASSETS) {
-      const assetRes = await env.ASSETS.fetch(request);
+      let assetRes = await env.ASSETS.fetch(request);
+      // /docs is a React route. Some static bindings serve only concrete files,
+      // unlike Workers Assets with single-page-application fallback enabled.
+      if (assetRes.status === 404 && (url.pathname === '/docs' || url.pathname === '/docs/') &&
+          (request.method === 'GET' || request.method === 'HEAD')) {
+        assetRes = await env.ASSETS.fetch(new Request(new URL('/', url), request));
+      }
       const secured = withSecurityHeaders(assetRes);
       if (url.pathname === '/sw.js') {
         const headers = new Headers(secured.headers);
@@ -3974,6 +4124,7 @@ const worker = {
         envelopeFrom: message.from,
         envelopeTo: message.to,
         trustedAuthResults: message.headers?.get('authentication-results') || undefined,
+        staffIngress: true,
         isExternalSmtp: true,
         waitUntil: (p) => ctx?.waitUntil(p),
       });

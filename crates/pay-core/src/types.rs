@@ -14,6 +14,8 @@ pub enum WebhookPayloadFormat {
     Sepay,
     Standard,
     Custom,
+    Lark,
+    LadiPage,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

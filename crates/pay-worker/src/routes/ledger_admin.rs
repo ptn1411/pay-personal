@@ -12,10 +12,10 @@ use pay_core::db::{
     is_masked_secret_placeholder,
     links_accounts::{add_bank_account_with_aliases, update_account_aliases},
     list_bank_accounts, list_deliveries, list_payment_links,
-    list_transactions, list_webhooks, mask_secret_preview, recompute_transaction_webhook_status,
+    list_transactions, list_webhooks, mask_secret_preview,
     redact_settings_for_client, reset_deliveries_for_retry_lease, resolve_allowed_admin_emails,
     resolve_runtime_secrets, revoke_google_admin_sessions, set_default_bank_account,
-    update_settings, update_transaction, update_webhook, CreatePaymentLinkInput,
+    update_settings, update_transaction, CreatePaymentLinkInput,
     TransactionQueryFilters, UpdateTransactionError, WebhookInput,
 };
 use pay_core::dispatcher::{
@@ -115,6 +115,7 @@ fn redact_webhook_rule(mut w: WebhookRule) -> WebhookRule {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(mask_secret_preview);
+    pay_core::dispatcher::direct::redact_endpoint(&mut w);
     w
 }
 
@@ -552,15 +553,18 @@ pub async fn post_webhook(
             Err(r) => return r,
         };
     let raw_url = input.url.as_deref().unwrap_or("").trim();
-    if let Err(err) = assert_allowed_webhook_url(raw_url, state.env.allow_local_webhooks()) {
-        return error_json(StatusCode::BAD_REQUEST, &err);
+    if input.payload_format.as_deref() != Some("ladipage") {
+        if let Err(err) = assert_allowed_webhook_url(raw_url, state.env.allow_local_webhooks()) {
+            return error_json(StatusCode::BAD_REQUEST, &err);
+        }
     }
     let norm_method = match normalize_webhook_method(input.http_method.as_deref()) {
         Ok(m) => m,
         Err(err) => return error_json(StatusCode::BAD_REQUEST, &err),
     };
     input.http_method = Some(norm_method.to_string());
-    if input.auth_type.as_deref().unwrap_or("hmac") == "hmac"
+    if !matches!(input.payload_format.as_deref(), Some("lark" | "ladipage"))
+        && input.auth_type.as_deref().unwrap_or("hmac") == "hmac"
         && input
             .secret_key
             .as_deref()
@@ -625,7 +629,10 @@ pub async fn put_webhook(
         patch.api_key = None;
     }
 
-    match update_webhook(&ctx.db, id, &patch, &now_iso(), state.env.allow_local_webhooks()).await {
+    let endpoint = state.env.str_opt("LADIPAGE_WEBHOOK_URL");
+    match pay_core::db::webhooks::update_webhook_with_ladi(
+        &ctx.db, id, &patch, &now_iso(), state.env.allow_local_webhooks(), endpoint.as_deref(),
+    ).await {
         Ok(Some(rule)) => json_response(
             &serde_json::json!({ "data": redact_webhook_rule(rule) }),
             StatusCode::OK,
@@ -750,6 +757,9 @@ pub async fn post_delivery_retry(
     }) else {
         return error_json(StatusCode::NOT_FOUND, "Không tìm thấy lịch sử gửi webhook");
     };
+    if existing.url.starts_with("ladipage:") {
+        return error_json(StatusCode::CONFLICT, "Không gửi lại khoản thu LadiPage. Vui lòng đối chiếu đơn tại Ecom Store.");
+    }
     if existing.status == "pending"
         && existing.attempt_number == 0
         && existing.next_attempt_at.as_str() > iso.as_str()
@@ -774,7 +784,6 @@ pub async fn post_delivery_retry(
         Err(e) => return error_json(StatusCode::INTERNAL_SERVER_ERROR, &e.0),
     };
     if let Some(tx_id) = updated.transaction_id.or(existing.transaction_id) {
-        let _ = recompute_transaction_webhook_status(&ctx.db, tx_id).await;
         if let Ok(Some(tx)) = get_transaction_detail(&ctx.db, tx_id, &now_iso()).await {
             broadcast_realtime_transaction_update(&state.env, &tx).await;
         }

@@ -12,6 +12,7 @@ import {
 } from './db';
 import { assertAllowedWebhookUrl } from './dispatcher';
 import type { Env } from './env';
+import { verifyTurnstileToken } from './security';
 
 const CODE_TTL_MS = 5 * 60 * 1000;
 const ACCESS_TOKEN_TTL_SEC = 30 * 24 * 3600;
@@ -426,8 +427,15 @@ async function parseTokenOrFormParams(request: Request): Promise<Record<string, 
   return out;
 }
 
-function authorizeHtmlResponse(html: string, status = 200, redirectOrigin?: string): Response {
+function authorizeHtmlResponse(
+  html: string,
+  status = 200,
+  redirectOrigin?: string,
+  allowTurnstile = false,
+): Response {
   const formAction = redirectOrigin ? `'self' ${redirectOrigin}` : "'self'";
+  const scriptSrc = allowTurnstile ? 'https://challenges.cloudflare.com' : "'none'";
+  const frameSrc = allowTurnstile ? '; frame-src https://challenges.cloudflare.com' : '';
   return new Response(html, {
     status,
     headers: {
@@ -436,7 +444,7 @@ function authorizeHtmlResponse(html: string, status = 200, redirectOrigin?: stri
       'X-Frame-Options': 'DENY',
       'X-Content-Type-Options': 'nosniff',
       'Referrer-Policy': 'same-origin',
-      'Content-Security-Policy': `default-src 'none'; style-src 'unsafe-inline'; script-src 'none'; img-src 'self' data:; form-action ${formAction}; base-uri 'none'; frame-ancestors 'none'`,
+      'Content-Security-Policy': `default-src 'none'; style-src 'unsafe-inline'; script-src ${scriptSrc}${frameSrc}; img-src 'self' data:; form-action ${formAction}; base-uri 'none'; frame-ancestors 'none'`,
     },
   });
 }
@@ -481,11 +489,19 @@ function renderConsentHtml(opts: {
   defaultScope: 'mcp:read' | 'mcp:read mcp:write';
   isAdminAuthenticated: boolean;
   csrfToken: string;
+  turnstileSiteKey?: string | null;
   errorMessage?: string;
 }): Response {
   const redirectOrigin = new URL(opts.redirectUri).origin;
   const readChecked = opts.defaultScope === 'mcp:read' ? 'checked' : '';
   const writeChecked = opts.defaultScope === 'mcp:read mcp:write' ? 'checked' : '';
+  const showTurnstile = !opts.isAdminAuthenticated && Boolean(opts.turnstileSiteKey);
+  const turnstileHead = showTurnstile
+    ? '\n  <script src="https://challenges.cloudflare.com/turnstile/v0/api.js" async defer></script>'
+    : '';
+  const turnstileWidget = showTurnstile
+    ? `\n       <div class="field"><div class="cf-turnstile" data-sitekey="${escapeHtml(opts.turnstileSiteKey!)}" data-action="login" data-theme="dark"></div></div>`
+    : '';
 
   const authSection = opts.isAdminAuthenticated
     ? `<div class="session-pill">
@@ -495,7 +511,7 @@ function renderConsentHtml(opts: {
     : `<div class="field">
          <label for="admin-password">Mật khẩu quản trị viên</label>
          <input id="admin-password" type="password" name="password" placeholder="Nhập mật khẩu quản trị Pay Personal" autocomplete="current-password" required />
-       </div>`;
+       </div>${turnstileWidget}`;
 
   const errorBanner = opts.errorMessage
     ? `<div class="error-box" role="alert">${escapeHtml(opts.errorMessage)}</div>`
@@ -506,7 +522,7 @@ function renderConsentHtml(opts: {
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Cấp quyền MCP · ${escapeHtml(opts.appTitle)}</title>
+  <title>Cấp quyền MCP · ${escapeHtml(opts.appTitle)}</title>${turnstileHead}
   <style>
     * { box-sizing: border-box; }
     body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: #0b1426; color: #e2e8f0; min-height: 100vh; display: flex; align-items: center; justify-content: center; padding: 20px; }
@@ -593,7 +609,7 @@ function renderConsentHtml(opts: {
   </main>
 </body>
 </html>`;
-  return authorizeHtmlResponse(html, opts.errorMessage ? 401 : 200, redirectOrigin);
+  return authorizeHtmlResponse(html, opts.errorMessage ? 401 : 200, redirectOrigin, showTurnstile);
 }
 
 function redirectWithParams(targetUri: string, params: Record<string, string>): Response {
@@ -742,6 +758,20 @@ async function handleAuthorize(
     if (originHeader !== null && originHeader !== url.origin && !isSameOriginNullOrigin) {
       return renderErrorHtml('Từ chối yêu cầu chéo nguồn', 'Origin của yêu cầu POST không khớp với máy chủ.', 403);
     }
+    if (originHeader === null) {
+      const referer = request.headers.get('referer');
+      if (referer) {
+        let refOrigin = '';
+        try {
+          refOrigin = new URL(referer).origin;
+        } catch {
+          refOrigin = '';
+        }
+        if (refOrigin !== url.origin) {
+          return renderErrorHtml('Từ chối yêu cầu chéo nguồn', 'Referer của yêu cầu POST không khớp với máy chủ.', 403);
+        }
+      }
+    }
     try {
       params = await parseTokenOrFormParams(request);
     } catch {
@@ -796,6 +826,8 @@ async function handleAuthorize(
   }
 
   const secrets = await resolveRuntimeSecrets(env.DB, env);
+  const turnstileSecret = env.TURNSTILE_SECRET_KEY?.trim() || '';
+  const turnstileSiteKey = turnstileSecret ? (env.TURNSTILE_SITE_KEY?.trim() || null) : null;
   const appTitle = settings.shop_name.trim() || env.APP_TITLE || 'Pay Personal';
   const redirectHost = new URL(redirectUri).host;
   const normalizedResource = resource ? resource.replace(/\/+$/, '') : '';
@@ -822,6 +854,7 @@ async function handleAuthorize(
       defaultScope,
       isAdminAuthenticated,
       csrfToken,
+      turnstileSiteKey,
     });
   }
 
@@ -867,10 +900,41 @@ async function handleAuthorize(
         defaultScope: submittedScope,
         isAdminAuthenticated,
         csrfToken: freshCsrf,
+        turnstileSiteKey,
         errorMessage: 'Phiên xác nhận đã hết hạn hoặc thiếu CSRF token hợp lệ. Vui lòng thử lại.',
       });
     }
   } else {
+    if (
+      submittedCsrf &&
+      !(await verifyAuthorizeCsrfToken(submittedCsrf, secrets.sessionSecret, {
+        clientId: client.client_id,
+        redirectUri,
+        codeChallenge,
+      }))
+    ) {
+      const freshCsrf = await signAuthorizeCsrfToken(secrets.sessionSecret, {
+        clientId: client.client_id,
+        redirectUri,
+        codeChallenge,
+      });
+      return renderConsentHtml({
+        appTitle,
+        clientName: client.client_name,
+        clientId: client.client_id,
+        isCimd: client.is_cimd,
+        redirectUri,
+        redirectHost,
+        codeChallenge,
+        state,
+        resource: normalizedResource,
+        defaultScope: submittedScope,
+        isAdminAuthenticated: false,
+        csrfToken: freshCsrf,
+        turnstileSiteKey,
+        errorMessage: 'Phiên xác nhận đã hết hạn hoặc CSRF token không hợp lệ. Vui lòng thử lại.',
+      });
+    }
     const clientIp = getClientIp(request);
     const rate = await checkLoginRateLimit(env.DB, clientIp);
     if (!rate.allowed) {
@@ -879,6 +943,38 @@ async function handleAuthorize(
         `Bạn đã nhập sai mật khẩu quá nhiều lần. Vui lòng thử lại sau ${rate.retryAfterSec} giây.`,
         429,
       );
+    }
+    if (turnstileSecret) {
+      const tsToken = (params['cf-turnstile-response'] || params.turnstile_token || '').trim();
+      const tsCheck = await verifyTurnstileToken({
+        token: tsToken,
+        remoteIp: clientIp,
+        expectedHostname: url.hostname,
+        secretKey: turnstileSecret,
+      });
+      if (!tsCheck.ok) {
+        const freshCsrf = await signAuthorizeCsrfToken(secrets.sessionSecret, {
+          clientId: client.client_id,
+          redirectUri,
+          codeChallenge,
+        });
+        return renderConsentHtml({
+          appTitle,
+          clientName: client.client_name,
+          clientId: client.client_id,
+          isCimd: client.is_cimd,
+          redirectUri,
+          redirectHost,
+          codeChallenge,
+          state,
+          resource: normalizedResource,
+          defaultScope: submittedScope,
+          isAdminAuthenticated: false,
+          csrfToken: freshCsrf,
+          turnstileSiteKey,
+          errorMessage: tsCheck.error || 'Vui lòng hoàn tất xác minh bảo mật Turnstile.',
+        });
+      }
     }
     if (!submittedPassword || !(await verifyAdminPasswordInput(submittedPassword, secrets))) {
       await recordLoginFailure(env.DB, clientIp);
@@ -900,6 +996,7 @@ async function handleAuthorize(
         defaultScope: submittedScope,
         isAdminAuthenticated: false,
         csrfToken: freshCsrf,
+        turnstileSiteKey,
         errorMessage: 'Mật khẩu quản trị viên không chính xác.',
       });
     }

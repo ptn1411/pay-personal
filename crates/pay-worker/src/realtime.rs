@@ -232,6 +232,29 @@ fn effective_link_status(link: &PaymentLinkRecord, now_iso_str: &str) -> Payment
     link.status
 }
 
+// Each instance belongs to one broadcast. Per-subscriber filters run before frame lookup.
+struct TransactionFrames<'a> {
+    event_id: i64,
+    timestamp: &'a str,
+    tx: &'a TransactionRecord,
+    by_balance_visibility: [Option<String>; 2],
+}
+
+impl TransactionFrames<'_> {
+    fn frame(&mut self, allow_sensitive: bool) -> &str {
+        self.by_balance_visibility[usize::from(allow_sensitive)].get_or_insert_with(|| {
+            serde_json::json!({
+                "event_id": self.event_id,
+                "type": "transaction.created",
+                "test": false,
+                "timestamp": self.timestamp,
+                "data": to_open_api_transaction(self.tx, allow_sensitive),
+            })
+            .to_string()
+        })
+    }
+}
+
 fn to_open_api_transaction(tx: &TransactionRecord, allow_sensitive: bool) -> Value {
     serde_json::json!({
         "id": tx.id,
@@ -619,6 +642,12 @@ impl RealtimeHub {
             }
         }
 
+        let mut frames = TransactionFrames {
+            event_id: open_api_event_id,
+            timestamp: &now_iso_str,
+            tx,
+            by_balance_visibility: [None, None],
+        };
         for (ws, key) in self.get_open_api_sockets(None) {
             if !has_open_api_scope(&key.scopes, &["events:stream", "transactions:read"]) {
                 continue;
@@ -626,15 +655,7 @@ impl RealtimeHub {
             if !is_tx_visible_to_key(tx, &key) {
                 continue;
             }
-            let envelope = serde_json::json!({
-                "event_id": open_api_event_id,
-                "type": "transaction.created",
-                "test": false,
-                "timestamp": now_iso_str,
-                "data": to_open_api_transaction(tx, key.allow_sensitive),
-            })
-            .to_string();
-            delivered += self.send_to_sockets(&[ws], &envelope);
+            delivered += self.send_to_sockets(&[ws], frames.frame(key.allow_sensitive));
         }
 
         delivered
@@ -711,6 +732,7 @@ impl RealtimeHub {
         let mut delivered = self.send_to_sockets(&checkout_sockets, &payload_str);
         delivered += self.send_to_sockets(&admin_sockets, &payload_str);
 
+        let mut frame = None;
         for (ws, key) in self.get_open_api_sockets(None) {
             if !has_open_api_scope(&key.scopes, &["events:stream", "links:read"]) {
                 continue;
@@ -718,15 +740,17 @@ impl RealtimeHub {
             if !is_link_visible_to_key(link, &key) {
                 continue;
             }
-            let envelope = serde_json::json!({
-                "event_id": open_api_event_id,
-                "type": "payment_link.updated",
-                "test": false,
-                "timestamp": now_iso_str,
-                "data": to_open_api_payment_link_snapshot(link, &now_iso_str),
-            })
-            .to_string();
-            delivered += self.send_to_sockets(&[ws], &envelope);
+            let bytes = frame.get_or_insert_with(|| {
+                serde_json::json!({
+                    "event_id": open_api_event_id,
+                    "type": "payment_link.updated",
+                    "test": false,
+                    "timestamp": now_iso_str,
+                    "data": to_open_api_payment_link_snapshot(link, &now_iso_str),
+                })
+                .to_string()
+            });
+            delivered += self.send_to_sockets(&[ws], bytes);
         }
 
         delivered
@@ -1323,5 +1347,39 @@ impl DurableObject for RealtimeHub {
     async fn websocket_error(&self, ws: WebSocket, _error: Error) -> Result<()> {
         let _ = ws.close(Some(1011), Some("WebSocket error"));
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod fanout_tests {
+    use super::*;
+
+    #[test]
+    fn a_credit_event_reuses_one_frame_per_balance_tier() {
+        let now = "2026-01-02T03:04:05Z";
+        let tx: TransactionRecord = serde_json::from_value(serde_json::json!({
+            "id": 1, "amount": 15000, "bank_code": "TPB", "bank_name": "Demo",
+            "transaction_type": "credit", "transaction_date": now, "balance_after": 27000,
+            "source": "test", "webhook_status": "pending", "created_at": now,
+        })).unwrap();
+        let mut frames = TransactionFrames {
+            event_id: 7,
+            timestamp: now,
+            tx: &tx,
+            by_balance_visibility: [None, None],
+        };
+        assert_eq!(frames.by_balance_visibility, [None, None]);
+        let first = frames.frame(true).as_ptr();
+        assert!(frames.by_balance_visibility[0].is_none());
+        let second = frames.frame(false).as_ptr();
+        for _ in 0..50 {
+            assert_eq!(frames.frame(true).as_ptr(), first);
+            assert_eq!(frames.frame(false).as_ptr(), second);
+        }
+        for visible in [true, false] {
+            let wire: Value = serde_json::from_str(frames.frame(visible)).unwrap();
+            assert_eq!(wire["event_id"], 7);
+            assert_eq!(wire["data"]["balance_after"].as_i64(), visible.then_some(27000));
+        }
     }
 }

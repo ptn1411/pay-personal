@@ -1,3 +1,4 @@
+import { publicEndpoint } from './direct-webhooks';
 import { findBank, VIETQR_BANKS } from '../shared/banks';
 import {
   CATALOG_MAPPING_PRESETS,
@@ -90,6 +91,7 @@ import {
   getTransactionDetail,
   getUniversalParserConfig,
   getWebhookById,
+  invalidateBankAccountsCache,
   invalidateDashboardCache,
   listBankAccounts,
   listDeliveries,
@@ -266,6 +268,7 @@ function toPublicMcpSettings(s: AppSettings, canWrite = s.mcp_allow_write): Publ
 function redactWebhookRule(rule: WebhookRule): WebhookRule {
   return {
     ...rule,
+    ...publicEndpoint(rule),
     secret_key: rule.secret_key ? '***' : null,
     api_key: rule.api_key ? '***' : null,
     extra_headers: rule.extra_headers ? '***' : null,
@@ -508,7 +511,7 @@ export const MCP_TOOLS: McpToolDef[] = [
     name: 'check_order_payment',
     title: 'Kiểm tra đơn hàng đã thanh toán chưa',
     description:
-      'Đối soát trạng thái thanh toán của một mã đơn hàng (paid / underpaid / overpaid / unpaid) dựa trên cả Link thanh toán lẫn lịch sử giao dịch tiền vào.',
+      'Nếu có Link thanh toán, kiểm tra số tiền đã đối soát trên link. Nếu không, tìm tiền vào theo mã đơn. Không tính khoản ghi tay hoặc mô phỏng.',
     inputSchema: {
       type: 'object',
       required: ['order_code'],
@@ -854,7 +857,7 @@ export const MCP_TOOLS: McpToolDef[] = [
     name: 'record_manual_transaction',
     title: 'Ghi nhận giao dịch thủ công / mô phỏng tiền về',
     description:
-      'Ghi nhận một giao dịch vào sổ, tự động đối soát Payment Link, phát âm thanh Ting Ting realtime qua WebSocket và gửi Telegram/Webhook.',
+      'Ghi vào sổ với nguồn thủ công, không xác nhận thanh toán trên Payment Link. Vẫn có thể phát thông báo qua WebSocket, Telegram hoặc Webhook.',
     inputSchema: {
       type: 'object',
       required: ['amount'],
@@ -1494,15 +1497,16 @@ async function resolveOrderPaymentCheck(db: D1Database, rawCode: string, explici
   const paymentLink = linkRow ? mapPaymentLinkRow(linkRow) : null;
   const searchCode = paymentLink?.order_code || orderCode;
 
-  const { results: txRows } = await db
-    .prepare(
+  const escapedLike = searchCode.replace(/[\\%_]/g, '\\$&');
+  const { results: txRows } = await (paymentLink
+    ? db.prepare(`SELECT t.* FROM transactions t JOIN payment_allocations a ON a.transaction_id=t.id
+        WHERE a.payment_link_id=? ORDER BY t.id DESC LIMIT 25`).bind(paymentLink.id)
+    : db.prepare(
       `SELECT * FROM transactions
-       WHERE transaction_type = 'credit'
-         AND (UPPER(COALESCE(order_id, '')) = UPPER(?) OR UPPER(COALESCE(description, '')) LIKE UPPER(?))
+       WHERE transaction_type = 'credit' AND LOWER(source) NOT IN ('manual','cash','debt','simulation','import')
+         AND (UPPER(COALESCE(order_id, '')) = UPPER(?) OR UPPER(COALESCE(description, '')) LIKE UPPER(?) ESCAPE '\\')
        ORDER BY id DESC LIMIT 25`,
-    )
-    .bind(searchCode, `%${searchCode}%`)
-    .all<Record<string, unknown>>();
+    ).bind(searchCode, `%${escapedLike}%`)).all<Record<string, unknown>>();
 
   const escaped = searchCode.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   const codeRe = new RegExp(`(?:^|[^A-Za-z0-9])${escaped}(?:$|[^A-Za-z0-9])`, 'i');
@@ -1511,7 +1515,7 @@ async function resolveOrderPaymentCheck(db: D1Database, rawCode: string, explici
     .filter((tx) => (tx.order_id || '').toUpperCase() === searchCode.toUpperCase() || codeRe.test(tx.description || ''));
 
   const totalFromTxs = matchedTransactions.reduce((sum, tx) => sum + tx.amount, 0);
-  const totalReceived = paymentLink ? Math.max(paymentLink.paid_amount, totalFromTxs) : totalFromTxs;
+  const totalReceived = paymentLink ? paymentLink.paid_amount : totalFromTxs;
   const expectedAmount =
     paymentLink && paymentLink.expected_amount > 0
       ? paymentLink.expected_amount
@@ -2191,7 +2195,7 @@ async function executeMcpTool(
             .run();
         }
 
-        invalidateDashboardCache(env.DB);
+        invalidateBankAccountsCache(env.DB);
         const accounts = await listBankAccounts(env.DB);
         return { result: toolOk({ accounts, default_account: getDefaultBankAccount(accounts) }) };
       }
@@ -2205,7 +2209,7 @@ async function executeMcpTool(
           env.DB.prepare('UPDATE bank_accounts SET is_default = 0'),
           env.DB.prepare('UPDATE bank_accounts SET is_default = 1 WHERE id = ?').bind(id),
         ]);
-        invalidateDashboardCache(env.DB);
+        invalidateBankAccountsCache(env.DB);
         const accounts = await listBankAccounts(env.DB);
         return { result: toolOk({ accounts, default_account: getDefaultBankAccount(accounts) }) };
       }
@@ -2216,7 +2220,7 @@ async function executeMcpTool(
         const row = await env.DB.prepare('SELECT id FROM bank_accounts WHERE id = ?').bind(id).first<{ id: number }>();
         if (!row) return { result: toolErr(`Không tìm thấy tài khoản ngân hàng #${id}`) };
         await env.DB.prepare('DELETE FROM bank_accounts WHERE id = ?').bind(id).run();
-        invalidateDashboardCache(env.DB);
+        invalidateBankAccountsCache(env.DB);
         return { result: toolOk({ deleted_id: id, accounts: await listBankAccounts(env.DB) }) };
       }
 
@@ -2362,6 +2366,7 @@ async function executeMcpTool(
           env,
           rawBody: JSON.stringify(payload),
           body: payload,
+          origin: 'manual',
           waitUntil,
         });
         return { result: toolOk(outcome) };
@@ -2415,10 +2420,10 @@ async function executeMcpTool(
               return { result: toolErr('sample_json không phải dữ liệu JSON hợp lệ') };
             }
           }
-          report = inspectCatalogPayload(parsedSample, nextMapping);
+          report = inspectCatalogPayload(parsedSample, nextMapping, 'sorted');
         } else if (targetUrl) {
           const rawPayload = await fetchRemoteCatalogPayload(targetUrl, keyRes.secret, allowLocal);
-          report = inspectCatalogPayload(rawPayload, nextMapping);
+          report = inspectCatalogPayload(rawPayload, nextMapping, 'sorted');
         } else if (args.url !== '') {
           return {
             result: toolErr('Chưa có catalog_api_url. Hãy truyền url hoặc sample_json để kiểm tra và ánh xạ cấu trúc.'),

@@ -330,87 +330,148 @@ pub fn parse_numeric_vnd(raw: Option<&str>) -> (i64, Option<crate::types::Transa
     }
 
     let digits: String = num_str.chars().filter(|c| c.is_ascii_digit()).collect();
-    let amount = digits.parse::<i64>().unwrap_or(0);
+    let amount = digits
+        .parse::<i64>()
+        .ok()
+        .filter(|&v| v <= MAX_EXACT_AMOUNT)
+        .unwrap_or(0);
     (amount, direction)
 }
 
+// JSON consumers use IEEE-754 doubles. Do not round one integer receipt into another.
+pub(crate) const MAX_EXACT_AMOUNT: i64 = (1_i64 << 53) - 1;
+
+pub(crate) fn explicit_zero_balance(raw: &str) -> bool {
+    static ZERO: OnceLock<Regex> = OnceLock::new();
+    ZERO.get_or_init(|| {
+        Regex::new(r"(?i)^(?:VND|VN[đĐ]|[đĐ₫d])?\s*[+-]?\s*0+(?:[.,]0{3})*(?:[.,]0{1,2})?\s*(?:VND|VN[đĐ]|[đĐ₫d])?\.?$").unwrap()
+    })
+    .is_match(raw.trim())
+}
+
+pub(super) fn parse_vnd_balance(raw: Option<&str>) -> Option<i64> {
+    let value = raw?;
+    let (amount, _) = parse_numeric_vnd(Some(value));
+    (amount > 0 || explicit_zero_balance(value)).then_some(amount)
+}
+
+fn local_clock(
+    year: &str, month: &str, day: &str, hour: &str, minute: &str, second: &str,
+) -> Option<chrono::NaiveDateTime> {
+    let yyyy = year.parse::<i32>().ok()? + if year.len() == 2 { 2000 } else { 0 };
+    chrono::NaiveDate::from_ymd_opt(yyyy, month.parse().ok()?, day.parse().ok()?)?
+        .and_hms_opt(hour.parse().ok()?, minute.parse().ok()?, second.parse().ok()?)
+}
+
+fn vietnam_iso(clock: chrono::NaiveDateTime) -> String {
+    clock.format("%Y-%m-%dT%H:%M:%S%.f+07:00").to_string()
+}
+
+pub(super) fn local_time_iso(
+    year: &str, month: &str, day: &str, hour: &str, minute: &str, second: &str,
+) -> Option<String> {
+    local_clock(year, month, day, hour, minute, second).map(vietnam_iso)
+}
+
+pub(super) fn compact_acb_time(text: &str, allow_month_first: bool) -> Option<String> {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let c = RE
+        .get_or_init(|| Regex::new(r"\b(\d{2})(\d{2})(\d{2})-(\d{2}):(\d{2}):(\d{2})\b").unwrap())
+        .captures(text)?;
+    let (day, month) = if allow_month_first && &c[2] > "12" && &c[1] <= "12" {
+        (&c[2], &c[1])
+    } else {
+        (&c[1], &c[2])
+    };
+    local_time_iso(&c[3], month, day, &c[4], &c[5], &c[6])
+}
+
 pub fn parse_vn_date_time_to_iso(val: Option<&str>) -> Option<String> {
-    let val = val?;
+    parse_transaction_time(val?, false)
+}
+
+pub(crate) fn parse_rule_date_time_to_iso(val: Option<&str>) -> Option<String> {
+    parse_transaction_time(val?, true)
+}
+
+fn parse_transaction_time(val: &str, rule: bool) -> Option<String> {
     static YMD_RE: OnceLock<Regex> = OnceLock::new();
     static DMY_RE: OnceLock<Regex> = OnceLock::new();
     static HMDMY_RE: OnceLock<Regex> = OnceLock::new();
 
-    // Format 1: YYYY-MM-DD HH:mm:ss (explicit !prev.is_ascii_digit() boundary)
+    // Bank clocks without an offset are local; an ISO offset describes an instant.
     let ymd_re = YMD_RE.get_or_init(|| {
-        Regex::new(r"(\d{4})-(\d{2})-(\d{2})[T\s]+(\d{2}):(\d{2})(?::(\d{2}))?").unwrap()
+        Regex::new(r"(?i)(\d{4})-(\d{2})-(\d{2})[T\s]+(\d{2}):(\d{2})(?::(\d{2})(?:\.(\d+))?)?(Z\b|[+-]\d{2}:?\d{2})?").unwrap()
     });
     for caps in ymd_re.captures_iter(val) {
-        let m = caps.get(0).unwrap();
+        let m = caps.get(0)?;
         if prev_byte_at(val, m.start()).is_some_and(|b| b.is_ascii_digit()) {
             continue;
         }
-        let yyyy = &caps[1];
-        let mm = &caps[2];
-        let dd = &caps[3];
-        let hh = &caps[4];
-        let mi = &caps[5];
-        let ss = caps.get(6).map(|g| g.as_str()).unwrap_or("00");
-        return Some(format!("{yyyy}-{mm}-{dd}T{hh}:{mi}:{ss}+07:00"));
+        if matches!(&val.as_bytes()[m.end()..],
+            [b'0'..=b'9', ..] | [b'.' | b':' | b'+' | b'-', b'0'..=b'9', ..])
+        {
+            return None;
+        }
+        let ss = caps.get(6).map_or("00", |g| g.as_str());
+        let mut wall = local_clock(&caps[1], &caps[2], &caps[3], &caps[4], &caps[5], ss)?;
+        if let Some(fraction) = caps.get(7) {
+            let ms = fraction.as_str().bytes().zip([100, 10, 1])
+                .map(|(d, unit)| i64::from(d - b'0') * unit)
+                .sum();
+            wall = wall.checked_add_signed(chrono::TimeDelta::milliseconds(ms))?;
+        }
+        if let Some(zone) = caps.get(8) {
+            let zone = zone.as_str();
+            let offset = if zone.eq_ignore_ascii_case("Z") {
+                0
+            } else {
+                let hours: i64 = zone[1..3].parse().ok()?;
+                let minutes: i64 = zone[zone.len() - 2..].parse().ok()?;
+                if hours > 23 || minutes > 59 {
+                    return None;
+                }
+                let sign = if zone.starts_with('-') { -1 } else { 1 };
+                sign * (hours * 60 + minutes)
+            };
+            wall = wall.checked_add_signed(chrono::TimeDelta::minutes(7 * 60 - offset))?;
+        }
+        return Some(vietnam_iso(wall));
     }
 
-    // Format 2: DD/MM/YYYY, HH:mm(:ss) or DD/MM/YY;HH:mm
     let dmy_re = DMY_RE.get_or_init(|| {
         Regex::new(r"(\d{1,2})[/-](\d{1,2})[/-](\d{4}|\d{2})[,;\s]+(\d{1,2}):(\d{2})(?::(\d{2}))?")
             .unwrap()
     });
     for caps in dmy_re.captures_iter(val) {
-        let m = caps.get(0).unwrap();
+        let m = caps.get(0)?;
         if prev_byte_at(val, m.start()).is_some_and(|b| b.is_ascii_digit()) {
             continue;
         }
-        let dd = &caps[1];
-        let mm = &caps[2];
-        let raw_year = &caps[3];
-        let hh = &caps[4];
-        let mi = &caps[5];
-        let ss = caps.get(6).map(|g| g.as_str()).unwrap_or("00");
-        let yyyy = if raw_year.len() == 2 {
-            format!("20{raw_year}")
-        } else {
-            raw_year.to_string()
-        };
-        return Some(format!(
-            "{yyyy}-{mm:0>2}-{dd:0>2}T{hh:0>2}:{mi:0>2}:{ss:0>2}+07:00"
-        ));
+        if matches!(&val.as_bytes()[m.end()..], [b'0'..=b'9', ..] | [b':', b'0'..=b'9', ..]) {
+            return None;
+        }
+        let ss = caps.get(6).map_or("00", |g| g.as_str());
+        return local_time_iso(&caps[3], &caps[2], &caps[1], &caps[4], &caps[5], ss);
     }
 
-    // Format 3: HH:mm(:ss) DD/MM/YYYY (explicit !prev.is_ascii_digit() and !next.is_ascii_digit())
     let hmdmy_re = HMDMY_RE.get_or_init(|| {
         Regex::new(r"(\d{1,2}):(\d{2})(?::(\d{2}))?[,\s;]+(\d{1,2})[/-](\d{1,2})[/-](\d{4}|\d{2})")
             .unwrap()
     });
     for caps in hmdmy_re.captures_iter(val) {
-        let m = caps.get(0).unwrap();
-        if prev_byte_at(val, m.start()).is_some_and(|b| b.is_ascii_digit()) {
+        let m = caps.get(0)?;
+        if prev_byte_at(val, m.start()).is_some_and(|b| b.is_ascii_digit())
+            || next_byte_at(val, m.end()).is_some_and(|b| b.is_ascii_digit())
+        {
             continue;
         }
-        if next_byte_at(val, m.end()).is_some_and(|b| b.is_ascii_digit()) {
-            continue;
-        }
-        let hh = &caps[1];
-        let mi = &caps[2];
-        let ss = caps.get(3).map(|g| g.as_str()).unwrap_or("00");
-        let dd = &caps[4];
-        let mm = &caps[5];
-        let raw_year = &caps[6];
-        let yyyy = if raw_year.len() == 2 {
-            format!("20{raw_year}")
-        } else {
-            raw_year.to_string()
-        };
-        return Some(format!(
-            "{yyyy}-{mm:0>2}-{dd:0>2}T{hh:0>2}:{mi:0>2}:{ss:0>2}+07:00"
-        ));
+        let ss = caps.get(3).map_or("00", |g| g.as_str());
+        return local_time_iso(&caps[6], &caps[5], &caps[4], &caps[1], &caps[2], ss);
+    }
+
+    if rule {
+        return compact_acb_time(val, false);
     }
 
     // Date-only card notices use midnight in Vietnam. Ignore dates in transfer notes.

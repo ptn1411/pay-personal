@@ -6,11 +6,59 @@ import type {
   WebhookRule,
 } from '../shared/types';
 import { formatVND } from '../shared/vietqr';
-import { hmacSha256Hex } from './crypto';
+import { hmacSha256Hex, sha256Hex } from './crypto';
+import { checkDirectRule, deliveryTarget, isDirect, ladiEndpoint, larkMessage, larkResult, signLark } from './direct-webhooks';
 import { ensureSchema, getWebhookById, invalidateDashboardCache, listWebhooks, mapDeliveryRow } from './db';
 
 const RETRY_DELAYS_SECONDS = [0, 5, 15, 45, 120, 300, 480, 780] as const;
 const MAX_ATTEMPTS = 8;
+const MAX_RESPONSE_BYTES = 32 * 1024;
+interface BoundedResponse {
+  text: string;
+  complete: boolean;
+}
+
+// Keep a bounded diagnostic prefix, but never parse a partial provider response as an ACK.
+async function readBoundedResponse(resp: Response): Promise<BoundedResponse> {
+  if (!resp.body) return { text: '', complete: true };
+  const reader = resp.body.getReader();
+  const decoder = new TextDecoder();
+  let remaining = MAX_RESPONSE_BYTES;
+  let text = '';
+  try {
+    for (;;) {
+      // At exactly the limit, distinguish EOF from another chunk.
+      const { done, value } = await reader.read();
+      if (done) return { text: text + decoder.decode(), complete: true };
+      if (!value?.byteLength) continue;
+      if (value.byteLength > remaining) {
+        text += decoder.decode(value.subarray(0, remaining));
+        await reader.cancel().catch(() => {});
+        return { text, complete: false };
+      }
+      text += decoder.decode(value, { stream: true });
+      remaining -= value.byteLength;
+    }
+  } catch {
+    return { text: '', complete: false };
+  } finally {
+    reader.releaseLock();
+  }
+}
+
+function webhookResponseError(rule: WebhookRule | null, status: number, reply: BoundedResponse) {
+  if (status >= 300 && status < 400) {
+    return { code: 'REDIRECT_BLOCKED', message: `HTTP ${status} redirect không được phép` };
+  }
+  if (status < 200 || status >= 300) return { code: `HTTP_${status}`, message: `HTTP ${status}` };
+  if (rule?.payload_format !== 'sepay' || !rule.require_sepay_ack) return null;
+  if ((status === 200 || status === 201) && reply.complete) {
+    try {
+      if (JSON.parse(reply.text)?.success === true) return null;
+    } catch { /* missing or invalid acknowledgement */ }
+  }
+  return { code: 'INVALID_SEPAY_ACK', message: 'Cần HTTP 200 hoặc 201 và phản hồi {"success": true}' };
+}
 
 export interface SepayWebhookPayload {
   id: number;
@@ -146,11 +194,42 @@ export function buildSepayPayload(tx: TransactionRecord, matchedCode?: string | 
   };
 }
 
+// The regular parser accepts several loose dialects. For money-moving consumers
+// take evidence only from the original, explicit fields on a fresh bank ingress.
+// Never infer direction, time, an account from a mask, or a reference from an ID.
+function bankFields(tx: TransactionRecord, input?: Record<string, unknown>) {
+  const allowed = ['event_id', 'source', 'bank_code', 'account_number', 'reference_code',
+    'transaction_type', 'transaction_date', 'amount', 'order_id', 'description', 'currency'];
+  const ok = input && Object.keys(input).every(k => allowed.includes(k))
+    && (input.source === undefined || input.source === 'webhook') && tx.source === 'webhook'
+    && input.transaction_type === 'credit' && tx.transaction_type === 'credit'
+    && (input.currency === undefined || input.currency === 'VND')
+    && Number.isSafeInteger(input.amount) && input.amount === tx.amount && tx.amount > 0
+    && input.bank_code === tx.bank_code && input.account_number === tx.account_number
+    && /^\d{6,19}$/.test(tx.account_number || '')
+    && typeof input.description === 'string' && input.description === tx.description
+    && (input.order_id === undefined || typeof input.order_id === 'string' && input.order_id === tx.order_id)
+    && typeof input.transaction_date === 'string'
+    && Date.parse(input.transaction_date) === Date.parse(tx.transaction_date);
+  return {
+    source: ok ? 'webhook' : tx.source === 'simulation' ? 'simulation' : 'unverified',
+    bank_reference: ok && typeof input.reference_code === 'string' && input.reference_code === tx.reference_code
+      ? input.reference_code : '',
+    bank_timestamp: ok ? String(input.transaction_date) : '',
+    bank_order_id: ok && typeof input.order_id === 'string' ? input.order_id : '',
+  };
+}
+
 export function buildWebhookPayload(
   rule: WebhookRule,
   tx: TransactionRecord,
   matchedCode?: string | null,
+  bankInput?: Record<string, unknown>,
 ): string {
+  if (rule.payload_format === 'lark') return larkMessage(rule, tx, formatVietnamSqlDateTime(tx.transaction_date));
+  if (rule.payload_format === 'ladipage') {
+    return JSON.stringify({ content: tx.description, transferAmount: tx.amount, transferType: 'in' });
+  }
   if (rule.payload_format === 'sepay') {
     return JSON.stringify(buildSepayPayload(tx, matchedCode));
   }
@@ -158,6 +237,7 @@ export function buildWebhookPayload(
   const code = matchedCode?.trim() || tx.order_id || null;
   if (rule.payload_format === 'custom' && rule.custom_template?.trim()) {
     const vars: Record<string, string | number> = {
+      ...bankFields(tx, bankInput),
       id: tx.id,
       order_id: code || '',
       amount: Math.round(Number(tx.amount)),
@@ -201,6 +281,8 @@ export function matchWebhookRule(
   tx: TransactionRecord,
 ): { matches: boolean; matchedCode: string | null } {
   if (!rule.is_active) return { matches: false, matchedCode: null };
+  if (isDirect(rule.payload_format) && (rule.filter_banks.length !== 1 || rule.filter_banks[0] !== tx.bank_code
+    || !rule.filter_account || rule.filter_account !== tx.account_number)) return { matches: false, matchedCode: null };
 
   if (rule.filter_type === 'credit' && tx.transaction_type !== 'credit') {
     return { matches: false, matchedCode: null };
@@ -420,11 +502,83 @@ async function fetchWebhookWithSafeAppsScriptRedirect(
   return resp;
 }
 
+async function postDirect(rule: WebhookRule, unsigned: string, endpoint?: string) {
+  checkDirectRule(rule);
+  const target = assertAllowedWebhookUrl(rule.payload_format === 'ladipage' ? ladiEndpoint(endpoint) : rule.url);
+  const headers = { 'Content-Type': 'application/json' };
+  const body = rule.payload_format === 'lark' && rule.auth_type === 'hmac'
+    ? await signLark(unsigned, rule.secret_key!) : unsigned;
+  const response = await fetch(target.toString(), { method: 'POST', redirect: 'manual', headers, body,
+    signal: AbortSignal.timeout(8000) });
+  const reply = rule.payload_format === 'lark' ? await readBoundedResponse(response) : null;
+  const result = reply
+    ? larkResult(reply.complete ? reply.text : '')
+    : { ok: true, summary: 'HTTP ' + response.status };
+  if (rule.payload_format === 'ladipage') await response.body?.cancel().catch(() => {});
+  const ok = response.ok && result.ok;
+  const error = response.status >= 300 && response.status < 400 ? 'REDIRECT_BLOCKED'
+    : !response.ok ? 'HTTP_' + response.status : !result.ok ? 'INVALID_LARK_ACK' : null;
+  return { ok, status: response.status, headers, summary: result.summary, error };
+}
+
+type DeliveryOrigin = { tx: TransactionRecord; endpoint?: string };
+
+// At most one attempt. Ecom Store has no documented idempotency contract.
+// A crash after claiming the row requires manual reconciliation, never a replay.
+async function claimEcom(
+  db: D1Database, delivery: WebhookDeliveryRecord, rule: WebhookRule | null,
+  original?: DeliveryOrigin,
+) {
+  const tx = original?.tx;
+  const now = new Date().toISOString();
+  if (!tx || !rule?.is_active || rule.payload_format !== 'ladipage' || !original?.endpoint
+    || delivery.url !== await deliveryTarget(rule)
+    || rule.url !== 'ladipage:' + await sha256Hex(original.endpoint.trim())) {
+    await db.prepare(`UPDATE webhook_deliveries SET status='dead', error_code='REVIEW_REQUIRED',
+      error_message='Cần đối chiếu đơn tại Ecom Store.' WHERE id=? AND status='pending' AND attempt_number=0`)
+      .bind(delivery.id).run();
+    return false;
+  }
+  const claimed = await db.prepare(`UPDATE webhook_deliveries SET status='dead', error_code='REVIEW_REQUIRED',
+    error_message='Cần đối chiếu đơn tại Ecom Store.', last_attempt_at=?, attempt_number=1
+    WHERE id=? AND status='pending' AND attempt_number=0 AND last_attempt_at IS NULL AND error_code IS NULL
+    AND transaction_id=? AND webhook_id=? AND url=?
+    AND EXISTS (SELECT 1 FROM webhooks WHERE id=? AND url=? AND updated_at=? AND is_active=1)
+    AND EXISTS (SELECT 1 FROM transactions WHERE id=? AND source='webhook' AND transaction_type='credit'
+      AND amount=? AND description=? AND account_number=? AND bank_code=? AND reference_code=?
+      AND transaction_date=? AND order_id IS ?)
+    AND NOT EXISTS (SELECT 1 FROM webhook_deliveries
+      WHERE transaction_id=? AND url LIKE 'ladipage:%' AND id<?)`)
+    .bind(now, delivery.id, tx.id, rule.id, delivery.url, rule.id, rule.url, rule.updated_at,
+      tx.id, tx.amount, tx.description, tx.account_number, tx.bank_code, tx.reference_code, tx.transaction_date,
+      tx.order_id, tx.id, delivery.id).run();
+  return Number(claimed.meta.changes) === 1;
+}
+
 export async function executeDeliveryById(
   db: D1Database,
   deliveryId: number,
   allowLocal = false,
+  original?: DeliveryOrigin,
 ): Promise<WebhookDeliveryRecord | null> {
+  const outcome = await runDeliveryAttempt(db, deliveryId, allowLocal, original);
+  if (outcome?.transactionId) await recomputeTransactionWebhookStatus(db, outcome.transactionId);
+  if (!outcome?.recorded) return null;
+
+  const updated = await db
+    .prepare('SELECT * FROM webhook_deliveries WHERE id = ?')
+    .bind(deliveryId)
+    .first<Record<string, unknown>>();
+  return updated ? mapDeliveryRow(updated) : null;
+}
+
+// Transaction batches persist each receipt, then recompute the aggregate once after all settle.
+async function runDeliveryAttempt(
+  db: D1Database,
+  deliveryId: number,
+  allowLocal: boolean,
+  original?: DeliveryOrigin,
+) {
   const rawRow = await db
     .prepare('SELECT * FROM webhook_deliveries WHERE id = ?')
     .bind(deliveryId)
@@ -433,6 +587,9 @@ export async function executeDeliveryById(
 
   const delivery = mapDeliveryRow(rawRow);
   const rule = await getWebhookById(db, delivery.webhook_id);
+  if (delivery.url.startsWith('ladipage:') && !await claimEcom(db, delivery, rule, original)) {
+    return { transactionId: delivery.transaction_id, recorded: false };
+  }
   const attempt = delivery.attempt_number + 1;
   const started = Date.now();
 
@@ -443,7 +600,26 @@ export async function executeDeliveryById(
   let succeeded = false;
   let headersSent: Record<string, string> = {};
 
-  try {
+  const direct = isDirect(rule?.payload_format) || /^(lark|ladipage):/.test(delivery.url);
+  if (direct) {
+    if (!rule?.is_active || !isDirect(rule.payload_format) || delivery.url !== await deliveryTarget(rule)) {
+      errorCode = 'SUPERSEDED';
+      errorMessage = 'Kết nối đã tắt hoặc thay đổi.';
+    } else {
+      try {
+        const result = await postDirect(rule, delivery.payload_json, original?.endpoint);
+        succeeded = result.ok;
+        responseCode = result.status;
+        responseBody = result.summary;
+        headersSent = result.headers;
+        errorCode = result.error;
+        if (errorCode) errorMessage = result.summary;
+      } catch {
+        errorCode = 'NETWORK_ERROR';
+        errorMessage = 'Không thể gửi tới dịch vụ.';
+      }
+    }
+  } else try {
     const targetUrl = assertAllowedWebhookUrl(delivery.url, allowLocal);
     if (rule) {
       headersSent = await buildSignedHeaders(rule, delivery.payload_json, {
@@ -465,34 +641,12 @@ export async function executeDeliveryById(
     );
 
     responseCode = resp.status;
-    responseBody = (await resp.text().catch(() => '')).slice(0, 1000);
-
-    if (resp.status >= 300 && resp.status < 400) {
-      errorCode = 'REDIRECT_BLOCKED';
-      errorMessage = `HTTP ${resp.status} redirect không được phép`;
-    } else if (rule?.payload_format === 'sepay' && rule.require_sepay_ack) {
-      let ackOk = false;
-      try {
-        const parsed = JSON.parse(responseBody) as { success?: boolean };
-        ackOk = parsed?.success === true;
-      } catch {
-        ackOk = false;
-      }
-      succeeded = (resp.status === 200 || resp.status === 201) && ackOk;
-      if (!succeeded) {
-        errorCode = resp.status >= 200 && resp.status < 300 ? 'INVALID_SEPAY_ACK' : `HTTP_${resp.status}`;
-        errorMessage =
-          errorCode === 'INVALID_SEPAY_ACK'
-            ? 'Phản hồi thiếu {"success": true}'
-            : `HTTP ${resp.status}`;
-      }
-    } else {
-      succeeded = resp.status >= 200 && resp.status < 300;
-      if (!succeeded) {
-        errorCode = `HTTP_${resp.status}`;
-        errorMessage = `HTTP ${resp.status}`;
-      }
-    }
+    const reply = await readBoundedResponse(resp);
+    const error = webhookResponseError(rule, resp.status, reply);
+    responseBody = reply.text.slice(0, 1000);
+    succeeded = !error;
+    errorCode = error?.code ?? null;
+    errorMessage = error?.message ?? null;
   } catch (err) {
     errorMessage = (err instanceof Error ? err.message : String(err)).slice(0, 300);
     errorCode = /timeout|abort/i.test(errorMessage) ? 'TIMEOUT' : 'NETWORK_ERROR';
@@ -500,7 +654,8 @@ export async function executeDeliveryById(
 
   const durationMs = Date.now() - started;
   const nowIso = new Date().toISOString();
-  const isTerminal = attempt >= MAX_ATTEMPTS;
+  // Ecom Store is one-shot. Check the order at the destination if uncertain.
+  const isTerminal = attempt >= MAX_ATTEMPTS || errorCode === 'SUPERSEDED' || rule?.payload_format === 'ladipage';
   const status: WebhookDeliveryRecord['status'] = succeeded
     ? 'success'
     : isTerminal
@@ -535,15 +690,7 @@ export async function executeDeliveryById(
     )
     .run();
 
-  if (delivery.transaction_id) {
-    await recomputeTransactionWebhookStatus(db, delivery.transaction_id);
-  }
-
-  const updated = await db
-    .prepare('SELECT * FROM webhook_deliveries WHERE id = ?')
-    .bind(deliveryId)
-    .first<Record<string, unknown>>();
-  return updated ? mapDeliveryRow(updated) : null;
+  return { transactionId: delivery.transaction_id, recorded: true };
 }
 
 export async function dispatchWebhooksForTransaction(
@@ -551,6 +698,8 @@ export async function dispatchWebhooksForTransaction(
   tx: TransactionRecord,
   settings: AppSettings,
   allowLocal = false,
+  bankInput?: Record<string, unknown>,
+  ladiUrl?: string,
 ): Promise<number[]> {
   const telegramPromise =
     settings.telegram_enabled && settings.telegram_bot_token && settings.telegram_chat_id
@@ -564,24 +713,56 @@ export async function dispatchWebhooksForTransaction(
     const nowMs = Date.now();
     const nowIso = new Date(nowMs).toISOString();
     const leaseIso = new Date(nowMs + 30_000).toISOString();
-    const createdIds: number[] = [];
-
+    const insertStmts: D1PreparedStatement[] = [];
+    let ecomMatched = false;
     for (const rule of rules) {
       const { matches, matchedCode } = matchWebhookRule(rule, tx);
       if (!matches) continue;
-      const payloadJson = buildWebhookPayload(rule, tx, matchedCode);
-      const ins = await db
-        .prepare(
-          `INSERT INTO webhook_deliveries (
-            transaction_id, webhook_id, webhook_name, url, payload_json,
-            status, attempt_number, next_attempt_at, created_at
-          ) VALUES (?, ?, ?, ?, ?, 'pending', 0, ?, ?)`,
-        )
-        .bind(tx.id, rule.id, rule.name, rule.url, payloadJson, leaseIso, nowIso)
-        .run();
-      createdIds.push(Number(ins.meta.last_row_id));
+      // General filters accept partial accounts and bank aliases. Never allow
+      // those to route an unrelated account's details to the WooCommerce site.
+      if (rule.payload_format === 'custom' && rule.custom_template?.includes('"ppwc_version"')) {
+        if (!bankInput || tx.source !== 'webhook' || tx.transaction_type !== 'credit'
+          || rule.auth_type !== 'hmac' || (rule.secret_key?.trim().length || 0) < 32
+          || rule.http_method !== 'POST' || !rule.url.startsWith('https://')
+          || rule.filter_banks.length !== 1 || rule.filter_banks[0] !== tx.bank_code
+          || !rule.filter_account || rule.filter_account !== tx.account_number
+          || bankInput.account_number !== tx.account_number || bankInput.bank_code !== tx.bank_code) continue;
+      }
+      if (rule.payload_format === 'ladipage') {
+        // Bank evidence only, never a manual entry, test, guessed order or edited receipt.
+        const original = bankFields(tx, bankInput);
+        const prefix = rule.code_prefixes[0];
+        if (ecomMatched || !ladiUrl || rule.url !== 'ladipage:' + await sha256Hex(ladiUrl.trim())
+          || original.source !== 'webhook' || !original.bank_reference.trim()
+          || !/^[A-Z][A-Z0-9]{1,15}$/.test(prefix || '')) continue;
+        const ids = tx.description?.match(new RegExp('\\b' + prefix + '[0-9]+\\b', 'gi'));
+        if (ids?.length !== 1 || !ids[0].startsWith(prefix)
+          || (original.bank_order_id && original.bank_order_id !== ids[0])) continue;
+        ecomMatched = true;
+      }
+      const payloadJson = buildWebhookPayload(rule, tx, matchedCode, bankInput);
+      insertStmts.push(
+        db
+          .prepare(
+            `INSERT INTO webhook_deliveries (
+              transaction_id, webhook_id, webhook_name, url, payload_json,
+              status, attempt_number, next_attempt_at, created_at
+            ) VALUES (?, ?, ?, ?, ?, 'pending', 0, ?, ?)`,
+          )
+          .bind(tx.id, rule.id, rule.name, await deliveryTarget(rule), payloadJson, leaseIso, nowIso),
+      );
     }
 
+    if (insertStmts.length === 0) {
+      await db
+        .prepare("UPDATE transactions SET webhook_status = 'no_endpoint' WHERE id = ?")
+        .bind(tx.id)
+        .run();
+      return [];
+    }
+
+    const runResults = await Promise.all(insertStmts.map((s) => s.run()));
+    const createdIds = runResults.map((r) => Number(r.meta.last_row_id)).filter((id) => id > 0);
     if (createdIds.length === 0) {
       await db
         .prepare("UPDATE transactions SET webhook_status = 'no_endpoint' WHERE id = ?")
@@ -590,7 +771,8 @@ export async function dispatchWebhooksForTransaction(
       return [];
     }
 
-    await Promise.allSettled(createdIds.map((id) => executeDeliveryById(db, id, allowLocal)));
+    const original = ecomMatched ? { tx, endpoint: ladiUrl } : undefined;
+    await Promise.allSettled(createdIds.map((id) => runDeliveryAttempt(db, id, allowLocal, original)));
     await recomputeTransactionWebhookStatus(db, tx.id);
     return createdIds;
   })();
@@ -618,7 +800,7 @@ export async function retryTransactionDeliveries(
   const nowMs = Date.now();
   const nowIso = new Date(nowMs).toISOString();
   const eligible = existingFailed.filter(
-    (d) => !(d.status === 'pending' && d.attempt_number === 0 && d.next_attempt_at > nowIso),
+    (d) => !d.url.startsWith('ladipage:') && !(d.status === 'pending' && d.attempt_number === 0 && d.next_attempt_at > nowIso),
   );
   if (eligible.length === 0) {
     return;
@@ -633,7 +815,7 @@ export async function retryTransactionDeliveries(
         .run(),
     ),
   );
-  await Promise.allSettled(eligible.map((d) => executeDeliveryById(db, d.id, allowLocal)));
+  await Promise.allSettled(eligible.map((d) => runDeliveryAttempt(db, d.id, allowLocal)));
   await recomputeTransactionWebhookStatus(db, tx.id);
 }
 
@@ -693,7 +875,7 @@ export async function sendTestWebhook(
     transaction_date: new Date().toISOString(),
     description: overrides.description ?? `${rule.code_prefixes[0] || 'DH'}1024 thanh toan don hang test`,
     balance_after: 12500000,
-    source: 'webhook',
+    source: 'simulation',
     webhook_status: 'pending',
     raw_data: null,
     created_at: new Date().toISOString(),
@@ -708,6 +890,18 @@ export async function sendTestWebhook(
   }
 
   const started = Date.now();
+  if (isDirect(rule.payload_format)) {
+    const preview = { status: null, ok: false, request_headers: {}, response_time_ms: 0,
+      response_body: '', payload: parsedPayload };
+    // An Ecom Store "test" receipt could actually mark an order paid.
+    if (rule.payload_format === 'ladipage') return { ...preview, error: 'Chỉ xem mẫu. Không gửi giao dịch thử tới LadiPage.' };
+    if (!rule.is_active) return { ...preview, error: 'Bật bot trước khi gửi thử.' };
+    try {
+      const result = await postDirect(rule, payloadStr);
+      return { ...preview, status: result.status, ok: result.ok, request_headers: result.headers,
+        response_time_ms: Date.now() - started, response_body: result.summary };
+    } catch { return { ...preview, error: 'Không thể gửi tin thử tới Lark.' }; }
+  }
   try {
     const targetUrl = assertAllowedWebhookUrl(rule.url, allowLocal);
     const headers = await buildSignedHeaders(rule, payloadStr, { id: 0, attempt: 1 });
@@ -720,13 +914,14 @@ export async function sendTestWebhook(
       },
       allowLocal,
     );
-    const bodyText = (await resp.text().catch(() => '')).slice(0, 1500);
-    const ok = resp.status >= 200 && resp.status < 300;
+    const reply = await readBoundedResponse(resp);
+    const error = webhookResponseError(rule, resp.status, reply);
     return {
-      ok,
+      ok: !error,
+      ...(error ? { error: error.message } : {}),
       status: resp.status,
       response_time_ms: Date.now() - started,
-      response_body: bodyText,
+      response_body: reply.text.slice(0, 1500),
       request_headers: redactHeadersForLog(headers),
       payload: parsedPayload,
     };
@@ -774,8 +969,17 @@ async function sendTelegramToChat(token: string, chat: string, htmlText: string)
     }),
     signal: AbortSignal.timeout(6000),
   });
-  const data = (await resp.json().catch(() => ({}))) as { ok?: boolean; description?: string };
-  return { ok: Boolean(resp.ok && data.ok !== false), description: data.description };
+  let data: { ok?: boolean; description?: string } = {};
+  try {
+    const reply = await readBoundedResponse(resp);
+    if (reply.complete && reply.text) data = JSON.parse(reply.text);
+  } catch {
+    data = {};
+  }
+  return {
+    ok: resp.ok && data?.ok === true,
+    description: typeof data?.description === 'string' ? data.description : undefined,
+  };
 }
 
 export async function sendTelegramTransactionAlert(
