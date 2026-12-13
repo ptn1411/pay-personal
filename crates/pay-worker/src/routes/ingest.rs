@@ -170,7 +170,20 @@ pub async fn post_ingest_webhook(
         .get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
-    let Some(raw_map) = parse_inbound_webhook_body(raw_body, ct) else {
+    // Shortcuts can send Form fields using either URL encoding or multipart.
+    // Verify the original request above before decoding either representation.
+    let parsed = if ct.split(';').next().is_some_and(|mime| {
+        mime.trim().eq_ignore_ascii_case("multipart/form-data")
+    }) {
+        let input = serde_json::json!({ "raw": raw_body, "contentType": ct });
+        match super::shared::invoke(&state.env.raw, "readShortcutForm", &input).await {
+            Some((StatusCode::OK, serde_json::Value::Object(fields))) => Some(fields),
+            _ => None,
+        }
+    } else {
+        parse_inbound_webhook_body(raw_body, ct)
+    };
+    let Some(raw_map) = parsed else {
         return error_json(StatusCode::BAD_REQUEST, "Payload webhook không hợp lệ");
     };
 

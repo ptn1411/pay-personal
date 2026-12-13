@@ -1,3 +1,4 @@
+import { parseShortcutForm } from './shortcut-form';
 import { staffAdminRequest, staffRequest } from './staff-accounts';
 import { allowRequest, manageData, readLock } from './data-management';
 import { readPreferences, writePreferences } from './preferences';
@@ -33,6 +34,11 @@ export default class extends RustWorker {
   constructor(ctx, env) {
     super(ctx, {
       ...env,
+      async readShortcutForm(input) {
+        const { raw, contentType } = JSON.parse(input);
+        const form = await parseShortcutForm(raw, contentType);
+        return JSON.stringify([form ? 200 : 400, form]);
+      },
       async readUiPreferences() {
         return JSON.stringify([200, await readPreferences(env.DB)]);
       },
