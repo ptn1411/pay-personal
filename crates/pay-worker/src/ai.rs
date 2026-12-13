@@ -1,7 +1,8 @@
 use async_trait::async_trait;
 use pay_core::ai_classifier::{
     apply_classified_payload, build_classifier_prompts, format_raw_ai_output,
-    should_invoke_ai_fallback, AiClassifierProviderUsed, DEFAULT_AI_MODEL,
+    is_confirmed_agribank_payment, should_invoke_ai_fallback, AiClassifierProviderUsed,
+    DEFAULT_AI_MODEL,
 };
 use pay_core::openai_compat::{
     build_upstream_http_error_message, extract_open_ai_text_and_json,
@@ -325,6 +326,20 @@ pub async fn classify_with_workers_ai(
     } else {
         settings.ai_model.trim().to_string()
     };
+    // Direct diagnostics also use the deterministic merchant payment parser.
+    if is_confirmed_agribank_payment(&fallback, text) {
+        return ClassifyAiOutput {
+            result: fallback,
+            used_ai: false,
+            ai_reason: Some("Mẫu Agribank báo đã thanh toán: tiền ra.".into()),
+            ai_error: None,
+            provider_used: AiClassifierProviderUsed::None,
+            model_used: selected_model,
+            endpoint_used: None,
+            latency_ms: Some((now_ms() - started_at).max(1)),
+            raw_output: None,
+        };
+    }
     let (system_prompt, user_prompt) = build_classifier_prompts(sender, subject, text);
     let allow_local = env.allow_local_webhooks();
 

@@ -1,5 +1,6 @@
 use crate::banks::find_bank;
 use crate::openai_compat::redact_key_from_text;
+use crate::parser::filters::fold_vietnamese;
 use crate::parser::{extract_order_id, is_explicit_non_transaction_notice};
 use crate::types::{AppSettings, ParsedTransactionResult, ParserAiStatus, TransactionDirection};
 use regex_lite::Regex;
@@ -60,6 +61,23 @@ impl AiClassifierProviderUsed {
     }
 }
 
+/// A payer's completed Agribank merchant receipt is not a credit alert.
+pub fn is_confirmed_agribank_payment(parsed: &ParsedTransactionResult, text: &str) -> bool {
+    if !parsed.is_transaction
+        || parsed.amount <= 0
+        || parsed.transaction_type != TransactionDirection::Debit
+        || !matches!(parsed.bank_code.as_str(), "VBA" | "AGRIBANK")
+    {
+        return false;
+    }
+    let folded = fold_vietnamese(text);
+    let normalized = folded.split_whitespace().collect::<Vec<_>>().join(" ");
+    static AGRIBANK_PAYMENT_RE: OnceLock<Regex> = OnceLock::new();
+    AGRIBANK_PAYMENT_RE.get_or_init(|| {
+        Regex::new(r"\bquy khach (?:da|vua) thanh toan thanh cong(?: so tien)? [0-9][0-9.,]{0,19}\s*(?:vnd|d) cho\b").unwrap()
+    }).is_match(&normalized)
+}
+
 pub fn should_invoke_ai_fallback(
     regex_result: &ParsedTransactionResult,
     subject: &str,
@@ -69,7 +87,9 @@ pub fn should_invoke_ai_fallback(
     if clean_text.is_empty() {
         return false;
     }
-    if is_explicit_non_transaction_notice(subject, clean_text) {
+    if is_explicit_non_transaction_notice(subject, clean_text)
+        || is_confirmed_agribank_payment(regex_result, clean_text)
+    {
         return false;
     }
 
@@ -210,6 +230,13 @@ pub fn apply_classified_payload(
     custom_prefixes: &[String],
     fallback: &ParsedTransactionResult,
 ) -> Option<AppliedClassifierOutput> {
+    if is_confirmed_agribank_payment(fallback, text) {
+        return Some(AppliedClassifierOutput {
+            result: fallback.clone(),
+            used_ai: false,
+            ai_reason: Some("Mẫu Agribank báo đã thanh toán: tiền ra.".into()),
+        });
+    }
     let is_tx = data.get("is_transaction")?.as_bool()?;
     let ai_reason = data
         .get("reason")
@@ -242,7 +269,15 @@ pub fn apply_classified_payload(
 
     let direction = match data.get("transaction_type").and_then(|v| v.as_str()) {
         Some("debit") => TransactionDirection::Debit,
-        _ => TransactionDirection::Credit,
+        Some("credit") => TransactionDirection::Credit,
+        _ => {
+            // Do not promote missing or invalid model direction to money in.
+            return Some(AppliedClassifierOutput {
+                result: fallback.clone(),
+                used_ai: false,
+                ai_reason: Some("AI chưa xác định được chiều giao dịch.".into()),
+            });
+        }
     };
 
     let raw_bank_code = opt_non_empty_str(data, "bank_code");
