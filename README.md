@@ -8,6 +8,15 @@
 
 ---
 
+## Đối soát và WooCommerce trên môi trường thử
+
+Sao lưu và thử khôi phục trên D1 riêng trước khi nâng cấp từ 0014. Áp dụng lần lượt 0015 (phân bổ) và 0016 (iPhone). Thu ngân định danh mới có trên nhánh TypeScript. Dùng đúng thư mục migration của nhánh đang chạy.
+
+- [Chốt ca](docs/closeout.md) cho phép quản trị viên lọc theo tài khoản, giờ Việt Nam và xuất CSV.
+- [Plugin WooCommerce 0.2.1](plugins/pay-personal-woocommerce/README.md) hỗ trợ nhiều tài khoản. [Cấu hình webhook](plugins/pay-personal-woocommerce/docs/ppwc-wire.md) với nguồn giao dịch đã xác thực.
+- [Khóa riêng cho iPhone](plugins/pay-personal-woocommerce/docs/IPHONE.md) gửi thông báo vào hộp thư rà soát. Những tin này không tự ghi sổ hay xác nhận đơn.
+
+
 ## Tính năng nổi bật
 
 - **Nhận biến động qua Cloudflare Email Routing (`email()`)**

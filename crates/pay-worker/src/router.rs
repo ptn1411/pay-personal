@@ -41,7 +41,7 @@ use crate::env::AppEnv;
 use crate::middleware::{apply_security_headers, error_json, json_response};
 use crate::routes::{
     ai_vision_catalog, data_management, ledger_shared, health_auth, ingest, ledger_admin, mcp, oauth, open_api, public_checkout,
-    qr_public, realtime_security_push, sepay_pull, staff, universal_parser,
+    iphone, qr_public, realtime_security_push, sepay_pull, staff, universal_parser,
 };
 
 #[derive(Clone)]
@@ -140,6 +140,10 @@ pub fn build_router_inner() -> Router {
         .route("/qr.png", get(qr_public::get_qr_png))
         .route("/api/qr.png", get(qr_public::get_qr_png))
         .route("/api/qr/img", get(qr_public::get_qr_svg))
+        // Device observations are review-only. They never enter bank ingest.
+        .route("/api/admin/iphone-devices", get(iphone::list).post(iphone::create))
+        .route("/api/admin/iphone-devices/{id}/revoke", post(iphone::revoke))
+        .route("/api/ingest/iphone", post(iphone::observe))
         // Ingest endpoints
         .route("/api/ingest/webhook", post(ingest::post_ingest_webhook))
         .route("/api/ingest/email", post(ingest::post_ingest_email))
@@ -176,6 +180,8 @@ pub fn build_router_inner() -> Router {
         )
         // Admin dashboard, ledger, webhooks, bank accounts, payment links, settings, sandbox
         .route("/api/dashboard", get(ledger_admin::get_dashboard))
+        .route("/api/closeout", get(ledger_shared::handle))
+        .route("/api/closeout/export.csv", get(ledger_shared::handle))
         .route("/api/transaction-tags", get(ledger_shared::handle).post(ledger_shared::handle))
         .route("/api/transaction-tags/{id}", delete(ledger_shared::handle))
         .route("/api/transactions/{id}/tags", axum::routing::put(ledger_shared::handle))

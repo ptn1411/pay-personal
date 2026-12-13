@@ -2,6 +2,7 @@ pub mod ai_vision_catalog;
 pub mod health_auth;
 pub mod data_management;
 pub mod ingest;
+pub mod iphone;
 pub mod ledger_admin;
 pub mod telegram;
 pub mod ledger_shared;

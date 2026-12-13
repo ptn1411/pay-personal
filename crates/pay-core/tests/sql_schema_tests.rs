@@ -8,7 +8,7 @@ use serde_json::{Number, Value};
 use support::SqliteTestDb;
 
 #[test]
-fn runs_all_nine_migrations_and_verifies_fts5_and_stats_triggers() {
+fn runs_all_migrations_and_verifies_fts5_and_stats_triggers() {
     block_on(async {
         let db = SqliteTestDb::new_migrated();
         let fts_ok = ensure_schema(&db, "2026-12-06T00:00:00.000Z")
@@ -45,6 +45,13 @@ fn runs_all_nine_migrations_and_verifies_fts5_and_stats_triggers() {
             "admin_sessions",
             "push_subscriptions",
             "api_keys",
+            "bank_account_aliases",
+            "debts",
+            "debt_payments",
+            "transaction_tags",
+            "transaction_tag_links",
+            "admin_passkeys",
+            "passkey_challenges",
         ] {
             assert!(
                 names.iter().any(|n| n == expected),
@@ -96,6 +103,81 @@ fn runs_all_nine_migrations_and_verifies_fts5_and_stats_triggers() {
             .expect("fts query");
         assert_eq!(fts_hits.len(), 1);
     });
+}
+
+#[test]
+fn upgrade_from_0009_preserves_links_and_totals_across_cold_starts() {
+    let files = support::migrations();
+    let mut db = SqliteTestDb::new_empty();
+    db.migrate(&files[..9]);
+    db.conn.borrow().execute_batch(
+        "INSERT INTO bank_accounts(id,bank_code,bank_bin,bank_name,account_number,account_holder)
+          VALUES(1,'VCB','970436','VCB','001','Fixture');
+         INSERT INTO transactions(id,amount,bank_code,bank_name,account_number,transaction_date)
+          VALUES(1,100000,'VCB','VCB','001','2026-12-01');
+         INSERT INTO payment_links(id,slug,order_code,title,expected_amount,paid_amount,status,
+             bank_code,bank_bin,bank_name,account_number,account_holder,matched_tx_id,created_at,updated_at)
+          VALUES(1,'legacy','DH1','Fixture',150000,100000,'underpaid',
+             'VCB','970436','VCB','001','Fixture',1,'2026-12-01','2026-12-01');
+         INSERT INTO inbound_events(channel,external_event_id,status,transaction_id,received_at)
+          VALUES('email','kept','processed',1,'2026-12-01'),
+                ('email','orphan','processed',99,'2026-12-01');",
+    ).unwrap();
+
+    db.migrate(&files[9..12]);
+    // 0012 introduced tags; its worker bootstrapped the visibility column separately.
+    db.conn.borrow().execute_batch(
+        "ALTER TABLE transactions ADD COLUMN exclude_from_report INTEGER NOT NULL DEFAULT 0;
+         UPDATE transactions SET exclude_from_report=1 WHERE id=1;
+         INSERT INTO bank_account_aliases VALUES(1,0,'VCB','fixture','Fixture');
+         INSERT INTO transaction_tags(id,name) VALUES(1,'Fixture');
+         INSERT INTO transaction_tag_links(transaction_id,tag_id) VALUES(1,1);
+         INSERT INTO debts(id,direction,counterparty_name,title,principal_amount,started_at,linked_transaction_id)
+           VALUES(1,'borrow','Fixture','Borrowed',100000,'2026-12-01',1);
+         INSERT INTO debt_payments(debt_id,amount,paid_at,auto_transaction)
+           VALUES(1,25000,'2026-12-02',1);",
+    ).unwrap();
+
+    db.migrate(&files[12..]);
+    for _ in 0..2 {
+        // A fresh isolate must really re-run bootstrap, not use the previous schema cache.
+        db.flags = Default::default();
+        assert!(block_on(ensure_schema(&db, "2026-12-12T00:00:00.000Z")).unwrap());
+        let conn = db.conn.borrow();
+        let count = |sql: &str| conn.query_row(sql, [], |row| row.get::<_, i64>(0)).unwrap();
+        let exactly_one = |sql: &str| assert_eq!(count(sql), 1, "{sql}");
+        assert_eq!(count("SELECT COUNT(*) FROM transactions"), 2);
+        assert_eq!(count("SELECT total_count FROM tx_global_stats WHERE id=1"), 2);
+        exactly_one(
+            "SELECT COUNT(*) FROM bank_account_aliases WHERE account_id=1 AND alias_key='fixture'",
+        );
+        exactly_one(
+            "SELECT COUNT(*) FROM transaction_tag_links l JOIN transactions t ON t.id=l.transaction_id
+             WHERE l.tag_id=1 AND t.id=1 AND t.exclude_from_report=1 AND t.amount=100000",
+        );
+        exactly_one(
+            "SELECT COUNT(*) FROM debts d JOIN debt_payments p ON p.debt_id=d.id
+             JOIN transactions t ON t.id=p.linked_transaction_id WHERE d.linked_transaction_id=1
+             AND d.status='partial' AND d.paid_amount=25000 AND t.amount=25000 AND t.transaction_type='debit'",
+        );
+        exactly_one(
+            "SELECT COUNT(*) FROM inbound_events
+             WHERE external_event_id='kept' AND transaction_id=1 AND status='processed'",
+        );
+        exactly_one(
+            "SELECT COUNT(*) FROM inbound_events
+             WHERE external_event_id='orphan' AND transaction_id IS NULL AND status='skipped'",
+        );
+        exactly_one(
+            "SELECT COUNT(*) FROM payment_links
+             WHERE matched_tx_id=1 AND paid_amount=100000 AND status='underpaid'",
+        );
+        if files.len() >= 15 {
+            // A last-transfer pointer alone is not proof of an individual allocation.
+            assert_eq!(count("SELECT COUNT(*) FROM payment_allocations"), 0);
+        }
+        assert_eq!(count("SELECT COUNT(*) FROM pragma_foreign_key_check"), 0);
+    }
 }
 
 #[test]

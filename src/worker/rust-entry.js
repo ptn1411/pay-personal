@@ -2,6 +2,7 @@ import { allowRequest, manageData, readLock } from './data-management';
 import { readPreferences, writePreferences } from './preferences';
 import { enabled } from '../shared/preferences';
 import { importStatement } from './statement';
+import { closeoutRequest } from './closeout';
 import { manualLedgerRequest } from './manual-ledger';
 import { mailboxRequest } from './mailbox';
 import { tagRequest } from './transaction-tags';
@@ -61,6 +62,9 @@ export default class extends RustWorker {
       },
       async normalizeReportRules(input) {
         return JSON.stringify([200, normalizeReportExcludeRules(JSON.parse(input))]);
+      },
+      async runCloseout(input) {
+        return JSON.stringify(await closeoutRequest(env.DB, JSON.parse(input)));
       },
       async runManualLedger(input) {
         return JSON.stringify(await manualLedgerRequest(env.DB, JSON.parse(input)));

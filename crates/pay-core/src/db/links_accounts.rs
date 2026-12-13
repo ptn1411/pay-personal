@@ -9,12 +9,11 @@ use crate::db::schema::ensure_schema;
 use crate::db::settings::list_bank_accounts;
 use crate::types::{
     AppSettings, BankAccountRecord, OrderLineItem, PaymentLinkRecord, PaymentLinkStatus,
-    PublicPaymentCheckout, TransactionDirection, TransactionRecord,
+    PublicPaymentCheckout,
 };
 use crate::vietqr::normalize_account_number;
-use regex_lite::Regex;
+pub use super::allocations::reconcile_payment_link_for_transaction;
 use std::collections::HashSet;
-use std::sync::OnceLock;
 
 pub async fn add_bank_account(
     db: &dyn DbExecutor,
@@ -602,140 +601,11 @@ pub async fn delete_payment_link(
     now_iso: &str,
 ) -> Result<(), DbError> {
     ensure_schema(db, now_iso).await?;
-    db.execute(
-        "DELETE FROM payment_links WHERE id = ?",
-        &[DbValue::Integer(id)],
-    )
-    .await?;
+    db.batch(&[
+        DbStatement::new("DELETE FROM payment_allocations WHERE payment_link_id = ?", vec![id.into()]),
+        DbStatement::new("DELETE FROM payment_links WHERE id = ?", vec![id.into()]),
+    ]).await?;
     Ok(())
-}
-
-pub async fn reconcile_payment_link_for_transaction(
-    db: &dyn DbExecutor,
-    tx: &mut TransactionRecord,
-    now_iso: &str,
-) -> Result<Option<PaymentLinkRecord>, DbError> {
-    if tx.transaction_type != TransactionDirection::Credit || tx.amount <= 0 {
-        return Ok(None);
-    }
-    ensure_schema(db, now_iso).await?;
-
-    let mut matched_link_id: Option<i64> = None;
-    if let Some(ref oid) = tx.order_id {
-        let clean = oid.trim().to_uppercase();
-        if !clean.is_empty() {
-            if let Some(row) = db
-                .query_one(
-                    "SELECT id, order_code FROM payment_links WHERE order_code = ? AND status IN ('pending', 'underpaid', 'expired') LIMIT 1",
-                    &[DbValue::Text(clean)],
-                )
-                .await?
-            {
-                matched_link_id = Some(row_i64(&row, "id"));
-            }
-        }
-    }
-
-    if matched_link_id.is_none() {
-        if let Some(ref desc) = tx.description {
-            let trimmed = desc.trim();
-            if !trimmed.is_empty() {
-                let upper = trimmed.to_uppercase();
-                static TOK_HYPHEN_RE: OnceLock<Regex> = OnceLock::new();
-                static TOK_WORD_RE: OnceLock<Regex> = OnceLock::new();
-                let tok_hyphen_re =
-                    TOK_HYPHEN_RE.get_or_init(|| Regex::new(r"[A-Z0-9_-]+").unwrap());
-                let tok_word_re = TOK_WORD_RE.get_or_init(|| Regex::new(r"[A-Z0-9_]+").unwrap());
-
-                let mut token_set = HashSet::new();
-                for m in tok_hyphen_re.find_iter(&upper) {
-                    token_set.insert(m.as_str().to_string());
-                }
-                for m in tok_word_re.find_iter(&upper) {
-                    token_set.insert(m.as_str().to_string());
-                }
-
-                if !token_set.is_empty() {
-                    let candidates = db
-                        .query_all(
-                            "SELECT id, order_code FROM payment_links WHERE status IN ('pending', 'underpaid', 'expired') ORDER BY id DESC LIMIT 100",
-                            &[],
-                        )
-                        .await?;
-                    for c in candidates {
-                        let code = row_str_or_empty(&c, "order_code").trim().to_uppercase();
-                        if !code.is_empty() && token_set.contains(&code) {
-                            matched_link_id = Some(row_i64(&c, "id"));
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    let Some(link_id) = matched_link_id else {
-        return Ok(None);
-    };
-    let rounded_amt = tx.amount;
-
-    let upd = db
-        .execute(
-            r#"UPDATE payment_links
-       SET paid_amount = paid_amount + ?,
-           status = CASE
-             WHEN expected_amount <= 0 THEN 'paid'
-             WHEN paid_amount + ? < expected_amount THEN 'underpaid'
-             WHEN paid_amount + ? > expected_amount THEN 'overpaid'
-             ELSE 'paid'
-           END,
-           matched_tx_id = ?,
-           paid_at = CASE
-             WHEN expected_amount <= 0 OR paid_amount + ? >= expected_amount THEN COALESCE(paid_at, ?)
-             ELSE paid_at
-           END,
-           updated_at = ?
-       WHERE id = ? AND status IN ('pending', 'underpaid', 'expired')"#,
-            &[
-                DbValue::Integer(rounded_amt),
-                DbValue::Integer(rounded_amt),
-                DbValue::Integer(rounded_amt),
-                DbValue::Integer(tx.id),
-                DbValue::Integer(rounded_amt),
-                DbValue::Text(now_iso.to_string()),
-                DbValue::Text(now_iso.to_string()),
-                DbValue::Integer(link_id),
-            ],
-        )
-        .await?;
-
-    if upd.changes == 0 {
-        return Ok(None);
-    }
-
-    let updated = db
-        .query_one(
-            "SELECT * FROM payment_links WHERE id = ?",
-            &[DbValue::Integer(link_id)],
-        )
-        .await?;
-    let mapped = updated.as_ref().map(map_payment_link_row);
-    if let Some(ref link) = mapped {
-        if tx.order_id.as_deref().map(str::trim).unwrap_or("").is_empty() {
-            let _ = db
-                .execute(
-                    "UPDATE transactions SET order_id = ? WHERE id = ? AND (order_id IS NULL OR order_id = '')",
-                    &[
-                        DbValue::Text(link.order_code.clone()),
-                        DbValue::Integer(tx.id),
-                    ],
-                )
-                .await;
-            db.invalidate_dashboard();
-            tx.order_id = Some(link.order_code.clone());
-        }
-    }
-    Ok(mapped)
 }
 
 pub async fn expire_due_payment_links(

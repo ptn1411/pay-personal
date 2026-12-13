@@ -613,19 +613,23 @@ async fn resolve_order_payment_check(
 
     let escaped = crate::db::open_api_store::escape_sql_like(search_code);
     let like_pat = format!("%{escaped}%");
-    let tx_rows = db
-        .query_all(
+    // A memo alone cannot establish payment for a real invoice. Keep the
+    // text-only lookup for ad hoc orders that have no payment link.
+    let tx_rows = if let Some(link) = &payment_link {
+        db.query_all(
+            "SELECT t.* FROM transactions t JOIN payment_allocations a ON a.transaction_id=t.id
+             WHERE a.payment_link_id=? ORDER BY t.id DESC LIMIT 25",
+            &[DbValue::Integer(link.id)],
+        ).await
+    } else {
+        db.query_all(
             r#"SELECT * FROM transactions
-               WHERE transaction_type = 'credit'
+               WHERE transaction_type = 'credit' AND LOWER(source) NOT IN ('manual','cash','debt','simulation','import')
                  AND (UPPER(COALESCE(order_id, '')) = UPPER(?) OR UPPER(COALESCE(description, '')) LIKE UPPER(?) ESCAPE '\')
                ORDER BY id DESC LIMIT 25"#,
-            &[
-                DbValue::Text(search_code.to_string()),
-                DbValue::Text(like_pat),
-            ],
-        )
-        .await
-        .map_err(|e| e.0)?;
+            &[DbValue::Text(search_code.to_string()), DbValue::Text(like_pat)],
+        ).await
+    }.map_err(|e| e.0)?;
 
     let pat = format!(r"(?i)(?:^|[^A-Za-z0-9]){}(?:$|[^A-Za-z0-9])", escape_regex(search_code));
     let code_re = Regex::new(&pat).ok();
@@ -644,7 +648,7 @@ async fn resolve_order_payment_check(
 
     let total_from_txs: i64 = matched_transactions.iter().map(|t| t.amount).sum();
     let total_received = match &payment_link {
-        Some(link) => link.paid_amount.max(total_from_txs),
+        Some(link) => link.paid_amount,
         None => total_from_txs,
     };
     let expected_amount = match &payment_link {

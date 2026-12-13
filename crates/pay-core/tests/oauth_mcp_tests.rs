@@ -870,7 +870,7 @@ impl McpServices for AiStubMcpServices {
         raw.insert("mode".into(), json!("regex"));
         raw.insert(
             "regex_pattern".into(),
-            json!(r"(?i)\+(?<amount>[0-9.,]+).*ND:\s*(?<description>\S+).*Ref:\s*(?<transaction_id>[A-Z0-9]+)"),
+            json!(r"(?i)TK (?<account>[0-9]+) \+(?<amount>[0-9.,]+).*ND:\s*(?<description>\S+).*Ref:\s*(?<transaction_id>[A-Z0-9]+)"),
         );
         raw.insert("sources".into(), json!(["ios_shortcut"]));
         let rule = pay_core::universal_parser::sanitize_universal_parser_rule_input(
@@ -1089,7 +1089,7 @@ fn mcp_regex_and_workers_ai_tools_resources_prompts_and_security_guards() {
                     "name": "manage_workers_ai",
                     "arguments": {
                         "action": "generate_regex_rule",
-                        "sample_text": "TPBank +99,000 VND ND: DH123 Ref: FT999111",
+                        "sample_text": "TPBank TK 00112233 +99,000 VND ND: DH123 Ref: FT999111",
                         "source": "ios_shortcut",
                         "sender": "TPBank",
                         "save": true
@@ -1119,7 +1119,7 @@ fn mcp_regex_and_workers_ai_tools_resources_prompts_and_security_guards() {
                     "arguments": {
                         "source": "ios_shortcut",
                         "sender": "TPBank",
-                        "text": "TPBank +99,000 VND ND: DH123 Ref: FT999111"
+                        "text": "TPBank TK 00112233 +99,000 VND ND: DH123 Ref: FT999111"
                     }
                 }
             }),

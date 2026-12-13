@@ -26,6 +26,8 @@ use std::collections::{HashMap, HashSet};
 
 #[derive(Debug, Clone, Default)]
 pub struct RuntimeEnvConfig {
+    // Request-local origin set by trusted adapters only, never by webhook JSON.
+    pub ingest_origin: Option<&'static str>,
     pub admin_password: String,
     pub session_secret: String,
     pub ingest_secret: String,

@@ -1,3 +1,4 @@
+import { paymentAllocationSchema } from './payment-allocation-schema';
 import { DEFAULT_AI_MODEL } from '../shared/ai-model';
 import { normalizeReportExcludeRules } from '../shared/report-exclude';
 import type {
@@ -235,6 +236,7 @@ const BOOTSTRAP_STATEMENTS = [
   )`,
   `CREATE INDEX IF NOT EXISTS idx_payment_links_order_code ON payment_links(order_code)`,
   `CREATE INDEX IF NOT EXISTS idx_payment_links_status ON payment_links(status)`,
+  ...paymentAllocationSchema,
   `CREATE TABLE IF NOT EXISTS mcp_oauth_clients (
     client_id TEXT PRIMARY KEY,
     client_secret_hash TEXT,

@@ -4,7 +4,7 @@ use pay_core::db::{
     validate_telegram_bot_token, DbExecutor,
 };
 use pay_core::dispatcher::{
-    build_telegram_transaction_alert_html, dispatch_webhooks_for_transaction, OutboundHttpResponse,
+    build_telegram_transaction_alert_html, dispatch_with_input, OutboundHttpResponse,
     TelegramTransport, WebhookHttpTransport,
 };
 use pay_core::pipeline::PendingTxDispatch;
@@ -324,7 +324,7 @@ pub async fn run_pending_dispatches(env: AppEnv, dispatches: Vec<PendingTxDispat
             &pd.settings,
             pd.allow_local,
         );
-        let wh_fut = dispatch_webhooks_for_transaction(
+        let wh_fut = dispatch_with_input(
             &db,
             &transport,
             &telegram,
@@ -332,6 +332,7 @@ pub async fn run_pending_dispatches(env: AppEnv, dispatches: Vec<PendingTxDispat
             &pd.settings,
             pd.allow_local,
             &now_ms,
+            pd.bank_input.as_ref(),
         );
         let (_, _, _, wh_res) = futures_util::future::join4(link_fut, tx_fut, push_fut, wh_fut).await;
         let created_ids = wh_res.unwrap_or_default();

@@ -1,12 +1,15 @@
-// Build WASM first. Optionally pass a separate TypeScript checkout as argv[2].
+// Build WASM first. Pass a pinned TypeScript checkout or explicitly select --embedded.
 import assert from 'node:assert/strict';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { readFile, readdir } from 'node:fs/promises';
 import { createRequire } from 'node:module';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { ledgerReference } from './ledger-reference.mjs';
 
+const reference = ledgerReference(process.argv[2]);
 const root = dirname(dirname(fileURLToPath(import.meta.url)));
+const allocations = (await readdir(join(root, 'migrations'))).includes('0015_payment_allocations.sql');
 const require = createRequire(import.meta.url);
 const { unstable_splitSqlQuery: splitSql } = require('wrangler');
 const tooling = createRequire(require.resolve('wrangler'));
@@ -70,7 +73,7 @@ async function checkFilters({ api }) {
 }
 
 try {
-  const ts = await runtime(process.argv[2] ? resolve(process.argv[2]) : root, false);
+  const ts = await runtime(reference.dir, false);
   const rust = await runtime(root, true);
   const prefs = await ts.api('preferences');
   prefs.dashboard_layout.hidden = ['guide'];
@@ -96,8 +99,12 @@ try {
   const file = await ts.api('data/export', {});
   await rust.apply({ operation: 'restore', file });
   const restored = await rust.api('data/export', {});
-  assert.deepEqual(restored.tables, file.tables);
-  assert.equal(restored.checksum, file.checksum);
+  const expected = reference.legacy ? { ...file.tables, payment_allocations: [] } : file.tables;
+  assert.deepEqual(restored.tables, expected);
+  for (const snapshot of [file, restored]) {
+    assert.equal(snapshot.checksum, createHash('sha256').update(JSON.stringify(snapshot.tables)).digest('hex'));
+  }
+  if (!reference.legacy) assert.equal(restored.checksum, file.checksum);
   assert.deepEqual((await rust.api('auth/me')).preferences, saved);
   await rust.api('debts', undefined, 403);
   await checkFilters(rust);
@@ -115,10 +122,36 @@ try {
   assert.equal(updated.tables.transaction_tag_links.length, 0);
   assert.equal(updated.tables.transaction_tags.length, 0);
   assert.equal(updated.tables.transactions.length, 3);
-  await ts.apply({ operation: 'restore', file: updated });
-  assert.equal((await ts.api('data/export', {})).checksum, updated.checksum);
-  assert.equal((await ts.api('data/domains')).enabled, false);
-  console.log('TS -> Rust -> TS passed: snapshots, preferences, modules, import, tags, CSV, domains and reset.');
+  if (allocations) assert.deepEqual(updated.tables.payment_allocations, []);
+  if (reference.legacy) {
+    console.log('Legacy TS -> Rust WASM passed: original tables preserved, no fabricated allocations.');
+  } else {
+    let reverse = updated;
+    if (allocations) {
+      // Replay a split across two synthetic bank records, not just an empty table.
+      await rust.db.batch([
+        rust.db.prepare(`INSERT INTO payment_links
+          (id,slug,order_code,title,expected_amount,bank_code,bank_bin,bank_name,account_number,account_holder,created_at,updated_at)
+          VALUES (1,'fixture','DH101','Fixture',150000,'VCB','970436','VCB','001','TEST','2026-12-01','2026-12-01')`),
+        rust.db.prepare(`INSERT INTO transactions
+          (id,order_id,bank_code,bank_name,account_number,transaction_date,amount,source)
+          VALUES (4,'DH101','VCB','VCB','001','2026-12-01',100000,'email'),
+                 (5,'DH101','VCB','VCB','001','2026-12-02',50000,'email')`),
+        rust.db.prepare(`INSERT INTO payment_allocations(transaction_id,payment_link_id,amount,created_at)
+          VALUES (4,1,100000,'2026-12-01'),(5,1,50000,'2026-12-02')`),
+      ]);
+      reverse = await rust.api('data/export', {});
+      assert.equal(reverse.tables.payment_links[0].paid_amount, 150000);
+      assert.equal(reverse.tables.payment_links[0].status, 'paid');
+      assert.equal(reverse.tables.payment_allocations.length, 2);
+    }
+    await ts.apply({ operation: 'restore', file: reverse });
+    const returned = await ts.api('data/export', {});
+    assert.deepEqual(returned.tables, reverse.tables);
+    assert.equal(returned.checksum, reverse.checksum);
+    assert.equal((await ts.api('data/domains')).enabled, false);
+    console.log('TS -> Rust WASM -> TS passed: snapshots, preferences, modules, import, tags, CSV, domains and reset.');
+  }
 } finally {
   await Promise.all(instances.map((mf) => mf.dispose()));
 }

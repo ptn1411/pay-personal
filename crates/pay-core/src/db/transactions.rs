@@ -6,12 +6,11 @@ use crate::db::executor::{
     DbValue,
 };
 use crate::db::inbound::map_inbound_row;
-use crate::db::links_accounts::{map_payment_link_row, reconcile_payment_link_for_transaction};
 use crate::db::schema::ensure_schema;
 use crate::db::settings::{map_bank_account_row, read_bank_accounts, BANK_ACCOUNTS_SQL};
 use crate::db::webhooks::{map_delivery_row, recompute_transaction_webhook_status};
 use crate::types::{
-    AccountBalanceSummary, DailySeriesPoint, DashboardSummary, PaymentLinkRecord, PaymentLinkStatus,
+    AccountBalanceSummary, DailySeriesPoint, DashboardSummary, PaymentLinkRecord,
     TransactionDirection, TransactionRecord,
 };
 use serde_json::{Map, Value};
@@ -499,17 +498,6 @@ fn normalize_transaction_date_patch(
     Ok(normalized)
 }
 
-fn payment_link_status_str(status: PaymentLinkStatus) -> &'static str {
-    match status {
-        PaymentLinkStatus::Pending => "pending",
-        PaymentLinkStatus::Underpaid => "underpaid",
-        PaymentLinkStatus::Paid => "paid",
-        PaymentLinkStatus::Overpaid => "overpaid",
-        PaymentLinkStatus::Expired => "expired",
-        PaymentLinkStatus::Cancelled => "cancelled",
-    }
-}
-
 pub async fn update_transaction(
     db: &dyn DbExecutor,
     id: i64,
@@ -612,6 +600,7 @@ pub async fn update_transaction(
         false,
     );
     if patch.contains_key("account_number") && next_account.is_some() {
+        next_account = Some(normalize_account_number(next_account.as_deref()));
         let saved = read_bank_accounts(db).await?;
         if let Some(a) = match_account(&next_bank_code, next_account.as_deref(), &saved) {
             next_bank_code = a.bank_code.clone();
@@ -679,12 +668,20 @@ pub async fn update_transaction(
         TransactionDirection::Debit => "debit",
     };
 
-    db.execute(
+    // Check the snapshot in the same D1 batch as the allocation. SQLite
+    // evaluates only the chosen CASE arm, so stale writes abort and roll back
+    // the full batch (including edits that would otherwise change no link).
+    let update = DbStatement::new(
         "UPDATE transactions
          SET amount = ?, transaction_type = ?, bank_code = ?, bank_name = ?, account_number = ?,
              order_id = ?, reference_code = ?, sender_name = ?, description = ?, balance_after = ?, transaction_date = ?, exclude_from_report = COALESCE(?,exclude_from_report)
-         WHERE id = ?",
-        &[
+         WHERE id = ? AND CASE WHEN amount=? AND transaction_type=? AND bank_code=?
+           AND bank_name=? AND NULLIF(account_number,'') IS ? AND NULLIF(order_id,'') IS ?
+           AND NULLIF(reference_code,'') IS ? AND NULLIF(sender_name,'') IS ?
+           AND NULLIF(description,'') IS ? AND balance_after IS ? AND transaction_date=?
+           AND source=? AND exclude_from_report=? AND created_at=?
+           THEN 1 ELSE json('stale_ledger_edit') END",
+        vec![
             DbValue::Integer(next_amount),
             DbValue::Text(next_type_str.to_string()),
             DbValue::Text(next_bank_code.clone()),
@@ -698,13 +695,26 @@ pub async fn update_transaction(
             DbValue::Text(next_date.clone()),
             DbValue::from(patch.get("exclude_from_report").and_then(|v| v.as_bool()).map(i64::from)),
             DbValue::Integer(id),
+            existing.amount.into(),
+            match existing.transaction_type {
+                TransactionDirection::Credit => "credit".into(),
+                TransactionDirection::Debit => "debit".into(),
+            },
+            existing.bank_code.clone().into(),
+            existing.bank_name.clone().into(),
+            existing.account_number.clone().into(),
+            existing.order_id.clone().into(),
+            existing.reference_code.clone().into(),
+            existing.sender_name.clone().into(),
+            existing.description.clone().into(),
+            existing.balance_after.into(),
+            existing.transaction_date.clone().into(),
+            existing.source.clone().into(),
+            i64::from(existing.exclude_from_report).into(),
+            existing.created_at.clone().into(),
         ],
-    )
-    .await?;
-
-    db.invalidate_dashboard();
-    let mut updated_links = Vec::new();
-    let mut next_tx = TransactionRecord {
+    );
+    let next_tx = TransactionRecord {
         exclude_from_report: patch.get("exclude_from_report").and_then(|v| v.as_bool()).unwrap_or(existing.exclude_from_report),
         tags: existing.tags.clone(),
         id: existing.id,
@@ -726,114 +736,28 @@ pub async fn update_transaction(
         deliveries: None,
     };
 
-    if let Some(prev_link_row) = db
-        .query_one(
-            "SELECT * FROM payment_links WHERE matched_tx_id = ? AND status != 'cancelled' LIMIT 1",
-            &[DbValue::Integer(id)],
-        )
-        .await?
-    {
-        let prev_link = map_payment_link_row(&prev_link_row);
-        let old_contrib = if existing.transaction_type == TransactionDirection::Credit {
-            existing.amount.max(0)
+    let allocation_changed = next_tx.amount != existing.amount
+        || next_tx.transaction_type != existing.transaction_type
+        || next_tx.bank_code != existing.bank_code
+        || next_tx.account_number != existing.account_number
+        || next_tx.order_id != existing.order_id
+        || next_tx.description != existing.description;
+    let updated_links = if allocation_changed {
+        super::allocations::apply_edit(
+            db, update, &next_tx,
+            patch.contains_key("order_id"), next_tx.description != existing.description,
+            now_iso,
+        ).await
+    } else {
+        db.execute(&update.sql, &update.params).await.map(|_| Vec::new())
+    }.map_err(|e| {
+        if e.0.to_ascii_lowercase().contains("malformed json") {
+            UpdateTransactionError::Validation("Giao dịch đã thay đổi. Hãy tải lại trước khi lưu.".into())
         } else {
-            0
-        };
-        let still_matches = next_tx.transaction_type == TransactionDirection::Credit
-            && next_tx
-                .order_id
-                .as_deref()
-                .map(|o| o.eq_ignore_ascii_case(&prev_link.order_code))
-                .unwrap_or(true);
-        let next_contrib = if still_matches {
-            next_tx.amount.max(0)
-        } else {
-            0
-        };
-        let next_paid = (prev_link.paid_amount - old_contrib + next_contrib).max(0);
-
-        let next_status = if next_paid <= 0 {
-            if prev_link
-                .expires_at
-                .as_deref()
-                .map(|exp| exp <= now_iso)
-                .unwrap_or(false)
-            {
-                PaymentLinkStatus::Expired
-            } else {
-                PaymentLinkStatus::Pending
-            }
-        } else if prev_link.expected_amount <= 0 {
-            PaymentLinkStatus::Paid
-        } else if next_paid < prev_link.expected_amount {
-            PaymentLinkStatus::Underpaid
-        } else if next_paid > prev_link.expected_amount {
-            PaymentLinkStatus::Overpaid
-        } else {
-            PaymentLinkStatus::Paid
-        };
-
-        let is_fully_paid = if prev_link.expected_amount <= 0 {
-            next_paid > 0
-        } else {
-            next_paid >= prev_link.expected_amount
-        };
-        let next_matched_tx_id = if next_paid <= 0 {
-            None
-        } else if still_matches {
-            Some(id)
-        } else if prev_link.matched_tx_id == Some(id) {
-            None
-        } else {
-            prev_link.matched_tx_id
-        };
-        let next_paid_at = if next_paid <= 0 {
-            None
-        } else if is_fully_paid {
-            prev_link.paid_at.clone().or_else(|| Some(now_iso.to_string()))
-        } else {
-            prev_link.paid_at.clone()
-        };
-
-        db.execute(
-            "UPDATE payment_links
-             SET paid_amount = ?, status = ?, matched_tx_id = ?, paid_at = ?, updated_at = ?
-             WHERE id = ?",
-            &[
-                DbValue::Integer(next_paid),
-                DbValue::Text(payment_link_status_str(next_status).to_string()),
-                DbValue::from(next_matched_tx_id),
-                DbValue::from(next_paid_at),
-                DbValue::Text(now_iso.to_string()),
-                DbValue::Integer(prev_link.id),
-            ],
-        )
-        .await?;
-
-        if let Some(refreshed_row) = db
-            .query_one(
-                "SELECT * FROM payment_links WHERE id = ?",
-                &[DbValue::Integer(prev_link.id)],
-            )
-            .await?
-        {
-            updated_links.push(map_payment_link_row(&refreshed_row));
+            UpdateTransactionError::Db(e)
         }
-
-        if !still_matches && next_tx.transaction_type == TransactionDirection::Credit {
-            if let Some(newly_matched) =
-                reconcile_payment_link_for_transaction(db, &mut next_tx, now_iso).await?
-            {
-                updated_links.push(newly_matched);
-            }
-        }
-    } else if next_tx.transaction_type == TransactionDirection::Credit {
-        if let Some(newly_matched) =
-            reconcile_payment_link_for_transaction(db, &mut next_tx, now_iso).await?
-        {
-            updated_links.push(newly_matched);
-        }
-    }
+    })?;
+    db.invalidate_dashboard();
 
     if core_changed || resend_webhooks {
         let sup = db
@@ -870,6 +794,7 @@ pub async fn delete_transaction(
 ) -> Result<(), DbError> {
     ensure_schema(db, now_iso).await?;
     db.batch(&[
+        DbStatement::new("DELETE FROM payment_allocations WHERE transaction_id = ?", vec![id.into()]),
         DbStatement::new(
             "DELETE FROM webhook_deliveries WHERE transaction_id = ?",
             vec![DbValue::Integer(id)],
@@ -907,6 +832,10 @@ pub async fn bulk_delete_transactions(
     for chunk in ids.chunks(90) {
         let placeholders = chunk.iter().map(|_| "?").collect::<Vec<_>>().join(", ");
         let params: Vec<DbValue> = chunk.iter().map(|&id| DbValue::Integer(id)).collect();
+        stmts.push(DbStatement::new(
+            format!("DELETE FROM payment_allocations WHERE transaction_id IN ({placeholders})"),
+            params.clone(),
+        ));
         stmts.push(DbStatement::new(
             format!("DELETE FROM webhook_deliveries WHERE transaction_id IN ({placeholders})"),
             params.clone(),

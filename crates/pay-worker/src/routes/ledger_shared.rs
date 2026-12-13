@@ -37,6 +37,8 @@ pub async fn handle(
     });
     let binding = if matches!(uri.path(), "/api/transactions" | "/api/known-accounts") {
         "runManualLedger"
+    } else if matches!(uri.path(), "/api/closeout" | "/api/closeout/export.csv") {
+        "runCloseout"
     } else if uri.path().starts_with("/api/debts") {
         "runDebts"
     } else if uri.path().starts_with("/api/inbound-events") {
@@ -59,7 +61,11 @@ pub async fn handle(
             .header(header::CONTENT_TYPE, "text/csv; charset=utf-8")
             .header(
                 header::CONTENT_DISPOSITION,
-                "attachment; filename=\"debts.csv\"",
+                if binding == "runCloseout" {
+                    "attachment; filename=\"closeout.csv\""
+                } else {
+                    "attachment; filename=\"debts.csv\""
+                },
             )
             .header(header::CACHE_CONTROL, "no-store")
             .body(Body::from(csv))

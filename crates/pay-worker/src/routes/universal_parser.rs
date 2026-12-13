@@ -773,7 +773,8 @@ pub async fn post_parser_test(
     );
     let iso = now_iso();
     let ts = now_ms();
-    let env_cfg = state.env.runtime_env_config();
+    let mut env_cfg = state.env.runtime_env_config();
+    env_cfg.ingest_origin = Some("simulation");
     let settings = match pay_core::db::get_settings(&ctx.db, &env_cfg, &iso, &mut fill_random_bytes).await {
         Ok(s) => s,
         Err(e) => return error_json(StatusCode::INTERNAL_SERVER_ERROR, &e.0),

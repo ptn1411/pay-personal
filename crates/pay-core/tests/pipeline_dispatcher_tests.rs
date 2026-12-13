@@ -723,3 +723,127 @@ fn update_transaction_reconciles_fts_payment_links_and_supersedes_pending_delive
         assert_eq!(links[0].status, PaymentLinkStatus::Underpaid);
     });
 }
+
+#[test]
+fn ppwc_signed_bank_evidence_retry_and_untrusted_inputs() {
+    block_on(async {
+        use pay_core::dispatcher::execute_delivery_by_id;
+        use serde_json::{json, Value};
+
+        let db = SqliteTestDb::new_migrated();
+        let now = 1_797_130_000_000i64;
+        let iso = epoch_ms_to_iso(now);
+        let mut rng = TestRng::new(123);
+        let secret = "synthetic-bank-fixture-only".repeat(2);
+        ensure_schema(&db, &iso).await.unwrap();
+        let rule = create_webhook(
+            &db,
+            &WebhookInput {
+                name: Some("PPWC".into()),
+                url: Some("https://example.invalid/wp-json/pay-personal/v1/webhook".into()),
+                payload_format: Some("custom".into()),
+                auth_type: Some("hmac".into()),
+                secret_key: Some(secret.clone()),
+                filter_account: Some("0012345678".into()),
+                filter_banks: Some(json!(["ACB"])),
+                custom_template: Some(r#"{"ppwc_version":1,"id":{{id}},"source":"{{source}}","transaction_type":"{{transaction_type}}","bank_code":"{{bank_code}}","account_number":"{{account_number}}","reference_code":"{{bank_reference}}","transaction_date":"{{bank_timestamp}}","amount":{{amount}},"order_id":"{{bank_order_id}}","description":"{{description}}"}"#.into()),
+                ..Default::default()
+            },
+            &iso,
+        )
+        .await
+        .unwrap();
+        let transport = MockHttpTransport::with_responses(vec![]);
+        let base = json!({
+            "account_number": "0012345678", "bank_code": "ACB",
+            "transaction_type": "credit", "amount": 150000,
+            "transaction_date": "2026-12-13T08:43:00+07:00",
+            "description": "Thanh toán \"PP0000000042123456\"\n{{source}}",
+            "order_id": "PP0000000042123456", "reference_code": "BANK-123456"
+        });
+        let cfg = RuntimeEnvConfig::default();
+        let mut batch = ingest_webhook_json(
+            &db, &cfg, &base.to_string(), base.as_object().unwrap(),
+            &NoopAiRefineHook, now, &mut |b| rng.fill(b),
+        )
+        .await
+        .unwrap();
+        dispatch_pending_inline(&db, &transport, &NoopTelegramTransport, &mut batch, &|| now)
+            .await
+            .unwrap();
+        let tx = batch.outcome.transaction.unwrap();
+        let delivery_id = tx.deliveries.as_ref().unwrap()[0].id;
+        execute_delivery_by_id(&db, &transport, delivery_id, false, &|| now + 7000)
+            .await
+            .unwrap();
+        {
+            let seen = transport.calls.borrow();
+            assert_eq!(seen.len(), 2);
+            assert_eq!(seen[0].3, seen[1].3);
+            let mut expected = base.clone();
+            expected["ppwc_version"] = json!(1);
+            expected["source"] = json!("webhook");
+            expected["id"] = json!(tx.id);
+            for (i, (_, _, headers, body)) in seen.iter().enumerate() {
+                let raw = body.as_ref().unwrap();
+                assert_eq!(serde_json::from_str::<Value>(raw).unwrap(), expected);
+                let ts = now / 1000 + 7 * i as i64;
+                let sig = pay_core::crypto::hmac_sha256_hex(&secret, &format!("{ts}.{raw}")).unwrap();
+                assert!(headers.contains(&("X-SePay-Timestamp".into(), ts.to_string())));
+                assert!(headers.contains(&("X-SePay-Signature".into(), format!("sha256={sig}"))));
+            }
+        }
+        let settings = get_settings(&db, &cfg, &iso, &mut |b| rng.fill(b)).await.unwrap();
+        dispatch_webhooks_for_transaction(
+            &db, &transport, &NoopTelegramTransport, &tx, &settings, false, &|| now,
+        ).await.unwrap();
+        for (i, origin) in [Some("manual"), Some("simulation"), None].into_iter().enumerate() {
+            let mut body = base.clone();
+            body["reference_code"] = json!(format!("OTHER-{i}"));
+            if origin.is_none() {
+                body["account_number"] = json!("90012345678");
+            }
+            let config = RuntimeEnvConfig { ingest_origin: origin, ..Default::default() };
+            let mut batch = ingest_webhook_json(
+                &db, &config, &body.to_string(), body.as_object().unwrap(),
+                &NoopAiRefineHook, now, &mut |b| rng.fill(b),
+            )
+            .await
+            .unwrap();
+            assert_eq!(batch.outcome.status, IngestOutcomeStatus::Processed);
+            dispatch_pending_inline(&db, &transport, &NoopTelegramTransport, &mut batch, &|| now)
+                .await
+                .unwrap();
+        }
+        assert_eq!(transport.calls.borrow().len(), 2);
+        assert!(send_test_webhook(
+            &transport, &rule, base.as_object().unwrap(), false, &|| now, &mut |b| rng.fill(b),
+        ).await.ok);
+        let test: Value = serde_json::from_str(transport.calls.borrow()[2].3.as_ref().unwrap()).unwrap();
+        assert_eq!(test["source"], "simulation");
+        assert_eq!(test["reference_code"], "");
+        for (i, patch) in [
+            json!({"reference_code": null}), json!({"source": "manual"}),
+            json!({"currency": "USD"}), json!({"amount": 20000.5}),
+            json!({"transaction_date": ""}), json!({"transfer_type": "out"}),
+            json!({"transaction_id": "FAKE42"}),
+        ].into_iter().enumerate() {
+            let mut body = base.clone();
+            body["reference_code"] = json!(format!("REVIEW-{i}"));
+            body["amount"] = json!(200000 + i);
+            body.as_object_mut().unwrap().extend(patch.as_object().unwrap().clone());
+            let mut batch = ingest_webhook_json(
+                &db, &cfg, &body.to_string(), body.as_object().unwrap(),
+                &NoopAiRefineHook, now, &mut |b| rng.fill(b),
+            )
+            .await
+            .unwrap();
+            dispatch_pending_inline(&db, &transport, &NoopTelegramTransport, &mut batch, &|| now)
+                .await
+                .unwrap();
+            let event: Value = serde_json::from_str(transport.calls.borrow()[3+i].3.as_ref().unwrap()).unwrap();
+            assert_eq!(event["reference_code"], "");
+            if i > 0 { assert_eq!(event["source"], "unverified"); }
+        }
+    });
+}

@@ -5,32 +5,13 @@ import zlib from 'node:zlib';
 const HARD_LIMIT_BYTES = 3 * 1024 * 1024; // 3,145,728 bytes (Cloudflare Workers Free tier 3 MiB gzip)
 const ADVISORY_LIMIT_BYTES = Math.round(1.8 * 1024 * 1024); // 1,887,436 bytes (M1 early advisory)
 
-const candidateDirs = [
-  path.resolve('crates/pay-worker/build'),
-  path.resolve('crates/pay-worker/build/worker'),
-  path.resolve('build'),
-  path.resolve('build/worker'),
-];
-
-let wasmPath = null;
-for (const dir of candidateDirs) {
-  if (!fs.existsSync(dir)) continue;
-  const entries = fs.readdirSync(dir);
-  const found = entries.find((name) => name.endsWith('.wasm'));
-  if (found) {
-    wasmPath = path.join(dir, found);
-    break;
-  }
-}
-
-if (!wasmPath) {
-  console.error(
-    `[check-wasm-size] Error: No .wasm artifact found in: ${candidateDirs.join(', ')}`,
-  );
-  process.exit(1);
-}
-
+// Check exactly the module loaded by rust-entry.js and the Miniflare suite.
+// A stale Wasm file elsewhere in the checkout must never satisfy this gate.
+const wasmPath = path.resolve('crates/pay-worker/build/index_bg.wasm');
 const rawBuf = fs.readFileSync(wasmPath);
+if (!WebAssembly.validate(rawBuf)) {
+  throw new Error('Invalid worker module: ' + wasmPath);
+}
 const gzipBuf = zlib.gzipSync(rawBuf, { level: 9 });
 
 const rawBytes = rawBuf.byteLength;

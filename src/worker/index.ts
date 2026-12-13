@@ -1,6 +1,7 @@
 import { readPreferences, writePreferences } from './preferences';
 import { enabled } from '../shared/preferences';
 import { importStatement } from './statement';
+import { closeoutRequest } from './closeout';
 import { allowRequest, manageData, readLock } from './data-management';
 import { tagRequest } from './transaction-tags';
 import { passkeyRequest } from './passkeys';
@@ -2088,6 +2089,19 @@ async function handleVisionVerifyReceipt(params: {
   // Dashboard
   if (method === 'GET' && path === '/api/dashboard') {
     return json({ data: await getDashboardSummary(env.DB) });
+  }
+
+  if (method === 'GET' && (path === '/api/closeout' || path === '/api/closeout/export.csv')) {
+    const [status, result] = await closeoutRequest(env.DB, { path, query: url.search });
+    if (typeof result === 'string') {
+      return new Response(result, { headers: {
+        ...SECURITY_HEADERS,
+        'Content-Type': 'text/csv; charset=utf-8',
+        'Content-Disposition': 'attachment; filename="closeout.csv"',
+        'Cache-Control': 'no-store',
+      } });
+    }
+    return json(result, status);
   }
 
   // Transactions

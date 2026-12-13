@@ -478,12 +478,12 @@ fn sqlite_dedupe_payment_links_30s_lease_bulk_delete_and_fts5_injection() {
         .await
         .unwrap();
 
-        let p1 = json!({ "event_id": "e1", "sender": "TPB", "message": "TPBank: +80.000 VND ND: EXACT01" });
+        let p1 = json!({ "event_id": "e1", "sender": "TPB", "message": "TPBank: +80.000 VND vao TK 69238686888. ND: EXACT01" });
         let r1 = ingest_webhook_json(&db, &env_cfg, &p1.to_string(), p1.as_object().unwrap(), &NoopAiRefineHook, now_ms, &mut |b| rng.fill(b)).await.unwrap();
         assert_eq!(r1.outcome.status, IngestOutcomeStatus::Processed);
 
         // Exact completion (+120k -> 200k => Paid)
-        let p2 = json!({ "event_id": "e2", "sender": "TPB", "message": "TPBank: +120.000 VND ND: EXACT01" });
+        let p2 = json!({ "event_id": "e2", "sender": "TPB", "message": "TPBank: +120.000 VND vao TK 69238686888. ND: EXACT01" });
         let r2 = ingest_webhook_json(&db, &env_cfg, &p2.to_string(), p2.as_object().unwrap(), &NoopAiRefineHook, now_ms + 1000, &mut |b| rng.fill(b)).await.unwrap();
         assert_eq!(r2.outcome.status, IngestOutcomeStatus::Processed);
         let after_exact = get_public_payment_link_by_slug(&db, &link.slug, "Pay", None, &now_iso).await.unwrap().unwrap();
@@ -491,7 +491,7 @@ fn sqlite_dedupe_payment_links_30s_lease_bulk_delete_and_fts5_injection() {
         assert_eq!(after_exact.paid_amount, 200_000);
 
         // Subsequent transfer after Paid must NOT mutate paid_amount
-        let p3 = json!({ "event_id": "e3", "sender": "TPB", "message": "TPBank: +50.000 VND ND: EXACT01" });
+        let p3 = json!({ "event_id": "e3", "sender": "TPB", "message": "TPBank: +50.000 VND vao TK 69238686888. ND: EXACT01" });
         let r3 = ingest_webhook_json(&db, &env_cfg, &p3.to_string(), p3.as_object().unwrap(), &NoopAiRefineHook, now_ms + 2000, &mut |b| rng.fill(b)).await.unwrap();
         assert_eq!(r3.outcome.status, IngestOutcomeStatus::Processed);
         let after_extra = get_public_payment_link_by_slug(&db, &link.slug, "Pay", None, &now_iso).await.unwrap().unwrap();

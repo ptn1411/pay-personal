@@ -16,7 +16,7 @@ use crate::db::schema::ensure_schema;
 use crate::db::settings::{get_settings, get_universal_parser_config, RuntimeEnvConfig};
 use crate::db::transactions::{get_transaction_detail, map_transaction_row, TX_SUMMARY_COLUMNS};
 use crate::dispatcher::{
-    dispatch_webhooks_for_transaction, TelegramTransport, WebhookHttpTransport,
+    dispatch_with_input, TelegramTransport, WebhookHttpTransport,
 };
 use crate::mail::{build_stored_mail_payload, BuildStoredMailInput};
 use crate::mime::parse_mime_email;
@@ -47,20 +47,67 @@ use std::sync::OnceLock;
 
 pub const DEDUPE_WINDOW_MS: i64 = 10 * 60 * 1000;
 const STORED_PAYLOAD_LIMIT: usize = 16_000;
-const CLEAN_ACC_SQL: &str =
-    "REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(UPPER(COALESCE(account_number, '')), ' ', ''), '-', ''), '.', ''), '*', ''), 'X', '')";
+// Preview, the conditional insert, and duplicate lookup must agree. The old
+// tail-only check merged unrelated accounts and the order window suppressed
+// even distinct bank references for equal instalments.
+struct DuplicateRule {
+    reason: &'static str,
+    predicate: String,
+    params: Vec<DbValue>,
+}
 
-pub fn extract_account_tail4(raw: Option<&str>) -> Option<String> {
-    let digits: String = raw
-        .unwrap_or("")
-        .chars()
-        .filter(|c| c.is_ascii_digit())
-        .collect();
-    if digits.len() >= 4 {
-        Some(digits[digits.len() - 4..].to_string())
+fn duplicate_rules(
+    parsed: &ParsedTransactionResult,
+    source: &str,
+    now_ms: i64,
+) -> Vec<DuplicateRule> {
+    let direction = match parsed.transaction_type {
+        TransactionDirection::Debit => "debit",
+        TransactionDirection::Credit => "credit",
+    };
+    let mut params = vec![
+        DbValue::from(parsed.bank_code.clone()),
+        DbValue::from(direction),
+        DbValue::from(normalize_account_number(parsed.account_number.as_deref()).to_ascii_uppercase()),
+    ];
+    let scope = if crate::db::allocations::is_ledger_source(source) {
+        params.push(source.trim().to_ascii_lowercase().into());
+        "LOWER(TRIM(source)) = ?"
     } else {
-        None
+        "LOWER(TRIM(source)) NOT IN ('manual','import','debt','cash','simulation')"
+    };
+    let common = format!("bank_code = ? AND transaction_type = ?
+        AND UPPER(REPLACE(REPLACE(REPLACE(REPLACE(COALESCE(account_number,''),' ',''),CHAR(160),''),'-',''),'.','')) = ?
+        AND {scope}");
+    let reference = parsed.reference_code.as_deref().unwrap_or("").trim();
+    let strong = reference.chars().count() >= 4;
+    let mut rules = Vec::new();
+    if strong {
+        let mut args = params.clone();
+        args.push(reference.into());
+        rules.push(DuplicateRule {
+            reason: "reference_code",
+            predicate: format!("{common} AND UPPER(TRIM(COALESCE(reference_code, ''))) = UPPER(?)"),
+            params: args,
+        });
     }
+    if let Some(code) = parsed.order_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let mut args = params;
+        args.push(parsed.amount.into());
+        args.push(code.into());
+        args.push(epoch_ms_to_iso(now_ms - DEDUPE_WINDOW_MS).into());
+        let missing_ref = if strong {
+            " AND LENGTH(TRIM(COALESCE(reference_code,''))) < 4"
+        } else {
+            ""
+        };
+        rules.push(DuplicateRule {
+            reason: "order_window_10m",
+            predicate: format!("{common} AND amount = ? AND order_id = ? AND created_at >= ?{missing_ref}"),
+            params: args,
+        });
+    }
+    rules
 }
 
 #[derive(Debug, Clone)]
@@ -589,6 +636,19 @@ pub struct ParsedWebhookEnvelope {
     pub preview: String,
 }
 
+fn reference_event_key(parsed: &ParsedTransactionResult) -> String {
+    let reference = parsed.reference_code.as_deref().unwrap_or("").trim();
+    if reference.is_empty() {
+        return String::new();
+    }
+    let direction = match parsed.transaction_type {
+        TransactionDirection::Credit => "credit",
+        TransactionDirection::Debit => "debit",
+    };
+    format!("ref:{}:{}:{}:{}", parsed.bank_code,
+        normalize_account_number(parsed.account_number.as_deref()), direction, reference.to_ascii_uppercase())
+}
+
 pub fn parse_webhook_payload(
     raw_input: &Map<String, Value>,
     order_prefixes: &[String],
@@ -680,9 +740,8 @@ pub fn parse_webhook_payload(
         };
 
         let event_key = value_as_nonempty_str(em.get("message_id"))
-            .or_else(|| value_as_nonempty_str(t.get("transaction_id")))
             .or_else(|| value_as_nonempty_str(body.get("event_id")))
-            .unwrap_or_default();
+            .unwrap_or_else(|| reference_event_key(&parsed));
 
         return ParsedWebhookEnvelope {
             parsed,
@@ -774,10 +833,8 @@ pub fn parse_webhook_payload(
 
         let event_key = if let Some(id_str) = value_as_nonempty_str(body.get("id")) {
             format!("sepay:{id_str}")
-        } else if let Some(ref_str) = value_as_nonempty_str(body.get("referenceCode")) {
-            format!("ref:{ref_str}")
         } else {
-            String::new()
+            value_as_nonempty_str(body.get("event_id")).unwrap_or_else(|| reference_event_key(&parsed))
         };
 
         return ParsedWebhookEnvelope {
@@ -896,9 +953,7 @@ pub fn parse_webhook_payload(
         };
 
         let event_key = value_as_nonempty_str(body.get("event_id"))
-            .or_else(|| value_as_nonempty_str(body.get("reference_code")))
-            .or_else(|| value_as_nonempty_str(body.get("transaction_id")))
-            .unwrap_or_default();
+            .unwrap_or_else(|| reference_event_key(&parsed));
 
         let preview = if free_text.is_empty() {
             format!(
@@ -958,6 +1013,8 @@ pub fn parse_webhook_payload(
 
 #[derive(Debug, Clone)]
 pub struct PendingTxDispatch {
+    // Ephemeral only. Do not serialize into transaction, retries, edits or imports.
+    pub bank_input: Option<Map<String, Value>>,
     pub tx: TransactionRecord,
     pub settings: AppSettings,
     pub matched_link: Option<PaymentLinkRecord>,
@@ -1091,66 +1148,12 @@ pub async fn preview_duplicate_transaction(
         });
     }
 
-    let rounded_amount = parsed.amount;
-    let tx_type_str = match parsed.transaction_type {
-        TransactionDirection::Debit => "debit",
-        TransactionDirection::Credit => "credit",
-    };
-    let clean_ref = parsed.reference_code.as_deref().unwrap_or("").trim();
-    let acc_tail4 = extract_account_tail4(parsed.account_number.as_deref());
-    if clean_ref.chars().count() >= 4 {
-        let (sql, binds) = if let Some(ref tail4) = acc_tail4 {
-            (
-                format!(
-                    "SELECT id FROM transactions WHERE bank_code = ? AND transaction_type = ? AND amount = ? AND UPPER(TRIM(COALESCE(reference_code, ''))) = UPPER(?) AND (LENGTH({CLEAN_ACC_SQL}) < 4 OR SUBSTR({CLEAN_ACC_SQL}, -4) = ?) LIMIT 1"
-                ),
-                vec![
-                    DbValue::Text(parsed.bank_code.clone()),
-                    DbValue::Text(tx_type_str.to_string()),
-                    DbValue::Integer(rounded_amount),
-                    DbValue::Text(clean_ref.to_string()),
-                    DbValue::Text(tail4.clone()),
-                ],
-            )
-        } else {
-            (
-                "SELECT id FROM transactions WHERE bank_code = ? AND transaction_type = ? AND amount = ? AND UPPER(TRIM(COALESCE(reference_code, ''))) = UPPER(?) LIMIT 1".to_string(),
-                vec![
-                    DbValue::Text(parsed.bank_code.clone()),
-                    DbValue::Text(tx_type_str.to_string()),
-                    DbValue::Integer(rounded_amount),
-                    DbValue::Text(clean_ref.to_string()),
-                ],
-            )
-        };
-        if let Some(row) = db.query_one(&sql, &binds).await? {
+    for rule in duplicate_rules(parsed, channel, now_ms) {
+        let sql = format!("SELECT id FROM transactions WHERE {} LIMIT 1", rule.predicate);
+        if let Some(row) = db.query_one(&sql, &rule.params).await? {
             return Ok(DuplicateCheckPreview {
                 would_be_duplicate: true,
-                reason: Some("reference_code".to_string()),
-                matched_transaction_id: row_opt_i64(&row, "id"),
-                derived_event_key: derived_key,
-            });
-        }
-    }
-
-    if let Some(ref oid) = parsed.order_id {
-        let window_start_iso = epoch_ms_to_iso(now_ms - DEDUPE_WINDOW_MS);
-        if let Some(row) = db
-            .query_one(
-                "SELECT id FROM transactions WHERE bank_code = ? AND transaction_type = ? AND amount = ? AND order_id = ? AND created_at >= ? LIMIT 1",
-                &[
-                    DbValue::Text(parsed.bank_code.clone()),
-                    DbValue::Text(tx_type_str.to_string()),
-                    DbValue::Integer(rounded_amount),
-                    DbValue::Text(oid.clone()),
-                    DbValue::Text(window_start_iso),
-                ],
-            )
-            .await?
-        {
-            return Ok(DuplicateCheckPreview {
-                would_be_duplicate: true,
-                reason: Some("order_window_10m".to_string()),
+                reason: Some(rule.reason.to_string()),
                 matched_transaction_id: row_opt_i64(&row, "id"),
                 derived_event_key: derived_key,
             });
@@ -1315,50 +1318,14 @@ pub async fn commit_parsed_transaction_with_source(
         });
     }
 
-    let window_start_iso = epoch_ms_to_iso(now_ms - DEDUPE_WINDOW_MS);
     let rounded_amount = parsed.amount;
     let tx_type_str = match parsed.transaction_type {
         TransactionDirection::Debit => "debit",
         TransactionDirection::Credit => "credit",
     };
-    let clean_ref = parsed.reference_code.as_deref().unwrap_or("").trim().to_string();
-    let has_strong_ref = clean_ref.chars().count() >= 4;
-    let acc_tail4 = extract_account_tail4(parsed.account_number.as_deref());
     let tx_date_iso = parse_tx_date_iso(parsed.transaction_date.as_deref(), &now_iso);
     let raw_trunc: String = raw_data.chars().take(STORED_PAYLOAD_LIMIT).collect();
-
-    let mut not_exists_clauses: Vec<String> = Vec::new();
-    let mut not_exists_binds: Vec<DbValue> = Vec::new();
-    if has_strong_ref {
-        if let Some(ref tail4) = acc_tail4 {
-            not_exists_clauses.push(format!(
-                "NOT EXISTS (SELECT 1 FROM transactions WHERE bank_code = ? AND transaction_type = ? AND amount = ? AND UPPER(TRIM(COALESCE(reference_code, ''))) = UPPER(?) AND (LENGTH({CLEAN_ACC_SQL}) < 4 OR SUBSTR({CLEAN_ACC_SQL}, -4) = ?))"
-            ));
-            not_exists_binds.push(DbValue::Text(parsed.bank_code.clone()));
-            not_exists_binds.push(DbValue::Text(tx_type_str.to_string()));
-            not_exists_binds.push(DbValue::Integer(rounded_amount));
-            not_exists_binds.push(DbValue::Text(clean_ref.clone()));
-            not_exists_binds.push(DbValue::Text(tail4.clone()));
-        } else {
-            not_exists_clauses.push(
-                "NOT EXISTS (SELECT 1 FROM transactions WHERE bank_code = ? AND transaction_type = ? AND amount = ? AND UPPER(TRIM(COALESCE(reference_code, ''))) = UPPER(?))".to_string(),
-            );
-            not_exists_binds.push(DbValue::Text(parsed.bank_code.clone()));
-            not_exists_binds.push(DbValue::Text(tx_type_str.to_string()));
-            not_exists_binds.push(DbValue::Integer(rounded_amount));
-            not_exists_binds.push(DbValue::Text(clean_ref.clone()));
-        }
-    }
-    if let Some(ref oid) = parsed.order_id {
-        not_exists_clauses.push(
-            "NOT EXISTS (SELECT 1 FROM transactions WHERE bank_code = ? AND transaction_type = ? AND amount = ? AND order_id = ? AND created_at >= ?)".to_string(),
-        );
-        not_exists_binds.push(DbValue::Text(parsed.bank_code.clone()));
-        not_exists_binds.push(DbValue::Text(tx_type_str.to_string()));
-        not_exists_binds.push(DbValue::Integer(rounded_amount));
-        not_exists_binds.push(DbValue::Text(oid.clone()));
-        not_exists_binds.push(DbValue::Text(window_start_iso.clone()));
-    }
+    let rules = duplicate_rules(&parsed, channel_str, now_ms);
 
     let hidden = should_hide(&parsed, settings, tx_type_str);
     let mut base_binds = vec![
@@ -1379,74 +1346,40 @@ pub async fn commit_parsed_transaction_with_source(
         DbValue::Text(now_iso.clone()),
     ];
 
-    let tx_insert = if !not_exists_clauses.is_empty() {
-        let sql = format!(
-            "INSERT INTO transactions (
-            order_id, reference_code, amount, bank_code, bank_name, account_number,
-            sender_name, transaction_type, transaction_date, description, balance_after,
-            source, webhook_status, exclude_from_report, raw_data, created_at
-          )
-          SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?
-          WHERE {}",
-            not_exists_clauses.join(" AND ")
-        );
-        base_binds.extend(not_exists_binds);
-        db.execute(&sql, &base_binds).await?
-    } else {
-        db.execute(
-            r#"INSERT INTO transactions (
-            order_id, reference_code, amount, bank_code, bank_name, account_number,
-            sender_name, transaction_type, transaction_date, description, balance_after,
-            source, webhook_status, exclude_from_report, raw_data, created_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?)"#,
-            &base_binds,
-        )
-        .await?
-    };
-
-    if !not_exists_clauses.is_empty() && tx_insert.changes == 0 {
-        if has_strong_ref {
-            let (sql, binds) = if let Some(ref tail4) = acc_tail4 {
-                (
-                    format!(
-                        "SELECT * FROM transactions WHERE bank_code = ? AND transaction_type = ? AND amount = ? AND UPPER(TRIM(COALESCE(reference_code, ''))) = UPPER(?) AND (LENGTH({CLEAN_ACC_SQL}) < 4 OR SUBSTR({CLEAN_ACC_SQL}, -4) = ?) LIMIT 1"
-                    ),
-                    vec![
-                        DbValue::Text(parsed.bank_code.clone()),
-                        DbValue::Text(tx_type_str.to_string()),
-                        DbValue::Integer(rounded_amount),
-                        DbValue::Text(clean_ref),
-                        DbValue::Text(tail4.clone()),
-                    ],
-                )
-            } else {
-                (
-                    "SELECT * FROM transactions WHERE bank_code = ? AND transaction_type = ? AND amount = ? AND UPPER(TRIM(COALESCE(reference_code, ''))) = UPPER(?) LIMIT 1".to_string(),
-                    vec![
-                        DbValue::Text(parsed.bank_code.clone()),
-                        DbValue::Text(tx_type_str.to_string()),
-                        DbValue::Integer(rounded_amount),
-                        DbValue::Text(clean_ref),
-                    ],
-                )
-            };
-            if let Some(dup_row) = db.query_one(&sql, &binds).await? {
-                let dup_tx = map_transaction_row(&dup_row);
-                mark_inbound_event_duplicate(
-                    db,
-                    event_row_id,
-                    dup_tx.id,
-                    "Trùng mã tham chiếu giao dịch (reference_code)",
-                    &now_iso,
-                )
-                .await?;
+    let mut sql = String::from(
+        "INSERT INTO transactions (
+           order_id, reference_code, amount, bank_code, bank_name, account_number,
+           sender_name, transaction_type, transaction_date, description, balance_after,
+           source, webhook_status, exclude_from_report, raw_data, created_at
+         )
+         SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ? WHERE 1",
+    );
+    for rule in &rules {
+        sql.push_str(&format!(
+            " AND NOT EXISTS (SELECT 1 FROM transactions WHERE {})",
+            rule.predicate
+        ));
+        base_binds.extend(rule.params.iter().cloned());
+    }
+    let tx_insert = db.execute(&sql, &base_binds).await?;
+    if tx_insert.changes == 0 {
+        for rule in &rules {
+            let lookup = format!("SELECT * FROM transactions WHERE {} LIMIT 1", rule.predicate);
+            if let Some(row) = db.query_one(&lookup, &rule.params).await? {
+                let tx = map_transaction_row(&row);
+                let (reason, message) = if rule.reason == "reference_code" {
+                    ("Trùng mã tham chiếu giao dịch (reference_code)", "Giao dịch trùng mã tham chiếu ngân hàng")
+                } else {
+                    ("Trùng giao dịch trong cửa sổ 10 phút", "Giao dịch trùng lặp trong cửa sổ 10 phút")
+                };
+                mark_inbound_event_duplicate(db, event_row_id, tx.id, reason, &now_iso).await?;
                 return Ok(CommitTxResult {
                     outcome: IngestOutcome {
                         status: IngestOutcomeStatus::Duplicate,
-                        message: "Giao dịch trùng mã tham chiếu ngân hàng".to_string(),
+                        message: message.to_string(),
                         duplicate: true,
                         event_id: Some(event_row_id),
-                        transaction: Some(dup_tx),
+                        transaction: Some(tx),
                         parsed: Some(parsed),
                         batch_count: None,
                         processed_count: None,
@@ -1457,46 +1390,9 @@ pub async fn commit_parsed_transaction_with_source(
                 });
             }
         }
-        if let Some(ref oid) = parsed.order_id {
-            if let Some(dup_row) = db
-                .query_one(
-                    "SELECT * FROM transactions WHERE bank_code = ? AND transaction_type = ? AND amount = ? AND order_id = ? AND created_at >= ? LIMIT 1",
-                    &[
-                        DbValue::Text(parsed.bank_code.clone()),
-                        DbValue::Text(tx_type_str.to_string()),
-                        DbValue::Integer(rounded_amount),
-                        DbValue::Text(oid.clone()),
-                        DbValue::Text(window_start_iso),
-                    ],
-                )
-                .await?
-            {
-                let dup_tx = map_transaction_row(&dup_row);
-                mark_inbound_event_duplicate(
-                    db,
-                    event_row_id,
-                    dup_tx.id,
-                    "Trùng giao dịch trong cửa sổ 10 phút",
-                    &now_iso,
-                )
-                .await?;
-                return Ok(CommitTxResult {
-                    outcome: IngestOutcome {
-                        status: IngestOutcomeStatus::Duplicate,
-                        message: "Giao dịch trùng lặp trong cửa sổ 10 phút".to_string(),
-                        duplicate: true,
-                        event_id: Some(event_row_id),
-                        transaction: Some(dup_tx),
-                        parsed: Some(parsed),
-                        batch_count: None,
-                        processed_count: None,
-                        duplicate_count: None,
-                        results: None,
-                    },
-                    pending_dispatch: None,
-                });
-            }
-        }
+        // The conflicting row was concurrently removed. Never associate this
+        // event with a stale last_insert_rowid after a skipped insertion.
+        return Err(DbError("Giao dịch đối chiếu đã thay đổi, vui lòng thử lại.".into()));
     }
 
     db.invalidate_dashboard();
@@ -1533,6 +1429,7 @@ pub async fn commit_parsed_transaction_with_source(
     }
 
     let pending_dispatch = created_tx.clone().map(|tx| PendingTxDispatch {
+        bank_input: None,
         tx,
         settings: settings.clone(),
         matched_link,
@@ -1974,9 +1871,9 @@ pub async fn ingest_raw_mime_email(
         extra: None,
     });
 
-    let committed = commit_parsed_transaction(
+    let committed = commit_parsed_transaction_with_source(
         db,
-        InboundChannel::Email,
+        env_cfg.ingest_origin.unwrap_or("email"),
         &external_event_id,
         &from_addr,
         Some(&to_addr),
@@ -2244,9 +2141,9 @@ pub async fn ingest_json_email(
         extra: None,
     });
 
-    let committed = commit_parsed_transaction(
+    let committed = commit_parsed_transaction_with_source(
         db,
-        InboundChannel::Email,
+        env_cfg.ingest_origin.unwrap_or("email"),
         input.message_id.unwrap_or(""),
         &from_addr,
         Some(&to_addr),
@@ -2275,6 +2172,7 @@ pub async fn ingest_webhook_json(
     now_ms: i64,
     rng: &mut dyn FnMut(&mut [u8]),
 ) -> Result<IngestBatchResult, DbError> {
+    let source = env_cfg.ingest_origin.unwrap_or("webhook");
     let now_iso = epoch_ms_to_iso(now_ms);
     let body = unwrap_nested_notification_json(raw_map);
     ensure_schema(db, &now_iso).await?;
@@ -2351,9 +2249,9 @@ pub async fn ingest_webhook_json(
                     sender.clone()
                 };
                 let preview: String = seg.chars().take(300).collect();
-                let res = commit_parsed_transaction(
+                let res = commit_parsed_transaction_with_source(
                     db,
-                    InboundChannel::Webhook,
+                    source,
                     &item_ev_id,
                     &item_sender,
                     None,
@@ -2479,9 +2377,9 @@ pub async fn ingest_webhook_json(
         }
     }
 
-    let committed = commit_parsed_transaction(
+    let mut committed = commit_parsed_transaction_with_source(
         db,
-        InboundChannel::Webhook,
+        source,
         &env.event_key,
         &env.sender,
         env.recipient.as_deref(),
@@ -2495,6 +2393,11 @@ pub async fn ingest_webhook_json(
     )
     .await?;
 
+    if env_cfg.ingest_origin.is_none() && !is_free_text && !uni_override.as_ref().is_some_and(|u| u.stop) {
+        if let Some(pd) = &mut committed.pending_dispatch {
+            pd.bank_input = Some(raw_map.clone());
+        }
+    }
     let mut outcome = committed.outcome;
     outcome.batch_count = Some(1);
     outcome.processed_count = Some(if outcome.status == IngestOutcomeStatus::Processed {
@@ -2951,6 +2854,7 @@ pub async fn ingest_universal_payload_full(
     .await?;
 
     let channel = sanitize_source_name(Some(&eval_res.envelope.source));
+    let channel = env_cfg.ingest_origin.unwrap_or(&channel);
     let event_key = explicit_event_id
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -2969,7 +2873,7 @@ pub async fn ingest_universal_payload_full(
 
     let committed = commit_parsed_transaction_with_source(
         db,
-        &channel,
+        channel,
         &event_key,
         &eval_res.stages.preprocessing.sender,
         None,
@@ -3038,7 +2942,7 @@ pub async fn dispatch_pending_inline(
 ) -> Result<(), DbError> {
     let mut last_tx_id: Option<i64> = None;
     for pd in &batch.pending_dispatches {
-        let _ = dispatch_webhooks_for_transaction(
+        let _ = dispatch_with_input(
             db,
             transport,
             telegram,
@@ -3046,6 +2950,7 @@ pub async fn dispatch_pending_inline(
             &pd.settings,
             pd.allow_local,
             now_ms_fn,
+            pd.bank_input.as_ref(),
         )
         .await?;
         last_tx_id = Some(pd.tx.id);

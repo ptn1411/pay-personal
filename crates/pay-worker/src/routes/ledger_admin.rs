@@ -1496,7 +1496,8 @@ pub async fn post_sandbox_simulate(
         .to_ascii_lowercase();
     let raw_str = String::from_utf8_lossy(&bytes);
     let trimmed = raw_str.trim_start();
-    let env_cfg = state.env.runtime_env_config();
+    let mut env_cfg = state.env.runtime_env_config();
+    env_cfg.ingest_origin = Some("simulation");
     let now = now_ms();
     let iso = epoch_ms_to_iso(now);
     let settings = match get_settings(&ctx.db, &env_cfg, &iso, &mut fill_random_bytes).await {

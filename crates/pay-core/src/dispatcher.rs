@@ -16,6 +16,7 @@ use async_trait::async_trait;
 use chrono::{DateTime, FixedOffset};
 use regex_lite::Regex;
 use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
 use std::collections::{BTreeMap, HashSet};
 use std::sync::OnceLock;
 
@@ -152,11 +153,44 @@ fn escape_json_inner(val: &str) -> String {
     }
 }
 
+// The general parser accepts loose dialects and has fallbacks for time,
+// account aliases and references that cannot serve as bank evidence.
+fn bank_fields_match(tx: &TransactionRecord, input: &Map<String, Value>) -> bool {
+    let raw = |key: &str| input.get(key).and_then(Value::as_str);
+    let Some(booked) = raw("transaction_date").and_then(|s| DateTime::parse_from_rfc3339(s).ok()) else {
+        return false;
+    };
+    input.keys().all(|k| matches!(k.as_str(),
+        "event_id" | "source" | "bank_code" | "account_number" | "reference_code" |
+        "transaction_type" | "transaction_date" | "amount" | "order_id" | "description" | "currency"))
+        && (!input.contains_key("source") || raw("source") == Some("webhook"))
+        && tx.source == "webhook" && tx.transaction_type == TransactionDirection::Credit
+        && raw("transaction_type") == Some("credit")
+        && (!input.contains_key("currency") || raw("currency") == Some("VND"))
+        && input.get("amount").and_then(Value::as_i64) == Some(tx.amount) && tx.amount > 0
+        && raw("bank_code") == Some(tx.bank_code.as_str())
+        && raw("account_number") == tx.account_number.as_deref()
+        && raw("account_number").is_some_and(|n| (6..=19).contains(&n.len()) && n.bytes().all(|b| b.is_ascii_digit()))
+        && raw("description").is_some() && raw("description") == tx.description.as_deref()
+        && (!input.contains_key("order_id") || (raw("order_id").is_some() && raw("order_id") == tx.order_id.as_deref()))
+        && epoch_ms_to_iso(booked.timestamp_millis()) == tx.transaction_date
+}
+
 pub fn build_webhook_payload(
     rule: &WebhookRule,
     tx: &TransactionRecord,
     matched_code: Option<&str>,
     fallback_ms: i64,
+) -> String {
+    build_with_input(rule, tx, matched_code, fallback_ms, None)
+}
+
+fn build_with_input(
+    rule: &WebhookRule,
+    tx: &TransactionRecord,
+    matched_code: Option<&str>,
+    fallback_ms: i64,
+    bank_input: Option<&Map<String, Value>>,
 ) -> String {
     if rule.payload_format == WebhookPayloadFormat::Sepay {
         return serde_json::to_string(&build_sepay_payload(tx, matched_code, fallback_ms))
@@ -186,6 +220,8 @@ pub fn build_webhook_payload(
                     .reference_code
                     .clone()
                     .unwrap_or_else(|| format!("FT{}", tx.id));
+                let evidence = bank_input.filter(|body| bank_fields_match(tx, body));
+                let raw = |key: &str| evidence.and_then(|b| b.get(key)).and_then(Value::as_str);
                 let replaced = tpl_re.replace_all(tpl, |caps: &regex_lite::Captures| {
                     match &caps[1] {
                         "id" => tx.id.to_string(),
@@ -206,6 +242,13 @@ pub fn build_webhook_payload(
                             escape_json_inner(tx.description.as_deref().unwrap_or(""))
                         }
                         "reference_code" => escape_json_inner(&ref_code),
+                        "source" if evidence.is_some() => "webhook".into(),
+                        "source" if tx.source == "simulation" => "simulation".into(),
+                        "source" => "unverified".into(),
+                        "bank_reference" => escape_json_inner(raw("reference_code")
+                            .filter(|r| Some(*r) == tx.reference_code.as_deref()).unwrap_or("")),
+                        "bank_timestamp" => escape_json_inner(raw("transaction_date").unwrap_or("")),
+                        "bank_order_id" => escape_json_inner(raw("order_id").unwrap_or("")),
                         _ => String::new(),
                     }
                 });
@@ -685,6 +728,20 @@ pub async fn dispatch_webhooks_for_transaction(
     allow_local: bool,
     now_ms_fn: &dyn Fn() -> i64,
 ) -> Result<Vec<i64>, DbError> {
+    dispatch_with_input(db, transport, telegram, tx, settings, allow_local, now_ms_fn, None).await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn dispatch_with_input(
+    db: &dyn DbExecutor,
+    transport: &dyn WebhookHttpTransport,
+    telegram: &dyn TelegramTransport,
+    tx: &TransactionRecord,
+    settings: &AppSettings,
+    allow_local: bool,
+    now_ms_fn: &dyn Fn() -> i64,
+    bank_input: Option<&Map<String, Value>>,
+) -> Result<Vec<i64>, DbError> {
     if settings.telegram_enabled
         && !settings.telegram_bot_token.trim().is_empty()
         && !settings.telegram_chat_id.trim().is_empty()
@@ -703,7 +760,25 @@ pub async fn dispatch_webhooks_for_transaction(
         if !matches {
             continue;
         }
-        let payload_json = build_webhook_payload(rule, tx, matched_code.as_deref(), now_ms);
+        // The general rule supports partial accounts and aliases; never send another
+        // account's details to the shop. Do not freshly sign an edited transaction.
+        if rule.payload_format == WebhookPayloadFormat::Custom
+            && rule.custom_template.as_deref().is_some_and(|t| t.contains("\"ppwc_version\""))
+        {
+            let Some(input) = bank_input else { continue };
+            if tx.source != "webhook" || tx.transaction_type != TransactionDirection::Credit
+                || rule.auth_type != WebhookAuthType::Hmac
+                || rule.secret_key.as_deref().unwrap_or("").trim().len() < 32
+                || rule.http_method != "POST" || !rule.url.starts_with("https://")
+                || rule.filter_banks.len() != 1 || rule.filter_banks[0] != tx.bank_code
+                || rule.filter_account.is_none() || rule.filter_account != tx.account_number
+                || input.get("account_number").and_then(Value::as_str) != tx.account_number.as_deref()
+                || input.get("bank_code").and_then(Value::as_str) != Some(tx.bank_code.as_str())
+            {
+                continue;
+            }
+        }
+        let payload_json = build_with_input(rule, tx, matched_code.as_deref(), now_ms, bank_input);
         let id = create_delivery_lease(
             db,
             tx.id,
@@ -892,7 +967,7 @@ pub async fn send_test_webhook(
             )
         })),
         balance_after: Some(12_500_000),
-        source: "webhook".to_string(),
+        source: "simulation".to_string(),
         webhook_status: "pending".to_string(),
         raw_data: None,
         created_at: now_iso,

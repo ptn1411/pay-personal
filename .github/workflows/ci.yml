@@ -5,6 +5,12 @@ on:
     branches: [main, feat/rust-worker]
   pull_request:
     branches: [main, feat/rust-worker]
+  workflow_dispatch:
+    inputs:
+      ts_sha:
+        description: Full TypeScript commit SHA for paired ledger verification
+        required: true
+        type: string
 
 permissions:
   contents: read
@@ -44,8 +50,8 @@ jobs:
       - name: Lint Rust
         run: pnpm run lint:rust
 
-      - name: Run Rust unit tests
-        run: pnpm run test:rust
+      - name: Run native Rust tests including fresh and upgraded SQL databases
+        run: pnpm run test:rust --locked
 
       - name: Typecheck
         run: pnpm run typecheck
@@ -55,6 +61,33 @@ jobs:
 
       - name: Build production bundle
         run: pnpm run build
+
+      - name: Exercise the built Worker (embedded TS vs Rust WASM)
+        run: pnpm run test:ledger --embedded
+
+      - name: Resolve immutable TypeScript baseline or paired commit
+        id: reference
+        env:
+          TS_PARITY_SHA: ${{ inputs.ts_sha }}
+        run: |
+          if [ "$GITHUB_EVENT_NAME" != workflow_dispatch ]; then unset TS_PARITY_SHA; fi
+          node scripts/ledger-reference.mjs >> "$GITHUB_OUTPUT"
+
+      - name: Checkout separate TypeScript reference
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.reference.outputs.sha }}
+          path: .ci/typescript
+          persist-credentials: false
+
+      - name: Install locked TypeScript reference dependencies
+        working-directory: .ci/typescript
+        run: pnpm install --frozen-lockfile --ignore-scripts
+
+      - name: Check independent ledger compatibility on isolated D1 databases
+        env:
+          TS_PARITY_SHA: ${{ steps.reference.outputs.sha }}
+        run: pnpm run test:ledger .ci/typescript
 
       - name: Audit production dependencies
         run: pnpm audit --prod

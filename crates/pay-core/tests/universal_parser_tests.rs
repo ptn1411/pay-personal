@@ -574,7 +574,11 @@ fn ios_shortcut_zero_width_redos_wildcard_pipeline_and_cross_account_dedupe() {
         .unwrap();
         assert_eq!(r2.outcome.status, IngestOutcomeStatus::Processed);
 
-        // Commit SAME tail-4 account ****2233 same ref FT9999001 via email -> Duplicate!
+        // A masked receipt is equivalent only via one configured receiving account.
+        pay_core::db::add_bank_account(
+            &db, "TPB", "00112233", "DEMO", None, true,
+            &pay_core::db::epoch_ms_to_iso(now_ms),
+        ).await.unwrap();
         let p3 = "TPBank: +150,000 VND TK ****2233 ND: DH9100 So GD: FT9999001";
         let r3 = ingest_universal_payload(
             &db,

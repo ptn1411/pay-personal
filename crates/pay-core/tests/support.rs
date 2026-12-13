@@ -6,45 +6,28 @@ use rusqlite::types::{Value as SqliteValue, ValueRef};
 use rusqlite::{params_from_iter, Connection};
 use serde_json::{Number, Value};
 use std::cell::RefCell;
+use std::fs;
+use std::path::{Path, PathBuf};
 
-pub const MIGRATIONS: &[(&str, &str)] = &[
-    (
-        "0001_init.sql",
-        include_str!("../../../migrations/0001_init.sql"),
-    ),
-    (
-        "0002_security_hardening.sql",
-        include_str!("../../../migrations/0002_security_hardening.sql"),
-    ),
-    (
-        "0003_sepay_features.sql",
-        include_str!("../../../migrations/0003_sepay_features.sql"),
-    ),
-    (
-        "0004_order_items_and_qr_studio.sql",
-        include_str!("../../../migrations/0004_order_items_and_qr_studio.sql"),
-    ),
-    (
-        "0005_mcp_oauth.sql",
-        include_str!("../../../migrations/0005_mcp_oauth.sql"),
-    ),
-    (
-        "0006_otter_auth_upgrade.sql",
-        include_str!("../../../migrations/0006_otter_auth_upgrade.sql"),
-    ),
-    (
-        "0007_perf_fts_and_indexes.sql",
-        include_str!("../../../migrations/0007_perf_fts_and_indexes.sql"),
-    ),
-    (
-        "0008_web_push_subscriptions.sql",
-        include_str!("../../../migrations/0008_web_push_subscriptions.sql"),
-    ),
-    (
-        "0009_open_api_keys.sql",
-        include_str!("../../../migrations/0009_open_api_keys.sql"),
-    ),
-];
+// Read the same ordered SQL files that Wrangler applies, not a hand-maintained subset.
+pub fn migrations() -> Vec<PathBuf> {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../migrations");
+    let mut files = fs::read_dir(dir)
+        .expect("read D1 migrations")
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "sql"))
+        .collect::<Vec<_>>();
+    files.sort();
+    assert!(files.len() >= 14, "D1 migration history is incomplete");
+    for (i, path) in files.iter().enumerate() {
+        let name = path.file_name().unwrap().to_str().unwrap();
+        assert!(
+            name.starts_with(&format!("{:04}_", i + 1)),
+            "Missing, out of order or duplicate migration: {name}"
+        );
+    }
+    files
+}
 
 pub struct SqliteTestDb {
     pub conn: RefCell<Connection>,
@@ -60,15 +43,18 @@ impl SqliteTestDb {
         }
     }
 
+    pub fn migrate(&self, files: &[PathBuf]) {
+        let conn = self.conn.borrow();
+        for path in files {
+            let sql = fs::read_to_string(path).expect("read D1 migration");
+            conn.execute_batch(&sql)
+                .unwrap_or_else(|e| panic!("Migration {} failed: {e}", path.display()));
+        }
+    }
+
     pub fn new_migrated() -> Self {
         let db = Self::new_empty();
-        {
-            let conn = db.conn.borrow();
-            for (name, sql) in MIGRATIONS {
-                conn.execute_batch(sql)
-                    .unwrap_or_else(|e| panic!("Migration {name} failed: {e}"));
-            }
-        }
+        db.migrate(&migrations());
         db
     }
 }

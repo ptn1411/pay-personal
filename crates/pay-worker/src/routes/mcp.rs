@@ -252,7 +252,8 @@ impl McpServices for WorkerMcpServices {
 
     async fn ingest_manual_tx(&self, payload: &Value, raw_body: &str) -> Result<Value, String> {
         let map = payload.as_object().cloned().unwrap_or_default();
-        let env_cfg = self.env.runtime_env_config();
+        let mut env_cfg = self.env.runtime_env_config();
+        env_cfg.ingest_origin = Some("manual");
         let ai_hook = WorkerAiRefineHook::new(self.env.clone());
         let res = ingest_webhook_json(
             &self.db,

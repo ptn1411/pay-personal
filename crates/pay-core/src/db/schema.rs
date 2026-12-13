@@ -358,10 +358,19 @@ pub async fn ensure_schema(db: &dyn DbExecutor, now_iso: &str) -> Result<bool, D
         .await?;
     }
 
-    let bootstrap_stmts: Vec<DbStatement> = BOOTSTRAP_STATEMENTS
+    let mut bootstrap_stmts: Vec<DbStatement> = BOOTSTRAP_STATEMENTS
         .iter()
         .map(|sql| DbStatement::new(*sql, Vec::new()))
         .collect();
+    // 0015 separates statements by blank lines (not semicolons inside triggers).
+    let allocations = include_str!("../../../../migrations/0015_payment_allocations.sql")
+        .replace("\r\n", "\n");
+    bootstrap_stmts.extend(allocations.split("\n\n").map(str::trim)
+        .filter(|sql| !sql.is_empty()).map(|sql| DbStatement::new(sql, Vec::new())));
+    let devices = include_str!("../../../../migrations/0016_iphone_devices.sql")
+        .replace("\r\n", "\n");
+    bootstrap_stmts.extend(devices.split("\n\n").map(str::trim)
+        .filter(|sql| !sql.is_empty()).map(|sql| DbStatement::new(sql, Vec::new())));
     db.batch(&bootstrap_stmts).await?;
 
     let columns = db.query_all("PRAGMA table_info(transactions)", &[]).await?;
