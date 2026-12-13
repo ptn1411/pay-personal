@@ -174,7 +174,7 @@ pub async fn post_ingest_webhook(
         return error_json(StatusCode::BAD_REQUEST, "Payload webhook không hợp lệ");
     };
 
-    let env_cfg = state.env.runtime_env_config();
+    let env_cfg = state.env.bank_ingress_config();
     let ai_hook = WorkerAiRefineHook::new(state.env.clone());
     match ingest_webhook_json(
         &db,
@@ -241,7 +241,7 @@ pub async fn post_ingest_email(
         || ct.contains("text/plain")
         || (!ct.contains("application/json") && !trimmed.starts_with('{'));
 
-    let env_cfg = state.env.runtime_env_config();
+    let env_cfg = state.env.bank_ingress_config();
     let now = now_ms();
     let ai_hook = WorkerAiRefineHook::new(state.env.clone());
     let result = if treat_as_mime {

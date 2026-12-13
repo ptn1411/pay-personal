@@ -70,7 +70,7 @@ export function StatusBadge({
         </span>
       );
     case 'skipped':
-      return <span className="badge badge-neutral">Bỏ qua</span>;
+      return <span className="badge badge-neutral">Đã bỏ qua</span>;
     case 'paid':
       return <span className="badge badge-success">Đã thanh toán</span>;
     case 'underpaid':
@@ -111,7 +111,7 @@ export function BankBadge({ code, name }: { code: string; name?: string }) {
           }}
         />
       )}
-      <span>{bank?.shortName || name || code || 'Ngân hàng'}</span>
+      <span>{bank?.shortName || `${name || code || 'Ngân hàng chưa xác định'} · Cần kiểm tra`}</span>
     </span>
   );
 }
@@ -125,13 +125,7 @@ export function formatShortDateTime(iso: string): { date: string; time: string }
   };
 }
 
-function compactVndLabel(val: number): string {
-  if (val <= 0) return '0 ₫';
-  if (val >= 1_000_000_000) return `${(val / 1_000_000_000).toFixed(1).replace(/\.0$/, '')} tỷ`;
-  if (val >= 1_000_000) return `${(val / 1_000_000).toFixed(1).replace(/\.0$/, '')} tr`;
-  if (val >= 1_000) return `${Math.round(val / 1_000)}k`;
-  return `${val} ₫`;
-}
+const chartNumber = new Intl.NumberFormat('vi-VN', { notation: 'compact', maximumFractionDigits: 1 });
 
 export function isTrustedGoogleConfirmUrl(raw?: string): boolean {
   if (!raw) return false;
@@ -244,10 +238,13 @@ export function DashboardView({
     let weekDebit = 0;
     let weekCount = 0;
     let maxVal = 0;
+    let smallest = Infinity;
     for (const d of series) {
       weekCredit += d.credit;
       weekDebit += d.debit;
       weekCount += d.count;
+      if (d.credit > 0) smallest = Math.min(smallest, d.credit);
+      if (d.debit > 0) smallest = Math.min(smallest, d.debit);
       maxVal = Math.max(maxVal, d.credit, d.debit);
     }
     return {
@@ -255,9 +252,18 @@ export function DashboardView({
       weekDebit,
       weekNet: weekCredit - weekDebit,
       weekCount,
-      maxVal: Math.max(maxVal, 100_000),
+      maxVal: maxVal || 100_000,
+      compressed: maxVal > smallest * 20,
     };
   }, [series]);
+
+  // The same scale positions the bars and axis labels, including zero.
+  const chartHeight = (value: number) => 128 * (chartStats.compressed
+    ? Math.log1p(value / 1000) / Math.log1p(chartStats.maxVal / 1000)
+    : value / chartStats.maxVal);
+  const axisValues = [0, 0.25, 0.5, 0.75, 1].map((fraction) => chartStats.compressed
+    ? 1000 * Math.expm1(fraction * Math.log1p(chartStats.maxVal / 1000))
+    : fraction * chartStats.maxVal);
 
   const activeDayItem = useMemo(() => {
     if (!series.length) return null;
@@ -276,6 +282,14 @@ export function DashboardView({
   const step3Done = activeHooks > 0 || Boolean(settings?.telegram_enabled && settings?.telegram_bot_token);
   const completedSteps = [step1Done, step2Done, step3Done].filter(Boolean).length;
   const isGuideVisible = !loading && (accounts.length === 0 ? !hideGuide : showGuideWhenConfigured);
+
+  if (!data) {
+    return <section className="panel panel-body">
+      <h1>Tổng quan dòng tiền</h1>
+      {loading ? <div className="skeleton load-placeholder" role="status" aria-label="Đang tải tổng quan" />
+        : <button type="button" className="btn" onClick={() => void load()}>Tải lại tổng quan</button>}
+    </section>;
+  }
 
   const panels = {
     guide: () => (<>
@@ -379,14 +393,10 @@ export function DashboardView({
         <div className="metric-cell">
           <div className="metric-label">Tiền vào hôm nay</div>
           <div className="metric-value amount-credit">
-            {loading && !data ? (
-              <div className="skeleton" style={{ height: 28, width: 136 }} />
-            ) : (
-              `+${formatVND(data?.today_credit || 0)}`
-            )}
+            {`+${formatVND(data?.today_credit || 0)}`}
           </div>
           <div className="metric-foot">
-            <span className="mono">{data?.today_count ?? 0}</span> giao dịch trong hôm nay
+            {data.today_count} giao dịch trong hôm nay
           </div>
         </div>
 
@@ -396,11 +406,7 @@ export function DashboardView({
             className="metric-value"
             style={{ color: (data?.today_debit || 0) > 0 ? 'var(--danger)' : 'var(--ink-primary)' }}
           >
-            {loading && !data ? (
-              <div className="skeleton" style={{ height: 28, width: 120 }} />
-            ) : (
-              `-${formatVND(data?.today_debit || 0)}`
-            )}
+            {`-${formatVND(data?.today_debit || 0)}`}
           </div>
           <div className="metric-foot">Tổng các khoản chuyển đi / thanh toán</div>
         </div>
@@ -411,23 +417,17 @@ export function DashboardView({
             className="metric-value tabular"
             style={{ color: todayNet >= 0 ? 'var(--emerald-ink)' : 'var(--danger)' }}
           >
-            {loading && !data ? (
-              <div className="skeleton" style={{ height: 28, width: 120 }} />
-            ) : (
-              `${todayNet >= 0 ? '+' : ''}${formatVND(todayNet)}`
-            )}
+            {`${todayNet >= 0 ? '+' : ''}${formatVND(todayNet)}`}
           </div>
           <div className="metric-foot">
-            Tổng sổ tích luỹ: <strong className="mono">{(data?.total_count ?? 0).toLocaleString('vi-VN')}</strong> GD
+            Đã ghi sổ {data.total_count.toLocaleString('vi-VN')} giao dịch từ trước đến nay
           </div>
         </div>
 
         <div className="metric-cell">
           <div className="metric-label">Báo đơn tự động</div>
           <div className="metric-value tabular">
-            {loading && !data ? (
-              <div className="skeleton" style={{ height: 28, width: 84 }} />
-            ) : activeHooks > 0 ? (
+            {activeHooks > 0 ? (
               `${data?.webhook_success_rate ?? 100}%`
             ) : (
               'Chưa bật'
@@ -474,7 +474,7 @@ export function DashboardView({
                 <div style={{ marginTop: 10 }}>
                   <div style={{ fontSize: '11.5px', color: 'var(--ink-muted)' }}>Số dư gần nhất</div>
                   <div className="mono" style={{ fontSize: '18px', fontWeight: 800, marginTop: 2 }}>
-                    {acc.latest_balance !== null ? formatVND(acc.latest_balance) : 'Chưa có dữ liệu'}
+                    {acc.latest_balance !== null ? formatVND(acc.latest_balance) : 'Chưa nhận được số dư'}
                   </div>
                 </div>
                 <div
@@ -517,7 +517,7 @@ export function DashboardView({
                   ({activeDayItem.count} giao dịch)
                 </>
               ) : (
-                'Chạm vào từng ngày để xem tổng thu và tổng chi'
+                'Chọn từng ngày để xem tổng thu và tổng chi'
               )}
             </p>
           </div>
@@ -539,124 +539,110 @@ export function DashboardView({
         </div>
 
         <div className="panel-body">
-          {loading && !data ? (
-            <div className="skeleton" style={{ height: 196, width: '100%' }} />
-          ) : (
-            <>
-              <div className="cashflow-svg-wrap">
-                <svg
-                  className="cashflow-svg"
-                  viewBox="0 0 700 184"
-                  role="img"
-                  aria-label="Biểu đồ thu chi trong 7 ngày gần nhất"
-                >
-                  <line x1="64" y1="20" x2="684" y2="20" stroke="var(--border-subtle)" strokeDasharray="3 3" />
-                  <line x1="64" y1="84" x2="684" y2="84" stroke="var(--border-subtle)" strokeDasharray="3 3" />
-                  <line x1="64" y1="148" x2="684" y2="148" stroke="var(--border-strong)" />
+          <p className="panel-sub">{chartStats.compressed ? 'Đơn vị đồng · Thang logarit để dễ so sánh các khoản nhỏ.' : 'Đơn vị đồng'}</p>
+          <div className="cashflow-svg-wrap">
+            <svg
+              className="cashflow-svg"
+              viewBox="0 0 700 184"
+              role="img"
+              aria-label="Biểu đồ thu chi trong 7 ngày gần nhất"
+            >
+              {axisValues.map((value, index) => {
+                const y = 148 - chartHeight(value);
+                return (
+                  <g key={index}>
+                    <line x1="64" y1={y} x2="684" y2={y} stroke="var(--border-subtle)" strokeDasharray={index ? '3 3' : undefined} />
+                    <text x="56" y={y + 4} textAnchor="end" fill="var(--ink-muted)" fontSize="12">
+                      {chartNumber.format(Math.round(value))}
+                    </text>
+                  </g>
+                );
+              })}
 
-                  <text x="56" y="24" textAnchor="end" fill="var(--ink-muted)" fontSize="12" fontFamily="JetBrains Mono, monospace">
-                    {compactVndLabel(chartStats.maxVal)}
-                  </text>
-                  <text x="56" y="88" textAnchor="end" fill="var(--ink-muted)" fontSize="12" fontFamily="JetBrains Mono, monospace">
-                    {compactVndLabel(Math.round(chartStats.maxVal / 2))}
-                  </text>
-                  <text x="56" y="152" textAnchor="end" fill="var(--ink-muted)" fontSize="12" fontFamily="JetBrains Mono, monospace">
-                    0 ₫
-                  </text>
+              {series.map((day, idx) => {
+                const colWidth = 620 / Math.max(series.length, 7);
+                const centerX = 64 + colWidth * idx + colWidth / 2;
+                const creditH = chartHeight(day.credit);
+                const debitH = chartHeight(day.debit);
+                const isSelected = activeDayItem?.date === day.date;
+                const shortDate = `${day.date.slice(8, 10)}/${day.date.slice(5, 7)}`;
 
-                  {series.map((day, idx) => {
-                    const colWidth = 620 / Math.max(series.length, 7);
-                    const centerX = 64 + colWidth * idx + colWidth / 2;
-                    const maxBarHeight = 124;
-                    const creditH =
-                      day.credit > 0
-                        ? Math.max(5, Math.round((day.credit / chartStats.maxVal) * maxBarHeight))
-                        : 3;
-                    const debitH =
-                      day.debit > 0
-                        ? Math.max(5, Math.round((day.debit / chartStats.maxVal) * maxBarHeight))
-                        : 3;
-                    const isSelected = activeDayItem?.date === day.date;
-                    const shortDate = `${day.date.slice(8, 10)}/${day.date.slice(5, 7)}`;
+                return (
+                  <g
+                    key={day.date}
+                    style={{ cursor: 'pointer' }}
+                    onClick={() => setSelectedDay(day.date)}
+                  >
+                    <title>
+                      {`${day.date}: Thu +${formatVND(day.credit)} | Chi -${formatVND(day.debit)} (${day.count} GD)`}
+                    </title>
 
-                    return (
-                      <g
-                        key={day.date}
-                        style={{ cursor: 'pointer' }}
-                        onClick={() => setSelectedDay(day.date)}
-                      >
-                        <title>
-                          {`${day.date}: Thu +${formatVND(day.credit)} | Chi -${formatVND(day.debit)} (${day.count} GD)`}
-                        </title>
+                    {isSelected && (
+                      <rect
+                        x={centerX - 30}
+                        y={12}
+                        width={60}
+                        height={162}
+                        rx={6}
+                        fill="var(--brand-soft)"
+                        stroke="var(--brand-border)"
+                      />
+                    )}
 
-                        {isSelected && (
-                          <rect
-                            x={centerX - 30}
-                            y={12}
-                            width={60}
-                            height={162}
-                            rx={6}
-                            fill="var(--brand-soft)"
-                            stroke="var(--brand-border)"
-                          />
-                        )}
+                    <rect
+                      x={centerX - 17}
+                      y={148 - creditH}
+                      width={15}
+                      height={creditH}
+                      rx={3}
+                      fill={day.credit > 0 ? 'var(--emerald)' : 'var(--border-strong)'}
+                      opacity={day.credit > 0 ? 1 : 0.45}
+                    />
 
-                        <rect
-                          x={centerX - 17}
-                          y={148 - creditH}
-                          width={15}
-                          height={creditH}
-                          rx={3}
-                          fill={day.credit > 0 ? 'var(--emerald)' : 'var(--border-strong)'}
-                          opacity={day.credit > 0 ? 1 : 0.45}
-                        />
+                    <rect
+                      x={centerX + 2}
+                      y={148 - debitH}
+                      width={15}
+                      height={debitH}
+                      rx={3}
+                      fill={day.debit > 0 ? 'var(--danger)' : 'var(--border-strong)'}
+                      opacity={day.debit > 0 ? 0.9 : 0.35}
+                    />
 
-                        <rect
-                          x={centerX + 2}
-                          y={148 - debitH}
-                          width={15}
-                          height={debitH}
-                          rx={3}
-                          fill={day.debit > 0 ? 'var(--danger)' : 'var(--border-strong)'}
-                          opacity={day.debit > 0 ? 0.9 : 0.35}
-                        />
-
-                        <text
-                          x={centerX}
-                          y="168"
-                          textAnchor="middle"
-                          fill={isSelected ? 'var(--brand-ink)' : 'var(--ink-secondary)'}
-                          fontWeight={isSelected ? '700' : '500'}
-                          fontSize="12"
-                          fontFamily="JetBrains Mono, monospace"
-                        >
-                          {shortDate}
-                        </text>
-                      </g>
-                    );
-                  })}
-                </svg>
-              </div>
-
-              <div className="cashflow-day-strip" role="list" aria-label="Số lượng giao dịch theo từng ngày">
-                {series.map((day) => {
-                  const isSelected = activeDayItem?.date === day.date;
-                  const shortDate = `${day.date.slice(8, 10)}/${day.date.slice(5, 7)}`;
-                  return (
-                    <button
-                      key={day.date}
-                      type="button"
-                      className={`cashflow-day-pill${isSelected ? ' is-selected' : ''}`}
-                      onClick={() => setSelectedDay(day.date)}
+                    <text
+                      x={centerX}
+                      y="168"
+                      textAnchor="middle"
+                      fill={isSelected ? 'var(--brand-ink)' : 'var(--ink-secondary)'}
+                      fontWeight={isSelected ? '700' : '500'}
+                      fontSize="12"
+                      fontFamily="JetBrains Mono, monospace"
                     >
-                      <div className="cashflow-day-date">{shortDate}</div>
-                      <div className="cashflow-day-count">{day.count} GD</div>
-                    </button>
-                  );
-                })}
-              </div>
-            </>
-          )}
+                      {shortDate}
+                    </text>
+                  </g>
+                );
+              })}
+            </svg>
+          </div>
+
+          <div className="cashflow-day-strip" role="list" aria-label="Số lượng giao dịch theo từng ngày">
+            {series.map((day) => {
+              const isSelected = activeDayItem?.date === day.date;
+              const shortDate = `${day.date.slice(8, 10)}/${day.date.slice(5, 7)}`;
+              return (
+                <button
+                  key={day.date}
+                  type="button"
+                  className={`cashflow-day-pill${isSelected ? ' is-selected' : ''}`}
+                  onClick={() => setSelectedDay(day.date)}
+                >
+                  <div className="cashflow-day-date">{shortDate}</div>
+                  <div className="cashflow-day-count">{day.count} GD</div>
+                </button>
+              );
+            })}
+          </div>
         </div>
       </section>
     </>),
@@ -666,7 +652,7 @@ export function DashboardView({
         <div className="panel-header">
           <div>
             <h2>Giao dịch gần đây</h2>
-            <p className="panel-sub">Chạm vào một giao dịch bất kỳ để xem đầy đủ chi tiết số dư và mã tham chiếu.</p>
+            <p className="panel-sub">Chọn một giao dịch bất kỳ để xem đầy đủ chi tiết số dư và mã tham chiếu.</p>
           </div>
           <button type="button" className="btn btn-sm" onClick={() => onNavigate('transactions')}>
             <span>Xem tất cả</span>
@@ -674,13 +660,7 @@ export function DashboardView({
           </button>
         </div>
 
-        {loading && !data ? (
-          <div style={{ padding: 18, display: 'flex', flexDirection: 'column', gap: 10 }}>
-            <div className="skeleton" style={{ height: 42 }} />
-            <div className="skeleton" style={{ height: 42 }} />
-            <div className="skeleton" style={{ height: 42 }} />
-          </div>
-        ) : !data?.recent_transactions.length ? (
+        {!data?.recent_transactions.length ? (
           <div className="empty-state">
             <div className="empty-state-icon" aria-hidden="true">
               <FileSpreadsheet size={20} />

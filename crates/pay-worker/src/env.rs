@@ -58,10 +58,21 @@ impl AppEnv {
             .is_some_and(|v| v == "true")
     }
 
+    pub fn named_staff_enabled(&self) -> bool {
+        self.str_opt("STAFF_ACCOUNTS_ENABLED").as_deref() == Some("true")
+    }
+
+    pub fn bank_ingress_config(&self) -> RuntimeEnvConfig {
+        let mut config = self.runtime_env_config();
+        config.staff_ingress = self.named_staff_enabled();
+        config
+    }
+
     pub fn runtime_env_config(&self) -> RuntimeEnvConfig {
         self.cfg_cache
             .get_or_init(|| RuntimeEnvConfig {
                 ingest_origin: None,
+                staff_ingress: false,
                 admin_password: self.str_opt("ADMIN_PASSWORD").unwrap_or_default(),
                 session_secret: self.str_opt("SESSION_SECRET").unwrap_or_default(),
                 ingest_secret: self.str_opt("INGEST_SECRET").unwrap_or_default(),

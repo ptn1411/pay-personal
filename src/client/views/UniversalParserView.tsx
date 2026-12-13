@@ -23,6 +23,7 @@ import {
   Upload,
   Wand2,
   X,
+  Bug,
 } from 'lucide-react';
 import type {
   AiTestMode,
@@ -53,6 +54,7 @@ import {
 import { formatVND } from '../../shared/vietqr';
 import { api } from '../api';
 import { CopyButton, CopyChip, useToast } from '../components/Toast';
+import { openBugReport } from '../error-tracker';
 
 type ParserSubTab = 'rules' | 'ai' | 'test' | 'logs';
 
@@ -1075,9 +1077,9 @@ export const UniversalParserView: React.FC<UniversalParserViewProps> = ({
       {/* Page Header & 4-Mode Navigation */}
       <header className="page-header">
         <div>
-          <h1>Universal Notification Parser</h1>
+          <h1>Quy tắc tách tin ngân hàng</h1>
           <p>
-            Cấu hình quy tắc tách tin nhắn ngân hàng từ Android, SMS, Telegram, Email hoặc Webhook bằng Template, Rule Builder, Regex hoặc nhờ AI sinh cấu hình.
+            Chọn mẫu có sẵn hoặc tạo quy tắc để nhận biết số tiền, tài khoản và mã đơn trong thông báo ngân hàng.
           </p>
         </div>
         <div className="segmented up-tab-nav" role="tablist" aria-label="Chế độ Universal Parser">
@@ -1133,7 +1135,7 @@ export const UniversalParserView: React.FC<UniversalParserViewProps> = ({
             </span>
             <span className="badge badge-info">
               <ShieldCheck size={12} aria-hidden="true" />
-              ReDoS ≤ 25ms
+              Giới hạn xử lý 25 ms
             </span>
           </div>
           <div className="up-action-cluster">
@@ -1176,7 +1178,7 @@ export const UniversalParserView: React.FC<UniversalParserViewProps> = ({
                 ? 'Tự thử ACB, VCB, TCB, MB... khi quy tắc riêng không khớp'
                 : 'Chỉ chạy danh sách quy tắc tùy chỉnh của bạn'}
             </span>
-            <span className="badge badge-neutral">Owner: {ownerId}</span>
+            <span className="badge badge-neutral">Bộ quy tắc: {ownerId === 'default' ? 'Mặc định' : ownerId}</span>
           </div>
           {aiStatus && (
             <div
@@ -1192,7 +1194,7 @@ export const UniversalParserView: React.FC<UniversalParserViewProps> = ({
                 <Bot size={13} aria-hidden="true" />
                 <span>Cloudflare Workers AI</span>
                 <span className={`badge ${aiStatus.ai_runtime_available ? 'badge-success' : 'badge-warning'}`}>
-                  {aiStatus.ai_runtime_available ? 'AI Ready' : 'Chưa gắn binding'}
+                  {aiStatus.ai_runtime_available ? 'AI sẵn sàng' : 'Chưa kết nối AI'}
                 </span>
               </span>
               <RuleSwitch
@@ -1913,6 +1915,7 @@ export const UniversalParserView: React.FC<UniversalParserViewProps> = ({
 
             {loading ? (
               <div className="panel-body up-stack-sm">
+                <span role="status">Đang tải quy tắc…</span>
                 <div className="skeleton" style={{ height: 42 }} />
                 <div className="skeleton" style={{ height: 42 }} />
               </div>
@@ -3077,6 +3080,27 @@ export const UniversalParserView: React.FC<UniversalParserViewProps> = ({
                             {ev.error_message && (
                               <div className="up-icon-danger" style={{ fontSize: 12, fontWeight: 600, marginTop: 4 }}>
                                 {ev.error_message}
+                              </div>
+                            )}
+                            {ev.status !== 'processed' && ev.status !== 'duplicate' && (
+                              <div style={{ marginTop: 6 }}>
+                                <button
+                                  type="button"
+                                  className="btn btn-sm"
+                                  onClick={() =>
+                                    openBugReport({
+                                      category: 'parser_mismatch',
+                                      title: `Lỗi tách tin Universal Parser (${ev.sender || ev.channel})`,
+                                      sourceChannel: ev.channel,
+                                      sender: ev.sender || '',
+                                      sampleText: ev.payload_json || ev.preview || '',
+                                      parsedSummary: ev.error_message || `status=${ev.status}`,
+                                    })
+                                  }
+                                >
+                                  <Bug size={13} aria-hidden="true" />
+                                  <span>Báo mẫu tin lỗi</span>
+                                </button>
                               </div>
                             )}
                           </td>

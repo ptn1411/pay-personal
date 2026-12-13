@@ -617,7 +617,7 @@ export function OpenApiPanel({ refreshTrigger = 0 }: { refreshTrigger?: number }
               className="btn"
             >
               <BookOpen size={15} aria-hidden="true" />
-              <span>Mở trang Tài liệu &amp; Playground (/docs)</span>
+              <span>Tài liệu và dùng thử API</span>
               <ExternalLink size={13} aria-hidden="true" />
             </a>
             <button type="button" className="btn btn-primary" onClick={openCreate}>

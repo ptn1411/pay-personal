@@ -14,5 +14,6 @@ pub mod public_checkout;
 pub mod qr_public;
 pub mod realtime_security_push;
 pub mod sepay_pull;
+pub mod named_staff;
 pub mod staff;
 pub mod universal_parser;

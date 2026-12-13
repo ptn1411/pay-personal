@@ -1,25 +1,24 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Plus,
   Link2,
   ExternalLink,
   Trash2,
   XCircle,
-  RefreshCw,
   Send,
   Settings,
   Sparkles,
 } from 'lucide-react';
-import type { BankAccountRecord, PaymentLinkRecord } from '../../shared/types';
+import type { PaymentLinkRecord } from '../../shared/types';
 import { formatVND, getSmartVndSuggestions } from '../../shared/vietqr';
 import { amountToVietnameseWords } from '../../shared/vn-speech';
+import { AccountLoadNotice, type ReceivingAccounts } from '../receiving-accounts';
 import { api } from '../api';
 import { CopyButton, CopyChip, useToast } from '../components/Toast';
 import { BankBadge, formatShortDateTime, StatusBadge } from './DashboardView';
 import type { SettingsSection } from './SettingsView';
 
 const QUICK_ORDER_AMOUNTS: ReadonlyArray<{ label: string; value: number }> = [
-  { label: '0đ', value: 0 },
   { label: '50k', value: 50_000 },
   { label: '100k', value: 100_000 },
   { label: '200k', value: 200_000 },
@@ -27,42 +26,52 @@ const QUICK_ORDER_AMOUNTS: ReadonlyArray<{ label: string; value: number }> = [
   { label: '1 triệu', value: 1_000_000 },
 ];
 
+function newOrderCode() {
+  return `PAY${Math.floor(100000 + Math.random() * 900000)}`;
+}
+
 export function PaymentLinksView({
+  receivingAccounts,
   refreshTrigger = 0,
-  onNavigate,
   onOpenSettings,
 }: {
+  receivingAccounts: ReceivingAccounts;
   refreshTrigger?: number;
-  onNavigate?: (tab: string) => void;
   onOpenSettings?: (section?: SettingsSection) => void;
 }) {
   const [links, setLinks] = useState<PaymentLinkRecord[]>([]);
-  const [accounts, setAccounts] = useState<BankAccountRecord[]>([]);
+  const { accounts, error: accountError } = receivingAccounts;
   const [statusFilter, setStatusFilter] = useState('');
   const [loading, setLoading] = useState(true);
   const [creating, setCreating] = useState(false);
 
   // Form
+  const [sourceLink, setSourceLink] = useState<PaymentLinkRecord | null>(null);
   const [title, setTitle] = useState('Thanh toán đơn hàng');
   const [customerName, setCustomerName] = useState('');
-  const [orderCode, setOrderCode] = useState(() => `PAY${Math.floor(100000 + Math.random() * 900000)}`);
+  const [orderCode, setOrderCode] = useState(newOrderCode);
   const [expectedAmount, setExpectedAmount] = useState(150_000);
   const [amountInput, setAmountInput] = useState('150.000');
   const [expiresMinutes, setExpiresMinutes] = useState<string>('60');
-  const [bankCode, setBankCode] = useState('TPB');
-  const [accountNumber, setAccountNumber] = useState('');
-  const [accountHolder, setAccountHolder] = useState('');
+  const [accountId, setAccountId] = useState<number | null>(null);
+  const selectedAccount = accounts?.find((account) => account.id === accountId)
+    ?? accounts?.find((account) => account.is_default) ?? accounts?.[0];
+  const titleRef = useRef<HTMLInputElement>(null);
+  const [listError, setListError] = useState('');
+  const requestId = useRef(0);
 
   const { notify } = useToast();
   const origin = typeof window !== 'undefined' ? window.location.origin : '';
 
   const applyAmount = (val: number) => {
     const safe = Math.max(0, Math.floor(Number(val) || 0));
+    setSourceLink(null);
     setExpectedAmount(safe);
     setAmountInput(safe === 0 ? '0' : safe.toLocaleString('vi-VN'));
   };
 
   const handleAmountInputChange = (raw: string) => {
+    setSourceLink(null);
     const digits = raw.replace(/\D/g, '').slice(0, 11);
     if (!digits) {
       setAmountInput('');
@@ -80,37 +89,47 @@ export function PaymentLinksView({
   );
 
   const load = useCallback(async () => {
+    const current = ++requestId.current;
     setLoading(true);
+    setListError('');
     try {
-      const [linksRes, accRes] = await Promise.all([
-        api.listPaymentLinks(statusFilter || undefined),
-        api.listBankAccounts(),
-      ]);
-      setLinks(linksRes.data);
-      setAccounts(accRes.data);
-      if (accRes.data.length === 0) {
-        setAccountNumber('');
-        setAccountHolder('');
-      } else if (!accountNumber || !accRes.data.some((a) => a.account_number === accountNumber)) {
-        const def = accRes.data.find((a) => a.is_default) || accRes.data[0];
-        setBankCode(def.bank_code);
-        setAccountNumber(def.account_number);
-        setAccountHolder(def.account_holder);
-      }
-    } catch (err) {
-      notify(err instanceof Error ? err.message : 'Không thể tải danh sách Link thanh toán', 'error');
+      const res = await api.listPaymentLinks(statusFilter || undefined);
+      if (current === requestId.current) setLinks(res.data);
+    } catch {
+      if (current === requestId.current) setListError('Không tải được danh sách link. Hãy bấm Làm mới.');
     } finally {
-      setLoading(false);
+      if (current === requestId.current) setLoading(false);
     }
-  }, [statusFilter, accountNumber, notify]);
+  }, [statusFilter]);
 
   useEffect(() => {
     void load();
+    return () => { requestId.current++; };
   }, [load, refreshTrigger]);
+
+  function fillDraft(link?: PaymentLinkRecord) {
+    if (link) {
+      const account = accounts?.find((a) => a.bank_code === link.bank_code && a.account_number === link.account_number);
+      if (!account) {
+        notify('Tài khoản của link cũ không còn trong Cài đặt.', 'error');
+        return;
+      }
+      setAccountId(account.id);
+    } else {
+      setAccountId(null);
+    }
+    setOrderCode(newOrderCode());
+    setTitle(link?.title ?? '');
+    setCustomerName(link?.customer_name ?? '');
+    applyAmount(link?.expected_amount ?? 0);
+    setSourceLink(link ?? null);
+    setExpiresMinutes('60');
+    titleRef.current?.focus();
+  }
 
   const handleCreate = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (accounts.length === 0 || !accountNumber.trim() || !accountHolder.trim()) {
+    if (!selectedAccount?.account_number || !selectedAccount.account_holder) {
       notify('Vui lòng cấu hình tài khoản ngân hàng nhận tiền trong Cài đặt trước', 'error');
       return;
     }
@@ -121,14 +140,17 @@ export function PaymentLinksView({
         customer_name: customerName.trim() || undefined,
         order_code: orderCode.trim().toUpperCase(),
         expected_amount: Math.max(0, Number(expectedAmount) || 0),
-        bank_code: bankCode,
-        account_number: accountNumber.trim(),
-        account_holder: accountHolder.trim().toUpperCase(),
+        items: sourceLink?.items?.length ? sourceLink.items : undefined,
+        discount: sourceLink?.discount || undefined,
+        bank_code: selectedAccount.bank_code,
+        account_number: selectedAccount.account_number.trim(),
+        account_holder: selectedAccount.account_holder.trim().toUpperCase(),
         expires_in_minutes: expiresMinutes ? Number(expiresMinutes) : null,
       });
       notify(`Đã tạo Link thanh toán ${res.data.order_code}`);
-      setOrderCode(`PAY${Math.floor(100000 + Math.random() * 900000)}`);
+      setOrderCode(newOrderCode());
       setCustomerName('');
+      setSourceLink(null);
       void load();
     } catch (err) {
       notify(err instanceof Error ? err.message : 'Tạo Link thanh toán thất bại', 'error');
@@ -191,12 +213,6 @@ export function PaymentLinksView({
             Tạo đường dẫn thanh toán gửi khách qua Zalo / Facebook. Hệ thống tự nhận biết khách đã chuyển đủ, thiếu tiền (tự tạo QR bù phần thiếu) hoặc chuyển dư.
           </p>
         </div>
-        <div className="header-actions">
-          <button type="button" className="btn" onClick={() => void load()} disabled={loading}>
-            <RefreshCw size={14} className={loading ? 'spin-icon' : ''} aria-hidden="true" />
-            <span>Làm mới</span>
-          </button>
-        </div>
       </header>
 
       <div className="grid-2" style={{ marginBottom: 18 }}>
@@ -209,7 +225,7 @@ export function PaymentLinksView({
           </div>
 
           <form onSubmit={handleCreate} className="panel-body" style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
-            {accounts.length > 0 ? (
+            {!accounts ? <AccountLoadNotice error={accountError} /> : accounts.length > 0 ? (
               <div className="field">
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
                   <span className="field-label">Tài khoản nhận tiền (chọn 1 chạm)</span>
@@ -222,17 +238,13 @@ export function PaymentLinksView({
                 </div>
                 <div className="chip-group">
                   {accounts.map((acc) => {
-                    const active = acc.bank_code === bankCode && acc.account_number === accountNumber;
+                    const active = acc.id === selectedAccount?.id;
                     return (
                       <button
                         key={acc.id}
                         type="button"
                         className={`filter-chip${active ? ' is-active' : ''}`}
-                        onClick={() => {
-                          setBankCode(acc.bank_code);
-                          setAccountNumber(acc.account_number);
-                          setAccountHolder(acc.account_holder);
-                        }}
+                        onClick={() => setAccountId(acc.id)}
                       >
                         {acc.bank_name} · <span className="mono">{acc.account_number}</span>
                         {acc.is_default ? ' ★' : ''}
@@ -264,10 +276,13 @@ export function PaymentLinksView({
                 <span className="field-label">Tên đơn / Nội dung hiển thị cho khách</span>
                 <input
                   className="input"
+                  ref={titleRef}
                   value={title}
                   onChange={(e) => setTitle(e.target.value)}
                   required
+                  aria-invalid={!title.trim()}
                 />
+                {!title.trim() && <small>Nhập tên đơn để khách nhận ra khoản thanh toán.</small>}
               </label>
 
               <div className="field">
@@ -288,6 +303,7 @@ export function PaymentLinksView({
                   value={amountInput}
                   onChange={(e) => handleAmountInputChange(e.target.value)}
                 />
+                {!!sourceLink?.items?.length && <small>Đã giữ danh sách món của đơn cũ. Đổi số tiền sẽ tạo link chỉ có tổng tiền.</small>}
                 {expectedAmount >= 1_000 && (
                   <div style={{ fontSize: '12px', color: 'var(--emerald-ink)', fontWeight: 600 }}>
                     Bằng chữ: {amountToVietnameseWords(expectedAmount)}
@@ -362,7 +378,7 @@ export function PaymentLinksView({
                       className="btn btn-sm"
                       title="Tạo mã đơn ngẫu nhiên"
                       aria-label="Tạo mã đơn ngẫu nhiên"
-                      onClick={() => setOrderCode(`PAY${Math.floor(100000 + Math.random() * 900000)}`)}
+                      onClick={() => setOrderCode(newOrderCode())}
                     >
                       <Sparkles size={13} aria-hidden="true" />
                     </button>
@@ -375,11 +391,12 @@ export function PaymentLinksView({
               <button
                 type="submit"
                 className="btn btn-primary"
-                disabled={creating || accounts.length === 0 || !accountNumber.trim()}
+                disabled={creating || accountError || !selectedAccount || !title.trim() || !orderCode.trim()}
               >
                 <Plus size={15} aria-hidden="true" />
                 <span>{creating ? 'Đang tạo...' : 'Tạo Link thanh toán'}</span>
               </button>
+              <button type="button" className="btn" disabled={creating} onClick={() => fillDraft()}>Xoá bản nháp</button>
             </div>
           </form>
         </section>
@@ -388,7 +405,7 @@ export function PaymentLinksView({
       <section className="panel">
         <div className="panel-header">
           <div>
-            <h2>Danh sách Link thanh toán ({links.length})</h2>
+            <h2>Danh sách Link thanh toán{!loading && !listError && ` (${links.length})`}</h2>
           </div>
           <div className="chip-group">
             {(
@@ -413,17 +430,21 @@ export function PaymentLinksView({
           </div>
         </div>
 
-        <div className="table-wrap">
-          {links.length === 0 ? (
+        <div className="table-wrap payment-links-list">
+          {loading ? (
+            <div className="skeleton load-placeholder" role="status" aria-label="Đang tải danh sách link" />
+          ) : listError ? (
+            <p className="panel-body" role="alert">{listError}</p>
+          ) : links.length === 0 ? (
             <div className="empty-state">
               <div className="empty-state-icon" aria-hidden="true">
                 <Link2 size={20} />
               </div>
-              <h3>Chưa có Link thanh toán nào</h3>
+              <h3>{statusFilter ? 'Không có link khớp bộ lọc' : 'Chưa có Link thanh toán nào'}</h3>
               <p>Tạo link ở biểu mẫu phía trên để gửi cho khách và theo dõi đối soát tự động.</p>
             </div>
           ) : (
-            <table className="data-table">
+            <table className="data-table payment-link-table">
               <thead>
                 <tr>
                   <th>Đơn hàng</th>
@@ -474,16 +495,24 @@ export function PaymentLinksView({
                       </td>
                       <td>
                         <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
-                          <CopyButton value={payUrl} label="link thanh toán" text="Chép Link" size="sm" />
-                          <a
-                            href={`/pay/${lk.slug}`}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            className="btn btn-sm"
-                          >
-                            <ExternalLink size={13} aria-hidden="true" />
-                            <span>Mở</span>
-                          </a>
+                          {lk.status === 'expired' || lk.status === 'cancelled' ? (
+                            <button type="button" className="btn btn-sm" disabled={!accounts?.length || accountError} onClick={() => fillDraft(lk)}>
+                              Tạo lại link
+                            </button>
+                          ) : (
+                            <>
+                              <CopyButton value={payUrl} label="link thanh toán" text="Chép Link" size="sm" />
+                              <a
+                                href={`/pay/${lk.slug}`}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="btn btn-sm"
+                              >
+                                <ExternalLink size={13} aria-hidden="true" />
+                                <span>Mở</span>
+                              </a>
+                            </>
+                          )}
                           {(lk.status === 'pending' || lk.status === 'underpaid') && (
                             <button
                               type="button"

@@ -42,7 +42,7 @@ pub async fn handle_email(
     app_env.ctx = Some(std::sync::Arc::new(ctx));
     let d1_raw = app_env.d1()?;
     let db = D1Executor::new(d1_raw);
-    let env_cfg = app_env.runtime_env_config();
+    let env_cfg = app_env.bank_ingress_config();
     let now = now_ms();
     let ai_hook = WorkerAiRefineHook::new(app_env.clone());
 

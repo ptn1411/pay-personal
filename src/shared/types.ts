@@ -696,6 +696,52 @@ export interface UniversalParserEngineResult {
   sender_name: string | null;
   rule_traces: UniversalRuleTrace[];
 }
+
+export type BugReportCategory = 'parser_mismatch' | 'ui_crash' | 'api_webhook' | 'feedback';
+
+export interface SystemDiagnosticsSnapshot {
+  app_version: string;
+  upstream_repo: string;
+  generated_at: string;
+  fts5_active: boolean;
+  strict_email_whitelist: boolean;
+  allowed_senders_count: number;
+  ai_provider: AiProviderMode;
+  ai_fallback_enabled: boolean;
+  universal_builtin_fallback: boolean;
+  universal_active_rules_count: number;
+  universal_total_rules_count: number;
+  bank_accounts_count: number;
+  active_webhooks_count: number;
+  failed_deliveries_24h: number;
+  skipped_inbound_24h: number;
+  mcp_enabled: boolean;
+  staff_viewer_enabled: boolean;
+  edge_capabilities: EdgeCapabilities;
+}
+
+export interface ClientErrorLogEntry {
+  id: number;
+  timestamp: string;
+  kind: 'runtime' | 'unhandled_rejection' | 'api_5xx' | 'network' | 'ui_crash';
+  message: string;
+  source?: string;
+  status?: number;
+  stack?: string;
+}
+
+export interface BugReportInitialContext {
+  category?: BugReportCategory;
+  title?: string;
+  description?: string;
+  sourceChannel?: string;
+  sender?: string;
+  sampleText?: string;
+  parsedSummary?: string;
+  errorStack?: string;
+  activeTab?: string;
+}
+
 export type AiTestMode = 'auto' | 'force' | 'off';
 
 export interface ParserAiStatus {

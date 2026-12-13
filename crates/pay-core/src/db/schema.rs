@@ -371,6 +371,10 @@ pub async fn ensure_schema(db: &dyn DbExecutor, now_iso: &str) -> Result<bool, D
         .replace("\r\n", "\n");
     bootstrap_stmts.extend(devices.split("\n\n").map(str::trim)
         .filter(|sql| !sql.is_empty()).map(|sql| DbStatement::new(sql, Vec::new())));
+    // This migration has only CREATE TABLE/INDEX statements, no trigger bodies.
+    let staff = include_str!("../../../../migrations/0017_staff_accounts.sql");
+    bootstrap_stmts.extend(staff.split(';').map(str::trim)
+        .filter(|sql| !sql.is_empty()).map(|sql| DbStatement::new(sql, Vec::new())));
     db.batch(&bootstrap_stmts).await?;
 
     let columns = db.query_all("PRAGMA table_info(transactions)", &[]).await?;

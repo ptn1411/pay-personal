@@ -1,3 +1,4 @@
+import { staffAdminRequest, staffRequest } from './staff-accounts';
 import { allowRequest, manageData, readLock } from './data-management';
 import { readPreferences, writePreferences } from './preferences';
 import { enabled } from '../shared/preferences';
@@ -56,6 +57,13 @@ export default class extends RustWorker {
         } catch (err) {
           return JSON.stringify([400, { error: err instanceof Error ? err.message : 'Thao tác thất bại.' }]);
         }
+      },
+      async runStaffAdmin(input) {
+        return JSON.stringify(await staffAdminRequest(env.DB, JSON.parse(input)));
+      },
+      async runNamedStaff(input) {
+        const [status, data, cookie] = await staffRequest(env.DB, JSON.parse(input));
+        return JSON.stringify([status, { data, cookie }]);
       },
       async runPasskeys(input) {
         return JSON.stringify(await passkeyRequest(env.DB, JSON.parse(input)));

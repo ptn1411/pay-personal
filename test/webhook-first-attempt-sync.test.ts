@@ -814,8 +814,12 @@ describe('Webhook First-Attempt Realtime Sync & Status Display Regression Suite'
     const noEndpointHtml = renderToStaticMarkup(React.createElement(StatusBadge, { status: 'no_endpoint' }));
     expect(noEndpointHtml).toContain('Đã lưu sổ');
 
-    const paymentLinksViewHtml = renderToStaticMarkup(React.createElement(PaymentLinksView, {}));
+    const paymentLinksViewHtml = renderToStaticMarkup(React.createElement(PaymentLinksView, {
+      receivingAccounts: { accounts: null, error: false },
+    }));
     expect(paymentLinksViewHtml).toContain('Chờ thanh toán');
+    expect(paymentLinksViewHtml).toContain('Đang tải tài khoản nhận tiền');
+    expect(paymentLinksViewHtml).not.toContain('Chưa có tài khoản nhận cố định');
     expect(paymentLinksViewHtml).not.toContain('Đang gửi lại');
   });
 

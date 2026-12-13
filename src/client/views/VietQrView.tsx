@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import QRCode from 'qrcode';
 import {
   Check,
@@ -34,19 +34,19 @@ import {
   unpackRgbGrid,
 } from '../../shared/halftone';
 import type {
-  BankAccountRecord,
   HalftoneColorMode,
   HalftoneDitherMethod,
   HalftonePreset,
   QrStudioTemplate,
 } from '../../shared/types';
 import { buildVietQRImageUrl, formatVND, generateVietQRPayload } from '../../shared/vietqr';
+import { AccountLoadNotice, type ReceivingAccounts } from '../receiving-accounts';
 import { api } from '../api';
 import { CopyButton, CopyChip, useToast } from '../components/Toast';
 import type { SettingsSection } from './SettingsView';
 
 const QUICK_AMOUNTS: ReadonlyArray<{ label: string; value: number }> = [
-  { label: 'Khách tự nhập (0đ)', value: 0 },
+  { label: 'Khách tự nhập', value: 0 },
   { label: '20k', value: 20_000 },
   { label: '50k', value: 50_000 },
   { label: '100k', value: 100_000 },
@@ -68,17 +68,19 @@ const STUDIO_TEMPLATES: ReadonlyArray<{
 ];
 
 export function VietQrView({
+  receivingAccounts,
   appTitle = 'Pay Personal',
   refreshTrigger = 0,
   onNavigate,
   onOpenSettings,
 }: {
+  receivingAccounts: ReceivingAccounts;
   appTitle?: string;
   refreshTrigger?: number;
   onNavigate?: (tab: string) => void;
   onOpenSettings?: (section?: SettingsSection) => void;
 }) {
-  const [accounts, setAccounts] = useState<BankAccountRecord[]>([]);
+  const { accounts, error: accountError } = receivingAccounts;
   const [selectedBankCode, setSelectedBankCode] = useState('TPB');
   const [accountNumber, setAccountNumber] = useState('');
   const [accountHolder, setAccountHolder] = useState('');
@@ -102,10 +104,10 @@ export function VietQrView({
   const [presetName, setPresetName] = useState<string>('');
   const [savingPreset, setSavingPreset] = useState(false);
 
-  const [qrPreviewDataUrl, setQrPreviewDataUrl] = useState('');
-  const [halftonePreviewUrl, setHalftonePreviewUrl] = useState('');
+  const [qrImage, setQrImage] = useState({ payload: '', url: '' });
   const [serverImgBust, setServerImgBust] = useState(0);
-  const [serverImgError, setServerImgError] = useState(false);
+  const [loadedImage, setLoadedImage] = useState('');
+  const [failedImage, setFailedImage] = useState('');
   const [busyAction, setBusyAction] = useState<'download' | 'copy' | 'share' | null>(null);
   const [copiedImg, setCopiedImg] = useState(false);
 
@@ -114,33 +116,31 @@ export function VietQrView({
 
   const canWebShare = typeof navigator !== 'undefined' && typeof navigator.share === 'function';
 
-  const loadConfig = useCallback(async () => {
-    try {
-      const [accRes, setRes] = await Promise.all([api.listBankAccounts(), api.getSettings()]);
-      const list = Array.isArray(accRes?.data) ? accRes.data : [];
-      setAccounts(list);
-      if (list.length === 0) {
-        setAccountNumber('');
-        setAccountHolder('');
-      } else if (!accountNumber || !list.some((a) => a.account_number === accountNumber)) {
-        const def = list.find((a) => a.is_default) || list[0];
-        setSelectedBankCode(def.bank_code);
-        setAccountNumber(def.account_number);
-        setAccountHolder(def.account_holder);
-        setActivePrefix(def.default_prefix || 'DH');
-        setOrderCode(`${def.default_prefix || 'DH'}${Math.floor(1000 + Math.random() * 9000)}`);
-      }
+  useEffect(() => {
+    if (!accounts) return;
+    if (accounts.length === 0) {
+      setAccountNumber('');
+      setAccountHolder('');
+    } else if (!accountNumber || !accounts.some((a) => a.bank_code === selectedBankCode && a.account_number === accountNumber)) {
+      const def = accounts.find((a) => a.is_default) || accounts[0];
+      setSelectedBankCode(def.bank_code);
+      setAccountNumber(def.account_number);
+      setAccountHolder(def.account_holder);
+      setActivePrefix(def.default_prefix || 'DH');
+      setOrderCode(`${def.default_prefix || 'DH'}${Math.floor(1000 + Math.random() * 9000)}`);
+    }
+  }, [accounts, accountNumber, selectedBankCode]);
+
+  useEffect(() => {
+    let active = true;
+    api.getSettings().then((setRes) => {
+      if (!active) return;
       if (setRes?.data?.halftone_presets) {
         setSavedPresets(setRes.data.halftone_presets);
       }
-    } catch {
-      // non-fatal
-    }
-  }, [accountNumber]);
-
-  useEffect(() => {
-    void loadConfig();
-  }, [loadConfig, refreshTrigger]);
+    }).catch(() => { /* Local defaults are available before shop settings load. */ });
+    return () => { active = false; };
+  }, [refreshTrigger]);
 
   const activeBank = useMemo(
     () => findBank(selectedBankCode) || VIETQR_BANKS[0],
@@ -168,19 +168,18 @@ export function VietQrView({
     }
   }, [activeBank, accountNumber, amount, orderCode]);
 
+  const qrPreviewDataUrl = qrImage.payload === emvPayload ? qrImage.url : '';
+
   useEffect(() => {
-    if (!emvPayload) {
-      setQrPreviewDataUrl('');
-      return;
-    }
+    if (!emvPayload) return;
     let cancelled = false;
     void QRCode.toDataURL(emvPayload, {
       margin: 1,
       width: 240,
       color: { dark: '#0b1426', light: '#ffffff' },
     }).then((url) => {
-      if (!cancelled) setQrPreviewDataUrl(url);
-    });
+      if (!cancelled) setQrImage({ payload: emvPayload, url });
+    }).catch(() => { if (!cancelled) setQrImage({ payload: emvPayload, url: '' }); });
     return () => {
       cancelled = true;
     };
@@ -215,10 +214,9 @@ export function VietQrView({
   }, [uploadedRgba, selectedPresetId, savedPresets, dither, contrast, brightness, colorMode]);
 
   // Render crisp client Halftone QR dataURL whenever Halftone template + custom photo is active
-  useEffect(() => {
+  const halftonePreviewUrl = useMemo(() => {
     if (studioTemplate !== 'halftone' || !emvPayload) {
-      setHalftonePreviewUrl('');
-      return;
+      return '';
     }
     try {
       const qr = QRCode.create(emvPayload, { errorCorrectionLevel: 'H' });
@@ -234,7 +232,7 @@ export function VietQrView({
       canvas.width = canvasSize;
       canvas.height = canvasSize;
       const ctx = canvas.getContext('2d');
-      if (!ctx) return;
+      if (!ctx) return '';
 
       const bgRgb = parseHexRgb(bgColor) ?? ([255, 255, 255] as RgbColor);
       const fgBase = clampDarkRgb(
@@ -267,9 +265,9 @@ export function VietQrView({
           }
         }
       }
-      setHalftonePreviewUrl(canvas.toDataURL('image/png'));
+      return canvas.toDataURL('image/png');
     } catch {
-      setHalftonePreviewUrl('');
+      return '';
     }
   }, [studioTemplate, emvPayload, localHalftoneResult, fgColor, bgColor, colorMode, activeBank.code]);
 
@@ -324,9 +322,8 @@ export function VietQrView({
     });
   }, [activeBank, accountNumber, accountHolder, amount, orderCode]);
 
-  useEffect(() => {
-    setServerImgError(false);
-  }, [studioImgUrl]);
+  const imageUrl = studioImgUrl + (serverImgBust ? `&_v=${serverImgBust}` : '');
+  const serverImgError = failedImage === imageUrl;
 
   const handlePhotoUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -417,7 +414,7 @@ export function VietQrView({
       return await res.blob();
     }
     if (studioImgUrl) {
-      const res = await fetch(`${studioImgUrl}${serverImgBust ? `&_v=${serverImgBust}` : ''}`, {
+      const res = await fetch(imageUrl, {
         credentials: 'same-origin',
       });
       if (res.ok) return await res.blob();
@@ -473,7 +470,7 @@ export function VietQrView({
     setBusyAction('share');
     try {
       const blob = await fetchActivePngBlob();
-      const text = `${activeBank.shortName} - STK ${accountNumber.trim()}${amount > 0 ? ` - ${formatVND(amount)}` : ''}${orderCode.trim() ? ` - ND: ${orderCode.trim()}` : ''}`;
+      const text = `${activeBank.shortName} - STK ${accountNumber.trim()}${amount > 0 ? ` - ${formatVND(amount)}` : ''}${orderCode.trim() ? ` - Nội dung: ${orderCode.trim()}` : ''}`;
       if (canWebShare) {
         const file = new File([blob], `vietqr-${activeBank.code.toLowerCase()}.png`, { type: 'image/png' });
         await navigator.share({
@@ -497,13 +494,15 @@ export function VietQrView({
 
   const showLiveCanvasHalftone = studioTemplate === 'halftone' && Boolean(uploadedRgba) && Boolean(halftonePreviewUrl);
 
+  const previewReady = showLiveCanvasHalftone || (serverImgError ? !!qrPreviewDataUrl : loadedImage === imageUrl);
+
   return (
     <div>
       <header className="page-header">
         <div>
-          <h1>VietQR Studio — Tạo mã QR nhận tiền</h1>
+          <h1>Tạo mã QR nhận tiền</h1>
           <p>
-            Tuỳ biến 5 mẫu thẻ QR (SePay, Standee, Nhỏ gọn, Tối giản, Nghệ thuật Halftone), sinh ảnh PNG trực tiếp từ `/img` và gửi nhanh sang Zalo.
+            Chọn mẫu thẻ, nhập số tiền và nội dung chuyển khoản để tạo mã QR gửi khách.
           </p>
         </div>
         {onNavigate && (
@@ -523,11 +522,11 @@ export function VietQrView({
             <div className="panel-header">
               <div>
                 <h2>Thông tin nhận chuyển khoản</h2>
-                <p className="panel-sub">Chỉ các tài khoản đã khai báo trong shop mới cho phép truy cập `/img` công khai.</p>
+                <p className="panel-sub">Chọn tài khoản sẽ nhận tiền khi khách quét mã.</p>
               </div>
             </div>
             <div className="panel-body" style={{ display: 'flex', flexDirection: 'column', gap: 15 }}>
-              {accounts.length > 0 ? (
+              {!accounts ? <AccountLoadNotice error={accountError} /> : accounts.length > 0 ? (
                 <div className="field">
                   <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
                     <span className="field-label">Chọn tài khoản nhận tiền đã lưu</span>
@@ -618,12 +617,13 @@ export function VietQrView({
                     </strong>
                   </div>
                   <input
-                    type="number"
-                    min={0}
-                    step={1000}
+                    type="text"
+                    inputMode="numeric"
+                    aria-label="Số tiền cần thu"
+                    placeholder="0"
                     className="input mono"
-                    value={amount}
-                    onChange={(e) => setAmount(Math.max(0, Number(e.target.value)))}
+                    value={amount ? amount.toLocaleString('vi-VN') : ''}
+                    onChange={(e) => setAmount(Number(e.target.value.replace(/\D/g, '').slice(0, 11)))}
                   />
                 </div>
               </div>
@@ -877,7 +877,7 @@ export function VietQrView({
             <div>
               <h2>Thẻ mã QR gửi khách ({STUDIO_TEMPLATES.find((t) => t.id === studioTemplate)?.name})</h2>
               <p className="panel-sub">
-                Ảnh PNG tạo trực tiếp từ máy chủ `/img` — an toàn tốc độ cao, không phụ thuộc bên thứ ba.
+                Kiểm tra số tiền và nội dung chuyển khoản trước khi gửi mã cho khách.
               </p>
             </div>
           </div>
@@ -886,14 +886,14 @@ export function VietQrView({
             className="panel-body"
             style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 16 }}
           >
-            {!emvPayload ? (
+            {!accounts ? <AccountLoadNotice error={accountError} /> : accounts.length && !accountNumber ? <AccountLoadNotice error={false} /> : !emvPayload ? (
               <div className="empty-state">
                 <div className="empty-state-icon" aria-hidden="true">
                   <QrCode size={20} />
                 </div>
                 <h3>Chưa có tài khoản nhận tiền</h3>
                 <p>
-                  Thêm tài khoản ngân hàng trong Cài đặt để tạo thẻ VietQR Studio và xuất ảnh PNG từ `/img`.
+                  Thêm tài khoản ngân hàng trong Cài đặt để tạo và tải ảnh QR.
                 </p>
                 {onOpenSettings && (
                   <button
@@ -912,7 +912,7 @@ export function VietQrView({
                   <button
                     type="button"
                     className={`btn btn-primary${copiedImg ? ' is-copied-btn' : ''}`}
-                    disabled={busyAction !== null}
+                    disabled={busyAction !== null || !previewReady}
                     onClick={() => void handleCopyPng()}
                   >
                     {copiedImg ? <Check size={15} aria-hidden="true" /> : <Copy size={15} aria-hidden="true" />}
@@ -922,7 +922,7 @@ export function VietQrView({
                   <button
                     type="button"
                     className="btn"
-                    disabled={busyAction !== null}
+                    disabled={busyAction !== null || !previewReady}
                     onClick={() => void handleDownloadPng()}
                   >
                     <Download size={15} aria-hidden="true" />
@@ -932,7 +932,7 @@ export function VietQrView({
                   <button
                     type="button"
                     className="btn"
-                    disabled={busyAction !== null}
+                    disabled={busyAction !== null || !previewReady}
                     onClick={() => void handleShareZalo()}
                   >
                     {canWebShare ? <Share2 size={15} aria-hidden="true" /> : <Send size={15} aria-hidden="true" />}
@@ -953,11 +953,14 @@ export function VietQrView({
                   </div>
                 ) : studioImgUrl && !serverImgError ? (
                   <div className="studio-png-frame">
+                    {loadedImage !== imageUrl && <p role="status">Đang tạo ảnh QR…</p>}
                     <img
-                      src={`${studioImgUrl}${serverImgBust ? `&_v=${serverImgBust}` : ''}`}
+                      key={imageUrl}
+                      src={imageUrl}
                       alt={`Thẻ VietQR ${activeBank.shortName}`}
-                      style={{ maxWidth: 340, width: '100%', height: 'auto', display: 'block', borderRadius: 12 }}
-                      onError={() => setServerImgError(true)}
+                      style={{ maxWidth: 340, width: '100%', height: 'auto', display: loadedImage === imageUrl ? 'block' : 'none', borderRadius: 12 }}
+                      onLoad={() => setLoadedImage(imageUrl)}
+                      onError={() => setFailedImage(imageUrl)}
                     />
                   </div>
                 ) : (

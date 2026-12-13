@@ -1,16 +1,25 @@
 import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
-import { CheckCircle2, AlertCircle, Info, X, Copy, Check } from 'lucide-react';
+import { CheckCircle2, AlertCircle, Info, X, Copy, Check, Bug } from 'lucide-react';
+import type { BugReportInitialContext } from '../../shared/types';
+import { consumeRecentSystemErrorFlag, openBugReport } from '../error-tracker';
 
 export type ToastTone = 'ok' | 'error' | 'info';
+
+export interface ToastNotifyOptions {
+  systemError?: boolean;
+  reportDraft?: BugReportInitialContext;
+}
 
 interface ToastMessage {
   id: number;
   text: string;
   type: ToastTone;
+  systemError?: boolean;
+  reportDraft?: BugReportInitialContext;
 }
 
 interface ToastContextValue {
-  notify: (text: string, type?: ToastTone) => void;
+  notify: (text: string, type?: ToastTone, opts?: ToastNotifyOptions) => void;
   copyText: (text: string, label?: string) => void;
 }
 
@@ -29,12 +38,22 @@ export function ToastProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   const notify = useCallback(
-    (text: string, type: ToastTone = 'ok') => {
+    (text: string, type: ToastTone = 'ok', opts?: ToastNotifyOptions) => {
       const id = nextToastId++;
-      setItems((prev) => [...prev.slice(-3), { id, text, type }]);
+      const isSystemError =
+        type === 'error' &&
+        (Boolean(opts?.systemError) ||
+          consumeRecentSystemErrorFlag(1500) ||
+          /\bHTTP\s*5\d\d\b|Internal\s+.*error|Failed to fetch|NetworkError|Chưa kết nối được máy chủ/i.test(
+            text,
+          ));
+      setItems((prev) => [
+        ...prev.slice(-3),
+        { id, text, type, systemError: isSystemError, reportDraft: opts?.reportDraft },
+      ]);
       window.setTimeout(() => {
         dismiss(id);
-      }, 3200);
+      }, isSystemError ? 6000 : 3200);
     },
     [dismiss],
   );
@@ -68,6 +87,25 @@ export function ToastProvider({ children }: { children: React.ReactNode }) {
               )}
             </span>
             <span className="toast-text">{t.text}</span>
+            {t.systemError && (
+              <button
+                type="button"
+                className="btn btn-sm"
+                style={{ padding: '3px 8px', fontSize: '11.5px', flexShrink: 0 }}
+                onClick={() => {
+                  openBugReport(
+                    t.reportDraft || {
+                      category: 'api_webhook',
+                      title: `Lỗi hệ thống: ${t.text.slice(0, 90)}`,
+                    },
+                  );
+                  dismiss(t.id);
+                }}
+              >
+                <Bug size={12} aria-hidden="true" />
+                <span>Báo lỗi</span>
+              </button>
+            )}
             <button
               type="button"
               className="toast-close"

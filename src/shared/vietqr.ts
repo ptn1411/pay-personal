@@ -185,8 +185,10 @@ export function buildVietQRImageUrl(params: {
   return query ? `${base}?${query}` : base;
 }
 
+const vndNumber = new Intl.NumberFormat('vi-VN', { maximumFractionDigits: 0 });
+
 export function formatVND(amount: number | string | null | undefined): string {
-  return new Intl.NumberFormat('vi-VN', { style: 'currency', currency: 'VND' }).format(Number(amount) || 0);
+  return `${vndNumber.format(Number(amount) || 0)}₫`;
 }
 
 /**

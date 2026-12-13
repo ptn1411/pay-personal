@@ -29,8 +29,10 @@ import {
   WifiOff,
   Sparkles,
   FlaskConical,
+  Bug,
 } from 'lucide-react';
 import type {
+  BugReportInitialContext,
   CounterOrderDraft,
   EdgeCapabilities,
   SystemVersionStatus,
@@ -39,11 +41,19 @@ import type {
 import { APP_VERSION } from '../shared/version';
 import { formatVND } from '../shared/vietqr';
 import { buildTransactionTtsPrompt } from '../shared/vn-speech';
+import { useReceivingAccounts } from './receiving-accounts';
 import { api, setOnUnauthorized, type AdminAuthMethod, type AdminPasswordSource } from './api';
 import { playTingTingSound, speakVietnamese, unlockAudioEngine } from './audio';
+import { BugReportModal } from './components/BugReportModal';
+import { ErrorBoundary } from './components/ErrorBoundary';
 import { ToastProvider, useToast } from './components/Toast';
 import { TransactionDetailDrawer } from './components/TransactionDetailDrawer';
 import { UpdateModal } from './components/UpdateModal';
+import {
+  installGlobalErrorListeners,
+  OPEN_BUG_REPORT_EVENT,
+  openBugReport,
+} from './error-tracker';
 import {
   loadVoicePrefs,
   saveVoicePrefs,
@@ -97,6 +107,9 @@ const PublicCheckoutView = lazy(() =>
 );
 const PrivacyPolicyView = lazy(() =>
   import('./views/PrivacyPolicyView').then((m) => ({ default: m.PrivacyPolicyView })),
+);
+const NamedStaffView = lazy(() =>
+  import('./views/NamedStaffView').then((m) => ({ default: m.NamedStaffView })),
 );
 const StaffPortalView = lazy(() =>
   import('./views/StaffPortalView').then((m) => ({ default: m.StaffPortalView })),
@@ -162,10 +175,10 @@ const TAB_META: Record<ActiveTab, { label: string; shortDesc: string }> = {
   voice: { label: 'Loa đọc tiền về', shortDesc: 'Chuông báo & giọng đọc số tiền tiếng Việt tức thì' },
   billing: { label: 'In hoá đơn', shortDesc: 'In phiếu thu K58, K80, A5 & hoá đơn kèm mã QR' },
   inbound: { label: 'Kết nối nhận tin', shortDesc: 'Nhận tin báo tiền từ iPhone, Android hoặc Email ngân hàng' },
-  parser: { label: 'Universal Parser', shortDesc: 'Tự tạo quy tắc Regex, Template & kiểm thử tách tin đa nguồn' },
+  parser: { label: 'Quy tắc tách tin', shortDesc: 'Tạo và kiểm tra quy tắc nhận biết giao dịch trong thông báo ngân hàng' },
   mailbox: { label: 'Hộp thư đến', shortDesc: 'Đọc lại email ngân hàng và thư xác nhận vừa gửi vào' },
   debts: { label: 'Sổ vay nợ', shortDesc: 'Theo dõi khoản cho vay, đi vay và lịch trả nợ' },
-  webhooks: { label: 'Báo đơn tự động', shortDesc: 'Webhook đẩy đơn tự động & API Mở Realtime (0đ Free)' },
+  webhooks: { label: 'Báo đơn tự động', shortDesc: 'Gửi báo đơn tự động và kết nối phần mềm bán hàng' },
   mcp: { label: 'Trợ lý AI quản lý', shortDesc: 'Cho phép trợ lý AI xem sổ thu chi, kiểm tra đơn & tạo mã QR' },
   settings: {
     label: 'Cài đặt cửa hàng',
@@ -221,11 +234,14 @@ function WorkspaceShell() {
   const [lastRealtimeTx, setLastRealtimeTx] = useState<TransactionRecord | null>(null);
   const [voicePrefs, setVoicePrefs] = useState<VoicePrefs>(() => loadVoicePrefs());
   const [refreshTick, setRefreshTick] = useState(0);
+  const receivingAccounts = useReceivingAccounts(authenticated, ['orders', 'vietqr', 'qrdisplay'].includes(tab), refreshTick);
   const [syncing, setSyncing] = useState(false);
   const [lastSyncClock, setLastSyncClock] = useState<string>(() => formatClock(new Date()));
   const [showIosInstallHint, setShowIosInstallHint] = useState(false);
   const [versionStatus, setVersionStatus] = useState<SystemVersionStatus | null>(null);
   const [updateModalOpen, setUpdateModalOpen] = useState(false);
+  const [bugModalOpen, setBugModalOpen] = useState(false);
+  const [bugInitialContext, setBugInitialContext] = useState<BugReportInitialContext | null>(null);
   const [checkingVersion, setCheckingVersion] = useState(false);
   const [dismissedUpdateVer, setDismissedUpdateVer] = useState<string>(() => {
     try {
@@ -320,6 +336,20 @@ function WorkspaceShell() {
     void checkSession();
     return () => setOnUnauthorized(null);
   }, [checkSession]);
+
+  useEffect(() => {
+    const cleanupListeners = installGlobalErrorListeners();
+    const onOpenBugReport = (e: Event) => {
+      const detail = (e as CustomEvent<BugReportInitialContext>).detail || null;
+      setBugInitialContext(detail);
+      setBugModalOpen(true);
+    };
+    window.addEventListener(OPEN_BUG_REPORT_EVENT, onOpenBugReport);
+    return () => {
+      cleanupListeners();
+      window.removeEventListener(OPEN_BUG_REPORT_EVENT, onOpenBugReport);
+    };
+  }, []);
 
   const checkForUpdates = useCallback(
     async (force = false) => {
@@ -563,7 +593,6 @@ function WorkspaceShell() {
       items: [
         { key: 'transactions', label: 'Lịch sử giao dịch', icon: <ListOrdered size={16} strokeWidth={1.85} aria-hidden="true" /> },
         { key: 'inbound', label: 'Kết nối nhận tin', icon: <Inbox size={16} strokeWidth={1.85} aria-hidden="true" /> },
-        { key: 'parser', label: 'Universal Parser', icon: <FlaskConical size={16} strokeWidth={1.85} aria-hidden="true" /> },
         { key: 'mailbox', label: 'Hộp thư đến', icon: <Mail size={16} strokeWidth={1.85} aria-hidden="true" /> },
         { key: 'debts', label: 'Sổ vay nợ', icon: <HandCoins size={16} strokeWidth={1.85} aria-hidden="true" /> },
         { key: 'webhooks', label: 'Báo đơn tự động', icon: <Webhook size={16} strokeWidth={1.85} aria-hidden="true" /> },
@@ -572,8 +601,14 @@ function WorkspaceShell() {
     {
       label: 'Hệ thống',
       items: [
-        { key: 'mcp', label: 'Trợ lý AI (MCP)', icon: <Bot size={16} strokeWidth={1.85} aria-hidden="true" /> },
         { key: 'settings', label: 'Cài đặt cửa hàng', icon: <Settings size={16} strokeWidth={1.85} aria-hidden="true" /> },
+      ],
+    },
+    {
+      label: 'Tích hợp nâng cao',
+      items: [
+        { key: 'parser', label: 'Quy tắc tách tin', icon: <FlaskConical size={16} strokeWidth={1.85} aria-hidden="true" /> },
+        { key: 'mcp', label: 'Trợ lý AI (MCP)', icon: <Bot size={16} strokeWidth={1.85} aria-hidden="true" /> },
       ],
     },
   ];
@@ -671,6 +706,15 @@ function WorkspaceShell() {
               <span>{userEmail || accessEmail}</span>
             </div>
           )}
+          <button
+            type="button"
+            className="nav-btn"
+            onClick={() => openBugReport({ activeTab: tab })}
+            title="Báo lỗi phần mềm, lỗi tách tin ngân hàng hoặc góp ý tính năng"
+          >
+            <Bug size={15} strokeWidth={1.85} aria-hidden="true" />
+            <span>Báo lỗi / Góp ý</span>
+          </button>
           <button
             type="button"
             className="nav-btn"
@@ -780,7 +824,8 @@ function WorkspaceShell() {
         )}
 
         <main id="main-workspace" className="page-container" tabIndex={-1}>
-          <Suspense fallback={<RouteFallback />}>
+          <ErrorBoundary activeTab={tab}>
+            <Suspense fallback={<RouteFallback />}>
             {tab === 'dashboard' && (
               <DashboardView
                 refreshTrigger={refreshTick}
@@ -797,13 +842,14 @@ function WorkspaceShell() {
             )}
             {tab === 'orders' && (
               <PaymentLinksView
+                receivingAccounts={receivingAccounts}
                 refreshTrigger={refreshTick}
-                onNavigate={navigate}
                 onOpenSettings={openSettings}
               />
             )}
             {tab === 'vietqr' && (
               <VietQrView
+                receivingAccounts={receivingAccounts}
                 appTitle={appTitle}
                 refreshTrigger={refreshTick}
                 onNavigate={enabled(prefs, 'qrdisplay') ? navigate : undefined}
@@ -812,6 +858,7 @@ function WorkspaceShell() {
             )}
             {tab === 'qrdisplay' && enabled(prefs,tab) && (
               <QrDisplayView
+                receivingAccounts={receivingAccounts}
                 appTitle={appTitle}
                 refreshTrigger={refreshTick}
                 realtimeStatus={realtimeStatus}
@@ -910,7 +957,8 @@ function WorkspaceShell() {
                 onNavigate={navigate}
               />
             )}
-          </Suspense>
+            </Suspense>
+          </ErrorBoundary>
         </main>
       </div>
 
@@ -958,6 +1006,15 @@ function WorkspaceShell() {
         onCheckNow={() => void checkForUpdates(true)}
         onDismissVersion={handleDismissUpdateVersion}
       />
+      <BugReportModal
+        open={bugModalOpen}
+        initialContext={bugInitialContext}
+        activeTab={tab}
+        upstreamRepo={versionStatus?.upstream_repo}
+        realtimeStatus={realtimeStatus}
+        isOnline={pwa.isOnline}
+        onClose={() => setBugModalOpen(false)}
+      />
     </div>
     </PreferencesContext.Provider>
   );
@@ -998,6 +1055,10 @@ export default function App() {
         </Suspense>
       </ToastProvider>
     );
+  }
+
+  if (pathname === '/staff' || pathname === '/staff/') {
+    return <Suspense fallback={<RouteFallback />}><NamedStaffView /></Suspense>;
   }
 
   if (staffMatch) {

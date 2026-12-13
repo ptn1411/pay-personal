@@ -10,6 +10,10 @@ import { sanitizeReceiptLogoDataUrl } from '../shared/catalog';
 import { formatVND } from '../shared/vietqr';
 import { amountToVietnameseWords } from '../shared/vn-speech';
 
+export function receiptAccountLabel(account: string): string {
+  return `•••• ${account.slice(-4)}`;
+}
+
 export interface ReceiptTemplateMeta {
   id: ReceiptTemplateId;
   name: string;
@@ -879,7 +883,7 @@ export async function renderStyledReceiptBlob(input: StyledReceiptRenderInput): 
     drawKv('Số phiếu:', `#${activeTx.id}`, true, true);
     drawKv('Thời gian:', `${txFormattedDt?.date || ''} ${txFormattedDt?.time || ''}`.trim(), false, true);
     drawKv('Ngân hàng:', activeTx.bank_name, true, false);
-    if (activeTx.account_number) drawKv('Số TK:', activeTx.account_number, false, true);
+    if (activeTx.account_number) drawKv('Số TK:', receiptAccountLabel(activeTx.account_number), false, true);
     if (activeTx.order_id) drawKv('Mã đơn:', activeTx.order_id, true, true);
     if (activeTx.reference_code) drawKv('Mã tham chiếu:', activeTx.reference_code, false, true);
     if (activeTx.sender_name) drawKv('Người gửi:', activeTx.sender_name, false, false);
@@ -1029,7 +1033,7 @@ export async function renderStyledReceiptBlob(input: StyledReceiptRenderInput): 
       ctx.textAlign = 'center';
       ctx.fillStyle = fgSecondary;
       ctx.font = `600 15px ${fonts.body}`;
-      ctx.fillText(`${input.chosenAccount.bank_name} · ${input.chosenAccount.account_number}`, cx + cardW / 2, y);
+      ctx.fillText(`${input.chosenAccount.bank_name} · ${receiptAccountLabel(input.chosenAccount.account_number)}`, cx + cardW / 2, y);
       y += 22;
       ctx.fillStyle = fgPrimary;
       ctx.font = `700 15px ${fonts.mono}`;

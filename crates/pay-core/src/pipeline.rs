@@ -1066,6 +1066,7 @@ pub async fn commit_parsed_transaction(
         parsed,
         settings,
         allow_local,
+        false,
         now_ms,
     )
     .await
@@ -1200,7 +1201,7 @@ async fn resolve_saved_account(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub async fn commit_parsed_transaction_with_source(
+async fn commit_parsed_transaction_with_source(
     db: &dyn DbExecutor,
     channel_str: &str,
     external_event_id: &str,
@@ -1212,10 +1213,12 @@ pub async fn commit_parsed_transaction_with_source(
     parsed: ParsedTransactionResult,
     settings: &AppSettings,
     allow_local: bool,
+    staff_ingress: bool,
     now_ms: i64,
 ) -> Result<CommitTxResult, DbError> {
     let now_iso = epoch_ms_to_iso(now_ms);
     let mut parsed = parsed;
+    let original_number = parsed.account_number.clone();
     resolve_saved_account(db, &mut parsed).await?;
     let event_key = compute_event_key(channel_str, external_event_id, &parsed, now_ms);
 
@@ -1397,22 +1400,42 @@ pub async fn commit_parsed_transaction_with_source(
 
     db.invalidate_dashboard();
     let tx_id = tx_insert.last_row_id;
-    let batch_res = db
-        .batch_query(&[
-            DbStatement::new(
-                "UPDATE inbound_events SET status = 'processed', transaction_id = ?, processed_at = ? WHERE id = ?",
-                vec![
-                    DbValue::Integer(tx_id),
-                    DbValue::Text(now_iso.clone()),
-                    DbValue::Integer(event_row_id),
-                ],
-            ),
-            DbStatement::new(
-                format!("SELECT {TX_SUMMARY_COLUMNS} FROM transactions WHERE id = ?"),
-                vec![DbValue::Integer(tx_id)],
-            ),
-        ])
-        .await?;
+    let mut statements = vec![
+        DbStatement::new(
+            "UPDATE inbound_events SET status = 'processed', transaction_id = ?, processed_at = ? WHERE id = ?",
+            vec![
+                DbValue::Integer(tx_id),
+                DbValue::Text(now_iso.clone()),
+                DbValue::Integer(event_row_id),
+            ],
+        ),
+        DbStatement::new(
+            format!("SELECT {TX_SUMMARY_COLUMNS} FROM transactions WHERE id = ?"),
+            vec![DbValue::Integer(tx_id)],
+        ),
+    ];
+    // Only new, exact bank receipts qualify. Never attest a masked alias, replay,
+    // simulation, universal import or a shared token supplied in the request body.
+    if staff_ingress
+        && tx_type_str == "credit"
+        && !matches!(parsed.bank_code.as_str(), "OTHER" | "CASH")
+        && original_number == parsed.account_number
+        && original_number.as_deref().is_some_and(|n| n.len() >= 7 && n.bytes().all(|c| c.is_ascii_digit()))
+    {
+        statements.push(DbStatement::new(
+            "INSERT INTO staff_credit_proofs
+        (transaction_id,event_id,account_id,bank_code,account_number,amount,booked_at,received_at)
+      SELECT t.id, e.id, b.id, b.bank_code, b.account_number, t.amount, t.transaction_date, e.received_at
+      FROM transactions t JOIN inbound_events e ON e.transaction_id=t.id
+      JOIN bank_accounts b ON b.bank_code=t.bank_code AND b.account_number=t.account_number
+      WHERE t.id=? AND e.id=? AND e.status='processed' AND e.channel=t.source
+        AND t.source IN ('email','webhook') AND t.transaction_type='credit' AND t.amount>0
+        AND NOT EXISTS (SELECT 1 FROM bank_accounts other WHERE other.bank_code=b.bank_code
+          AND other.account_number=b.account_number AND other.id<>b.id)",
+            vec![DbValue::Integer(tx_id), DbValue::Integer(event_row_id)],
+        ));
+    }
+    let batch_res = db.batch_query(&statements).await?;
 
     let mut created_tx = batch_res
         .get(1)
@@ -1883,6 +1906,7 @@ pub async fn ingest_raw_mime_email(
         parsed,
         &settings,
         env_cfg.allow_local_webhooks,
+        env_cfg.staff_ingress && env_cfg.ingest_origin.is_none(),
         now_ms,
     )
     .await?;
@@ -2153,6 +2177,7 @@ pub async fn ingest_json_email(
         parsed,
         &settings,
         env_cfg.allow_local_webhooks,
+        env_cfg.staff_ingress && env_cfg.ingest_origin.is_none(),
         now_ms,
     )
     .await?;
@@ -2265,6 +2290,7 @@ pub async fn ingest_webhook_json(
                     seg_parsed,
                     &settings,
                     env_cfg.allow_local_webhooks,
+                    env_cfg.staff_ingress && env_cfg.ingest_origin.is_none(),
                     now_ms,
                 )
                 .await?;
@@ -2389,6 +2415,7 @@ pub async fn ingest_webhook_json(
         parsed,
         &settings,
         env_cfg.allow_local_webhooks,
+        env_cfg.staff_ingress && env_cfg.ingest_origin.is_none(),
         now_ms,
     )
     .await?;
@@ -2883,6 +2910,7 @@ pub async fn ingest_universal_payload_full(
         eval_res.final_parsed,
         &settings,
         env_cfg.allow_local_webhooks,
+        false,
         now_ms,
     )
     .await?;

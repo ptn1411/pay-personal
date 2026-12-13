@@ -48,7 +48,7 @@ export function StaffPortalView({ staffToken }: { staffToken: string }) {
   const [selectedAccId, setSelectedAccId] = useState<number | ''>('');
   const [qrAmount, setQrAmount] = useState(100_000);
   const [qrNote, setQrNote] = useState(() => `DH${Math.floor(1000 + Math.random() * 9000)}`);
-  const [qrDataUrl, setQrDataUrl] = useState('');
+  const [qrImage, setQrImage] = useState({ payload: '', url: '' });
   const [counterPayment, setMatchedPaidTx] = useState<CounterPayment>(null);
   const matchedPaidTx = counterPayment === 'review' ? null : counterPayment;
   const [pushSupported] = useState(() => isWebPushSupported());
@@ -171,34 +171,34 @@ export function StaffPortalView({ staffToken }: { staffToken: string }) {
   };
 
 
-  useEffect(() => {
-    if (!chosenAccount) {
-      setQrDataUrl('');
-      return;
-    }
+  const qrPayload = useMemo(() => {
+    if (!chosenAccount) return '';
     const bank = findBank(chosenAccount.bank_code) || VIETQR_BANKS[0];
     try {
-      const payload = generateVietQRPayload({
+      return generateVietQRPayload({
         bin: bank.bin,
         accountNumber: chosenAccount.account_number,
         amount: qrAmount > 0 ? qrAmount : undefined,
         addInfo: qrNote.trim() || undefined,
       });
-      let cancelled = false;
-      void QRCode.toDataURL(payload, {
-        margin: 1,
-        width: 260,
-        color: { dark: '#0b1426', light: '#ffffff' },
-      }).then((url) => {
-        if (!cancelled) setQrDataUrl(url);
-      });
-      return () => {
-        cancelled = true;
-      };
     } catch {
-      setQrDataUrl('');
+      return '';
     }
   }, [chosenAccount, qrAmount, qrNote]);
+
+  const qrDataUrl = qrImage.payload === qrPayload ? qrImage.url : '';
+  useEffect(() => {
+    if (!qrPayload) return;
+    let active = true;
+    void QRCode.toDataURL(qrPayload, {
+      margin: 1, width: 260, color: { dark: '#0b1426', light: '#ffffff' },
+    }).then((url) => {
+      if (active) setQrImage({ payload: qrPayload, url });
+    }).catch(() => {
+      if (active) notify('Không tạo được mã QR. Kiểm tra lại thông tin chuyển khoản.', 'error');
+    });
+    return () => { active = false; };
+  }, [qrPayload, notify]);
 
   const filteredTxs = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -415,14 +415,14 @@ export function StaffPortalView({ staffToken }: { staffToken: string }) {
                     <label className="field">
                       <span className="field-label">Số tiền cần thu (VND)</span>
                       <input
-                        type="number"
-                        min={0}
-                        step={1000}
+                        type="text"
+                        inputMode="numeric"
+                        placeholder="0"
                         className="input mono"
-                        value={qrAmount}
+                        value={qrAmount ? qrAmount.toLocaleString('vi-VN') : ''}
                         onChange={(e) => {
                           setMatchedPaidTx(null);
-                          setQrAmount(Math.max(0, Number(e.target.value)));
+                          setQrAmount(Number(e.target.value.replace(/\D/g, '').slice(0, 11)));
                         }}
                       />
                       {qrAmount > 0 && (

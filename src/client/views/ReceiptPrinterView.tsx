@@ -37,6 +37,7 @@ import { amountToVietnameseWords } from '../../shared/vn-speech';
 import { api } from '../api';
 import { useToast } from '../components/Toast';
 import {
+  receiptAccountLabel,
   renderStyledReceiptBlob,
   resolveEffectiveStyle,
 } from '../receipt-templates';
@@ -94,6 +95,7 @@ export function ReceiptPrinterView({
     footerNote: 'Cảm ơn Quý khách và hẹn gặp lại!',
   });
 
+  const [txLoadState, setTxLoadState] = useState<'loading' | 'ready' | 'error'>('loading');
   const [recentTxs, setRecentTxs] = useState<TransactionRecord[]>([]);
   const [selectedTxId, setSelectedTxId] = useState<number | ''>(initialTransaction?.id || '');
   const [selectedTx, setSelectedTx] = useState<TransactionRecord | null>(initialTransaction);
@@ -180,6 +182,7 @@ export function ReceiptPrinterView({
         api.listBankAccounts(),
         api.getSettings(),
       ]);
+      setTxLoadState('ready');
       setRecentTxs(txRes.data);
       setAccounts(accRes.data);
       const cfg = setRes?.data;
@@ -214,7 +217,7 @@ export function ReceiptPrinterView({
         setSelectedTx(txRes.data[0]);
       }
     } catch {
-      // non-fatal
+      setTxLoadState('error');
     }
   }, [appTitle, initialTransaction, selectedAccId, selectedTxId]);
 
@@ -574,7 +577,7 @@ export function ReceiptPrinterView({
             {copiedImg ? <Check size={15} aria-hidden="true" /> : <Copy size={15} aria-hidden="true" />}
             <span>{copiedImg ? 'Đã chép ảnh' : 'Chép ảnh'}</span>
           </button>
-          <button type="button" className="btn btn-primary" onClick={() => window.print()}>
+          <button type="button" className="btn btn-primary" disabled={mode === 'transaction' && !activeTx} onClick={() => window.print()}>
             <Printer size={15} aria-hidden="true" />
             <span>In hoá đơn ngay</span>
           </button>
@@ -648,7 +651,10 @@ export function ReceiptPrinterView({
                       setSelectedTx(hit);
                     }}
                   >
-                    {recentTxs.length === 0 && <option value="">Chưa có giao dịch</option>}
+                    {selectedTx && !recentTxs.some((tx) => tx.id === selectedTx.id) && (
+                      <option value={selectedTx.id}>#{selectedTx.id} · {selectedTx.bank_name} · {formatVND(selectedTx.amount)}</option>
+                    )}
+                    {!recentTxs.length && !selectedTx && <option value="">{txLoadState === 'loading' ? 'Đang tải giao dịch…' : txLoadState === 'error' ? 'Không tải được giao dịch' : 'Chưa có giao dịch'}</option>}
                     {recentTxs.map((t) => (
                       <option key={t.id} value={t.id}>
                         #{t.id} · {t.bank_name} · {t.transaction_type === 'debit' ? '-' : '+'}
@@ -742,7 +748,7 @@ export function ReceiptPrinterView({
                       <input
                         className="input"
                         style={{ paddingLeft: 32 }}
-                        placeholder="Gõ tìm tên món / dịch vụ hoặc mã (nhấn Enter để chọn món đầu tiên)..."
+                        placeholder="Tìm tên món hoặc mã"
                         value={catalogQuery}
                         onChange={(e) => setCatalogQuery(e.target.value)}
                         onKeyDown={(e) => {
@@ -812,26 +818,31 @@ export function ReceiptPrinterView({
                           <input
                             className="input"
                             placeholder="Tên món / dịch vụ"
+                            aria-label="Tên món / dịch vụ"
                             value={it.name}
                             onChange={(e) => updateBillRow(it.id, { name: e.target.value })}
                           />
-                          <input
-                            type="number"
-                            min={1}
-                            className="input mono"
-                            aria-label="Số lượng"
-                            value={it.qty}
-                            onChange={(e) => updateBillRow(it.id, { qty: Math.max(1, Number(e.target.value)) })}
-                          />
-                          <input
-                            type="number"
-                            min={0}
-                            step={1000}
-                            className="input mono"
-                            aria-label="Đơn giá"
-                            value={it.price}
-                            onChange={(e) => updateBillRow(it.id, { price: Math.max(0, Number(e.target.value)) })}
-                          />
+                          <label className="field">
+                            <span className="field-label">Số lượng</span>
+                            <input
+                              type="number"
+                              min={1}
+                              className="input mono"
+                              value={it.qty}
+                              onChange={(e) => updateBillRow(it.id, { qty: Math.max(1, Number(e.target.value)) })}
+                            />
+                          </label>
+                          <label className="field">
+                            <span className="field-label">Đơn giá (₫)</span>
+                            <input
+                              type="number"
+                              min={0}
+                              step={1000}
+                              className="input mono"
+                              value={it.price}
+                              onChange={(e) => updateBillRow(it.id, { price: Math.max(0, Number(e.target.value)) })}
+                            />
+                          </label>
                           <button
                             type="button"
                             className="btn btn-sm btn-ghost"
@@ -1028,19 +1039,6 @@ export function ReceiptPrinterView({
                   <span>KHỚP {formatVND(realtimeMatchedTx.amount)}</span>
                 </span>
               )}
-              <button
-                type="button"
-                className="btn btn-sm"
-                disabled={exportBusy !== null || (mode === 'transaction' && !activeTx)}
-                onClick={() => void handleDownloadReceiptImage()}
-              >
-                <Download size={13} aria-hidden="true" />
-                <span>Tải ảnh</span>
-              </button>
-              <button type="button" className="btn btn-sm btn-primary" onClick={() => window.print()}>
-                <Printer size={13} aria-hidden="true" />
-                <span>In ngay</span>
-              </button>
             </div>
           </div>
 
@@ -1136,7 +1134,7 @@ export function ReceiptPrinterView({
                     {activeTx.account_number && (
                       <div className="r-kv">
                         <span>Số TK:</span>
-                        <span className="mono">{activeTx.account_number}</span>
+                        <span className="mono">{receiptAccountLabel(activeTx.account_number)}</span>
                       </div>
                     )}
                     {activeTx.order_id && (
@@ -1263,7 +1261,7 @@ export function ReceiptPrinterView({
                       <div className="r-qr-block">
                         <img src={billQrDataUrl} alt="Mã VietQR thanh toán" width={140} height={140} />
                         <div className="r-sub">
-                          {chosenAccount.bank_name} · <span className="mono">{chosenAccount.account_number}</span>
+                          {chosenAccount.bank_name} · <span className="mono">{receiptAccountLabel(chosenAccount.account_number)}</span>
                         </div>
                         <div className="r-sub">
                           Nội dung: <strong className="mono">{billNumber}</strong>

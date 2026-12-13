@@ -5,7 +5,8 @@ use http::{header, HeaderMap, Method, StatusCode, Uri};
 use pay_core::catalog::{inspect_catalog_payload, sanitize_catalog_mapping};
 use pay_core::crypto::sha256_hex;
 use pay_core::db::{
-    consume_action_rate_limit, ensure_schema, get_settings, resolve_runtime_secrets,
+    consume_action_rate_limit, ensure_schema, epoch_ms_to_iso, get_settings,
+    get_universal_parser_config, resolve_runtime_secrets, DbError, DbExecutor, DbValue,
 };
 use pay_core::matches_if_none_match;
 use pay_core::openai_compat::{
@@ -13,6 +14,7 @@ use pay_core::openai_compat::{
 };
 use pay_core::parser::parse_bank_notification;
 use pay_core::types::{AiProviderMode, AppSettings};
+use pay_core::version::{normalize_upstream_repo, APP_VERSION};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -131,6 +133,65 @@ pub async fn get_system_version(
 
     let status = check_system_version(&state.env, force).await;
     json_response(&json!({ "data": status }), StatusCode::OK, &[])
+}
+
+// This snapshot can be included in a user-generated issue. Only expose counts
+// and explicitly selected configuration flags, never settings or event rows.
+async fn diagnostic_snapshot(state: &AppState, db: &D1Executor) -> Result<Value, DbError> {
+    let ts = now_ms();
+    let iso = epoch_ms_to_iso(ts);
+    let cfg = state.env.runtime_env_config();
+    let settings = get_settings(db, &cfg, &iso, &mut fill_random_bytes).await?;
+    let parser = get_universal_parser_config(db, &iso, ts).await?;
+    let cutoff = epoch_ms_to_iso(ts - 86_400_000);
+    let counts = db
+        .query_one(
+            "SELECT
+              (SELECT COUNT(*) FROM bank_accounts) AS bank_accounts_count,
+              (SELECT COUNT(*) FROM webhooks WHERE is_active=1) AS active_webhooks_count,
+              (SELECT COUNT(*) FROM webhook_deliveries WHERE status IN ('pending','dead')
+                AND created_at >= ?) AS failed_deliveries_24h,
+              (SELECT COUNT(*) FROM inbound_events WHERE status='skipped'
+                AND received_at >= ?) AS skipped_inbound_24h",
+            &[DbValue::Text(cutoff.clone()), DbValue::Text(cutoff)],
+        )
+        .await?
+        .ok_or_else(|| DbError("Missing diagnostic counters".into()))?;
+    let mut snapshot = json!({
+        "app_version": APP_VERSION,
+        "upstream_repo": normalize_upstream_repo(state.env.str_opt("UPSTREAM_REPO").as_deref()),
+        "generated_at": iso,
+        "fts5_active": ensure_schema(db, &iso).await?,
+        "strict_email_whitelist": settings.strict_email_whitelist,
+        "allowed_senders_count": settings.allowed_email_senders.len(),
+        "ai_provider": settings.ai_provider,
+        "ai_fallback_enabled": settings.ai_fallback_enabled,
+        "universal_builtin_fallback": parser.builtin_fallback_enabled,
+        "universal_active_rules_count": parser.rules.iter().filter(|r| r.enabled).count(),
+        "universal_total_rules_count": parser.rules.len(),
+        "mcp_enabled": settings.mcp_enabled,
+        "staff_viewer_enabled": settings.staff_viewer_enabled,
+        "edge_capabilities": state.env.edge_capabilities(),
+    });
+    snapshot.as_object_mut().unwrap().extend(counts);
+    Ok(snapshot)
+}
+
+#[worker::send]
+pub async fn get_system_diagnostics(
+    State(state): State<AppState>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+) -> Response<Body> {
+    let ctx = match require_admin(&state, &method, &uri, &headers).await {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    match diagnostic_snapshot(&state, &ctx.db).await {
+        Ok(data) => json_response(&json!({ "data": data }), StatusCode::OK, &[]),
+        Err(_) => error_json(StatusCode::INTERNAL_SERVER_ERROR, "Không thể lấy chẩn đoán hệ thống."),
+    }
 }
 
 #[worker::send]

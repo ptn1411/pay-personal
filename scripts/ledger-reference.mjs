@@ -31,33 +31,28 @@ export function ledgerReference(arg) {
   const read = (base, file) => readFileSync(join(base, file), 'utf8').replace(/\r\n/g, '\n');
   const pkg = (base) => JSON.parse(read(base, 'package.json'));
   assert.equal(pkg(dir).name, pkg(root).name, 'Wrong reference project');
-  assert.equal(pkg(dir).version, pkg(root).version, 'Mismatched release versions');
+  assert.equal(pkg(dir).version, sha === baseline ? '1.4.0' : pkg(root).version, 'Mismatched release versions');
   assert.equal(JSON.parse(read(dir, 'wrangler.jsonc')).main, 'src/worker/index.ts', 'Expected TS worker');
 
   const migrations = (base) => readdirSync(join(base, 'migrations')).filter((n) => n.endsWith('.sql')).sort();
   const ts = migrations(dir);
   const rust = migrations(root);
-  // The same device inbox follows the TS-only cashier pilot. Verify both
-  // versions before comparing the shared ledger, including on Windows.
-  const checkInbox = (base, files, name) => {
-    assert.equal(files.at(-1), name, 'Unexpected device migration order');
+  // Rust shipped the iPhone tables first. Compare the two reviewed migrations
+  // independently before checking the shared, ordered ledger history.
+  function checkLast(base, files, name, expected) {
+    assert.equal(files.at(-1), name, 'Unexpected migration order');
     const digest = createHash('sha256').update(read(base, join('migrations', name))).digest('hex');
-    assert.equal(digest, iphoneMigration, 'Unreviewed iPhone migration');
+    assert.equal(digest, expected, 'Unreviewed migration: ' + name);
     files.pop();
-  };
-  checkInbox(root, rust, '0016_iphone_devices.sql');
-  if (sha !== baseline) checkInbox(dir, ts, '0017_iphone_devices.sql');
-  // Only the reviewed 0014 -> 0015 transition supports one-way import.
+  }
+  checkLast(root, rust, '0017_staff_accounts.sql', staffMigration);
+  checkLast(root, rust, '0016_iphone_devices.sql', iphoneMigration);
+  if (sha !== baseline) {
+    checkLast(dir, ts, '0017_iphone_devices.sql', iphoneMigration);
+    checkLast(dir, ts, '0016_staff_accounts.sql', staffMigration);
+  }
   const allocations = rust.length === 15 && rust[14] === '0015_payment_allocations.sql';
   const legacy = sha === baseline && ts.length === 14 && allocations;
-  // Paired 0015 ledgers may also have the reviewed, TS-only cashier pilot.
-  // Do not accept arbitrary files with the same name, or claim cashier parity.
-  if (allocations && ts.length === 16 && ts[15] === '0016_staff_accounts.sql') {
-    const digest = createHash('sha256').update(read(dir, join('migrations', ts[15]))).digest('hex');
-    assert.equal(digest, staffMigration, 'Unreviewed TypeScript-only staff migration');
-    ts.pop();
-    console.log('TS-only staff 0016 present: checking shared ledger operations only, not staff parity.');
-  }
   assert.deepEqual(legacy ? rust.slice(0, 14) : rust, ts, 'Incompatible migration history');
   for (const name of ts) {
     const file = join('migrations', name);

@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft,
+  Bug,
   CheckSquare,
   Inbox,
   Mail,
@@ -18,6 +19,7 @@ import { mailPreview, type StoredMail } from '../../shared/mail';
 import type { InboundEventRecord } from '../../shared/types';
 import { api } from '../api';
 import { CopyButton, CopyChip, useToast } from '../components/Toast';
+import { openBugReport } from '../error-tracker';
 import { formatShortDateTime, isTrustedGoogleConfirmUrl, StatusBadge } from './DashboardView';
 
 function channelLabel(channel: string): string {
@@ -673,6 +675,23 @@ export function MailboxView({
                           >
                             <FlaskConical size={13} aria-hidden="true" />
                             <span>Thử quy tắc tách tin</span>
+                          </button>
+                          <button
+                            type="button"
+                            className="btn btn-sm"
+                            onClick={() =>
+                              openBugReport({
+                                category: 'parser_mismatch',
+                                title: `Không tách được tin từ ${from}`,
+                                sourceChannel: isEmail ? 'email' : 'webhook',
+                                sender: from,
+                                sampleText: `Subject: ${subject}\n\n${bodyText}`,
+                                parsedSummary: detail.error_message || `status=${detail.status}`,
+                              })
+                            }
+                          >
+                            <Bug size={13} aria-hidden="true" />
+                            <span>Báo mẫu tin lỗi</span>
                           </button>
                         </>
                       ) : null}

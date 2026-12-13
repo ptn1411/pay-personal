@@ -2,7 +2,7 @@ import { StatementImport } from '../components/StatementImport';
 import { ManualTransaction } from '../components/ManualTransaction';
 import { CloseoutButton } from '../components/Closeout';
 import { TagFilters, TagBadges } from '../components/TransactionTags';
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Download,
   RefreshCw,
@@ -38,6 +38,8 @@ function isoDateOffset(daysOffset: number): string {
 export function TransactionsView({ onChanged, onInspectTransaction, refreshTrigger }: TransactionsViewProps) {
   const [items, setItems] = useState<TransactionRecord[]>([]);
   const [total, setTotal] = useState(0);
+  const latestRequest = useRef(0);
+  const [pageSize, setPageSize] = useState(30);
   const [page, setPage] = useState(1);
   const [loading, setLoading] = useState(true);
   const [showImport, setShowImport] = useState(false);
@@ -62,11 +64,12 @@ export function TransactionsView({ onChanged, onInspectTransaction, refreshTrigg
   const { notify } = useToast();
 
   const load = useCallback(async () => {
+    const request = ++latestRequest.current;
     setLoading(true);
     try {
       const res = await api.listTransactions({
         page,
-        limit: 30,
+        limit: pageSize,
         search: search || undefined,
         tag_ids: tagId || undefined,
         tag_mode: tagId ? tagMode : undefined,
@@ -78,17 +81,20 @@ export function TransactionsView({ onChanged, onInspectTransaction, refreshTrigg
         date_from: dateFrom || undefined,
         date_to: dateTo || undefined,
       });
+      if (request !== latestRequest.current) return;
       setItems(res.data);
       setTotal(res.total);
     } catch (err) {
+      if (request !== latestRequest.current) return;
       notify(err instanceof Error ? err.message : 'Lỗi tải danh sách giao dịch', 'error');
     } finally {
-      setLoading(false);
+      if (request === latestRequest.current) setLoading(false);
     }
-  }, [page, search, bankCode, txType, source, whStatus, dateFrom, dateTo, tagId, tagMode, visibility, notify]);
+  }, [pageSize, page, search, bankCode, txType, source, whStatus, dateFrom, dateTo, tagId, tagMode, visibility, notify]);
 
   useEffect(() => {
     void load();
+    return () => { latestRequest.current++; };
   }, [load, refreshTrigger]);
 
   useEffect(() => { setSelectedIds([]); setConfirmBulkDelete(false); }, [load]);
@@ -194,7 +200,8 @@ export function TransactionsView({ onChanged, onInspectTransaction, refreshTrigg
     Boolean,
   ).length;
   const hasFilters = Boolean(tagId || visibility || search || bankCode || txType || source || whStatus || dateFrom || dateTo);
-  const totalPages = Math.max(1, Math.ceil(total / 30));
+  const totalPages = Math.max(1, Math.ceil(total / pageSize));
+  const showStatus = items.some((tx) => tx.webhook_status !== 'no_endpoint');
   const allChecked = items.length > 0 && items.every((t) => selectedIds.includes(t.id));
 
   const periodChips: Array<{ key: Exclude<QuickPeriod, 'custom'>; label: string }> = [
@@ -441,7 +448,7 @@ export function TransactionsView({ onChanged, onInspectTransaction, refreshTrigg
               Tìm thấy <strong className="mono">{total.toLocaleString('vi-VN')}</strong> giao dịch
             </span>
             <span>
-              Tổng trang hiện tại:{' '}
+              Thu chi trên trang này:{' '}
               <strong className="amount-credit">+{formatVND(pageSubtotals.credit)}</strong>
               {pageSubtotals.debit > 0 && (
                 <>
@@ -643,7 +650,7 @@ export function TransactionsView({ onChanged, onInspectTransaction, refreshTrigg
                     <th>Mã đơn &amp; Nội dung chuyển khoản</th>
                     <th className="align-right">Số tiền</th>
                     <th>Nguồn</th>
-                    <th>Trạng thái</th>
+                    {showStatus && <th>Trạng thái</th>}
                   </tr>
                 </thead>
                 <tbody>
@@ -702,6 +709,7 @@ export function TransactionsView({ onChanged, onInspectTransaction, refreshTrigg
                           <div style={{ display: 'flex', alignItems: 'center', gap: 7, flexWrap: 'wrap' }}>
                             {tx.order_id && <CopyChip value={tx.order_id} label="mã đơn" stopPropagation />}
                             <span
+                              title={tx.description || undefined}
                               style={{
                                 color: 'var(--ink-secondary)',
                                 overflow: 'hidden',
@@ -726,9 +734,7 @@ export function TransactionsView({ onChanged, onInspectTransaction, refreshTrigg
                             {transactionSourceLabel(tx.source)}
                           </span>
                         </td>
-                        <td>
-                          <StatusBadge status={tx.webhook_status} />
-                        </td>
+                        {showStatus && <td><StatusBadge status={tx.webhook_status} /></td>}
                       </tr>
                     );
                   })}
@@ -739,9 +745,10 @@ export function TransactionsView({ onChanged, onInspectTransaction, refreshTrigg
         )}
 
         {/* Pagination */}
-        {totalPages > 1 && (
+        {total > 0 && (
           <div
             style={{
+              flexWrap: 'wrap', gap: 8,
               padding: '12px 18px',
               borderTop: '1px solid var(--border-subtle)',
               display: 'flex',
@@ -750,6 +757,16 @@ export function TransactionsView({ onChanged, onInspectTransaction, refreshTrigg
               background: 'var(--bg-subtle)',
             }}
           >
+            <label>Số dòng mỗi trang{' '}
+              <select className="select" style={{ width: 'auto' }} value={pageSize} onChange={(e) => {
+                setPageSize(Number(e.target.value));
+                setPage(1);
+                setSelectedIds([]);
+                setConfirmBulkDelete(false);
+              }}>
+                {[10, 30, 50, 100].map((size) => <option key={size} value={size}>{size}</option>)}
+              </select>
+            </label>
             <span style={{ fontSize: '12.5px', color: 'var(--ink-secondary)' }} className="tabular">
               Trang <strong className="mono">{page}</strong> / <span className="mono">{totalPages}</span>
             </span>

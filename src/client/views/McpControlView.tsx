@@ -534,15 +534,15 @@ export function McpControlView({
   const loadAll = useCallback(async () => {
     setLoadingRegistry(true);
     try {
-      const [setRes, toolsRes, resRes, promptsRes, sessionsRes, clientsRes] = await Promise.all([
-        api.getSettings(),
+      const setRes = await api.getSettings();
+      setSettings(setRes.data);
+      const [toolsRes, resRes, promptsRes, sessionsRes, clientsRes] = await Promise.all([
         api.callMcpRpc({ jsonrpc: '2.0', id: 1, method: 'tools/list' }),
         api.callMcpRpc({ jsonrpc: '2.0', id: 2, method: 'resources/list' }),
         api.callMcpRpc({ jsonrpc: '2.0', id: 3, method: 'prompts/list' }),
         api.listMcpOauthSessions().catch(() => ({ data: [] as McpOauthSessionRecord[] })),
         api.listMcpOauthClients().catch(() => ({ data: [] as McpOauthClientRecord[] })),
       ]);
-      setSettings(setRes.data);
       const tResult = (toolsRes.result || {}) as { tools?: McpToolItem[] };
       const rResult = (resRes.result || {}) as { resources?: McpResourceItem[] };
       const pResult = (promptsRes.result || {}) as { prompts?: McpPromptItem[] };
@@ -1137,6 +1137,17 @@ export function McpControlView({
 
   const readCount = tools.filter((t) => t.annotations?.readOnlyHint).length;
   const writeCount = tools.length - readCount;
+  const registrySummary = loadingRegistry ? 'Đang tải danh sách công cụ…'
+    : !settings?.mcp_enabled ? 'Kết nối trợ lý AI đang tắt'
+    : `${tools.length} công cụ (${readCount} xem · ${writeCount} cấu hình) · ${resources.length} tài nguyên · ${prompts.length} hướng dẫn`;
+
+  if (!settings) {
+    return <section className="panel panel-body">
+      <h1>Trợ lý AI quản lý cửa hàng</h1>
+      {loadingRegistry ? <div className="skeleton load-placeholder" role="status" aria-label="Đang tải cấu hình trợ lý AI" />
+        : <button type="button" className="btn" onClick={() => void loadAll()}>Tải lại cấu hình</button>}
+    </section>;
+  }
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 18 }}>
@@ -1177,7 +1188,7 @@ export function McpControlView({
               <input
                 type="checkbox"
                 disabled={savingToggle || !settings}
-                checked={settings?.mcp_enabled ?? true}
+                checked={!!settings.mcp_enabled}
                 onChange={(e) => void handleToggleSetting({ mcp_enabled: e.target.checked })}
               />
             </label>
@@ -1374,12 +1385,12 @@ export function McpControlView({
                     whiteSpace: 'pre',
                   }}
                 >
-                  {configSnippet}
+                  {mcpKey && !showKey ? configSnippet.replace(mcpKey, '••••••••') : configSnippet}
                 </pre>
 
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
                   <span style={{ fontSize: '12px', color: 'var(--ink-muted)' }}>
-                    Sẵn sàng: {tools.length} lệnh ({readCount} xem · {writeCount} cấu hình) · {resources.length} dữ liệu · {prompts.length} hướng dẫn
+                    {registrySummary}
                   </span>
                   <CopyButton
                     value={configSnippet}
@@ -1415,7 +1426,7 @@ export function McpControlView({
                 })}
               </div>
               <div style={{ fontSize: '12px', color: 'var(--ink-muted)' }}>
-                Sẵn sàng: {tools.length} lệnh ({readCount} xem · {writeCount} cấu hình) · {resources.length} tài nguyên · {prompts.length} hướng dẫn.
+                {registrySummary}
               </div>
             </div>
           </div>
@@ -1515,7 +1526,7 @@ export function McpControlView({
           <div>
             <h2 style={{ display: 'flex', alignItems: 'center', gap: 7 }}>
               <SlidersHorizontal size={16} aria-hidden="true" />
-              <span>Nhóm công cụ AI (Tool Groups)</span>
+              <span>Nhóm công cụ AI</span>
             </h2>
             <p className="panel-sub">
               Bật đúng nhóm công cụ cần dùng để giảm tải ngữ cảnh cho ChatGPT / Claude và giới hạn phạm vi thao tác của AI.
@@ -1523,7 +1534,7 @@ export function McpControlView({
           </div>
           <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
             <span className="badge badge-brand mono">
-              {tools.length > 0 ? tools.length : enabledGroupStats.toolCount}/28 công cụ đang mở
+              {loadingRegistry ? 'Đang tải…' : `${settings.mcp_enabled ? tools.length : 0} công cụ đang mở`}
             </span>
             <span className="badge badge-neutral mono">
               ~{enabledGroupStats.approxTokens.toLocaleString('vi-VN')} tokens
@@ -1542,9 +1553,9 @@ export function McpControlView({
                 type="button"
                 className={`filter-chip${disabledToolGroups.length === 0 ? ' is-active' : ''}`}
                 disabled={savingToolGroups || !settings}
-                onClick={() => void applyDisabledToolGroups([], 'Bật tất cả (28)')}
+                onClick={() => void applyDisabledToolGroups([], 'Bật tất cả các nhóm')}
               >
-                Bật tất cả (28)
+                Bật tất cả các nhóm
               </button>
               <button
                 type="button"
@@ -2018,27 +2029,23 @@ export function McpControlView({
         </div>
 
         <div className="panel-body">
-          <div className="grid-2" style={{ alignItems: 'start' }}>
+          <div className="mcp-explorer">
             {/* Left: Tools & Resources Picker */}
             <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
               <input
                 className="input"
-                placeholder="Tìm lệnh AI (VD: receipt, halftone, alerts, vietqr, đơn hàng)..."
+                placeholder="Tìm theo tên hoặc mô tả lệnh"
                 value={toolSearch}
                 onChange={(e) => setToolSearch(e.target.value)}
                 aria-label="Tìm lệnh AI"
               />
 
-              <div
-                style={{
-                  display: 'flex',
-                  flexDirection: 'column',
-                  gap: 6,
-                  maxHeight: 380,
-                  overflowY: 'auto',
-                  paddingRight: 4,
-                }}
-              >
+              <div className="mcp-tool-list">
+                {!filteredTools.length && (
+                  <p className="panel-sub" role="status">
+                    {loadingRegistry ? 'Đang tải danh sách lệnh…' : 'Không tìm thấy lệnh phù hợp.'}
+                  </p>
+                )}
                 {filteredTools.map((t) => {
                   const active = selectedTool === t.name;
                   const isRead = Boolean(t.annotations?.readOnlyHint);
@@ -2047,6 +2054,7 @@ export function McpControlView({
                       key={t.name}
                       type="button"
                       onClick={() => selectTool(t.name)}
+                      aria-pressed={active}
                       className="flat-well"
                       style={{
                         textAlign: 'left',

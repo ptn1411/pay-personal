@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   Volume2,
   Play,
@@ -74,7 +74,8 @@ export function VoiceAnnouncerView({
   const player = useSpeechPlayer();
   const [audioUnlocked, setAudioUnlocked] = useState(false);
   const [wakeLockActive, setWakeLockActive] = useState(false);
-  const [recentTxs, setRecentTxs] = useState<TransactionRecord[]>([]);
+  const [creditTxs, setCreditTxs] = useState<TransactionRecord[] | null>(null);
+  const [recentError, setRecentError] = useState(false);
   const [sampleAmount, setSampleAmount] = useState(284416);
   const [sampleBank, setSampleBank] = useState('MoMo');
   const [sampleOrder, setSampleOrder] = useState('DH1024');
@@ -115,10 +116,12 @@ export function VoiceAnnouncerView({
   }, []);
 
   useEffect(() => {
-    void api
-      .listTransactions({ page: 1, limit: 15 })
-      .then((res) => setRecentTxs(res.data))
-      .catch(() => {});
+    let active = true;
+    setRecentError(false);
+    void api.listTransactions({ page: 1, limit: 15, type: 'credit' })
+      .then((res) => { if (active) setCreditTxs(res.data); })
+      .catch(() => { if (active) setRecentError(true); });
+    return () => { active = false; };
   }, [refreshTrigger, lastRealtimeTx?.id]);
 
   const handleActivateSpeaker = async () => {
@@ -264,7 +267,7 @@ export function VoiceAnnouncerView({
         const sub = await subscribeDevicePush(keyRes.data.public_key);
         await api.subscribeWebPush(sub);
         setPushActive(true);
-        notify('Đã bật thông báo đẩy màn hình khoá (Web Push PWA)', 'ok');
+        notify('Đã bật thông báo đẩy màn hình khoá', 'ok');
       }
     } catch (err) {
       notify(err instanceof Error ? err.message : 'Không thể cấu hình Web Push', 'error');
@@ -293,11 +296,6 @@ export function VoiceAnnouncerView({
       order_id: sampleOrder,
     },
     { includeBank: prefs.includeBank, includeOrder: prefs.includeOrder },
-  );
-
-  const creditTxs = useMemo(
-    () => recentTxs.filter((tx) => tx.transaction_type === 'credit'),
-    [recentTxs],
   );
 
   return (
@@ -343,7 +341,7 @@ export function VoiceAnnouncerView({
               <h2>Điều khiển loa &amp; Giọng đọc</h2>
             </div>
             <span className={audioUnlocked && (prefs.voiceEnabled || prefs.chimeEnabled) ? 'badge badge-success' : 'badge badge-neutral'}>
-              {audioUnlocked && (prefs.voiceEnabled || prefs.chimeEnabled) ? 'Loa sẵn sàng' : 'Chưa mở khoá loa'}
+              {audioUnlocked && (prefs.voiceEnabled || prefs.chimeEnabled) ? 'Loa sẵn sàng' : (audioUnlocked ? 'Loa đang tắt' : 'Bấm Phát thử để kích hoạt loa')}
             </span>
           </div>
 
@@ -399,7 +397,7 @@ export function VoiceAnnouncerView({
               <div style={{ flex: '1 1 200px' }}>
                 <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontWeight: 600, fontSize: '13.5px' }}>
                   <Bell size={14} aria-hidden="true" />
-                  <span>Thông báo đẩy màn hình khoá (Web Push PWA)</span>
+                  <span>Thông báo đẩy màn hình khoá</span>
                 </div>
                 <div style={{ fontSize: '12px', color: 'var(--ink-secondary)', marginTop: 2 }}>
                   Báo +Số tiền &amp; mã đơn ngay cả khi tắt màn hình (ẩn số dư gốc để bảo mật).
@@ -439,7 +437,7 @@ export function VoiceAnnouncerView({
             <div className="form-grid">
               <label className="field">
                 <span className="field-label">
-                  Nguồn giọng đọc ({googleTtsConfigured ? 'Có Google TTS' : `${nativeVoices.length} giọng máy`})
+                  Nguồn giọng đọc{googleTtsConfigured && ' · Đã kết nối Google'}
                 </span>
                 <select
                   className="select"
@@ -694,16 +692,18 @@ export function VoiceAnnouncerView({
         <section className="panel">
           <div className="panel-header">
             <div>
-              <h2>Tiền về gần đây &amp; Đọc lại</h2>
+              <h2>15 khoản tiền vào gần nhất</h2>
             </div>
             <span className="badge badge-neutral">
               <ShieldCheck size={12} aria-hidden="true" />
-              <span>{creditTxs.length} giao dịch</span>
+              <span>{creditTxs ? `${creditTxs.length} giao dịch` : '—'}</span>
             </span>
           </div>
 
           <div className="panel-body" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-            {creditTxs.length === 0 ? (
+            {recentError ? <p role="alert">Không tải được lịch sử tiền vào. Hãy bấm Làm mới.</p> : !creditTxs ? (
+              <div className="skeleton load-placeholder" role="status" aria-label="Đang tải tiền vào" />
+            ) : creditTxs.length === 0 ? (
               <div className="empty-state">
                 <h3>Chưa có giao dịch tiền vào</h3>
                 <p>Giao dịch chuyển khoản đến sẽ hiện trực tiếp tại đây và tự động phát loa.</p>

@@ -837,6 +837,19 @@ a {
   color: var(--ink-muted);
 }
 
+.grid-2 {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  align-items: start;
+  gap: 18px;
+}
+
+@media (min-width: 1100px) {
+  .grid-2 {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
 .panel-body {
   padding: 18px;
 }
@@ -1147,15 +1160,15 @@ a {
 
 @media (max-width: 760px) {
   .btn {
+    max-width: 100%;
+    height: auto;
     min-height: 42px;
+    padding-block: 7px;
+    white-space: normal;
+    overflow-wrap: anywhere;
   }
   .btn-sm {
     min-height: 36px;
-  }
-  .input,
-  .select {
-    height: 42px;
-    font-size: 15px;
   }
 }
 
@@ -1202,6 +1215,7 @@ a {
   display: flex;
   flex-direction: column;
   gap: 5px;
+  min-width: 0;
 }
 
 .field-label {
@@ -1231,7 +1245,23 @@ a {
 @media (max-width: 680px) {
   .form-grid,
   .form-grid-3 {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@media (max-width: 760px) {
+  .input, .input.mono, .select, .textarea, .textarea.mono {
+    min-width: 0;
+    font-size: 16px;
+  }
+
+  .input, .select {
+    min-height: 42px;
+  }
+
+  .panel-header > *, .tx-filter-toolbar > * {
+    max-width: 100%;
+    min-width: 0;
   }
 }
 
@@ -1239,14 +1269,13 @@ a {
   display: flex;
   align-items: center;
   gap: 8px;
-  flex-wrap: nowrap;
+  flex-wrap: wrap;
   width: 100%;
 }
 
 .tx-filter-search {
-  flex: 1 1 180px;
-  min-width: 150px;
-  max-width: 260px;
+  flex: 1 1 275px;
+  min-width: min(275px, 100%);
 }
 
 .tx-filter-toolbar .segmented,
@@ -1440,6 +1469,79 @@ a {
   text-align: right !important;
 }
 
+.load-placeholder {
+  width: 100%;
+  min-height: 48px;
+}
+
+.payment-links-list {
+  container-type: inline-size;
+}
+
+@container (max-width: 760px) {
+  .payment-link-table,
+  .payment-link-table tbody {
+    display: block;
+    width: 100%;
+  }
+
+  .payment-link-table thead {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
+
+  .payment-link-table tbody tr {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: start;
+    gap: 10px 12px;
+    padding: 16px;
+    border-top: 1px solid var(--border-subtle);
+  }
+
+  .payment-link-table td {
+    padding: 0;
+    border: 0;
+    overflow-wrap: anywhere;
+  }
+
+  .payment-link-table td:nth-child(2),
+  .payment-link-table td:nth-child(3) {
+    grid-column: 1 / -1;
+  }
+
+  .payment-link-table td:nth-child(2) {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  .payment-link-table td:nth-child(4) {
+    grid-area: 1 / 2;
+  }
+
+  .payment-link-table td:nth-child(5),
+  .payment-link-table td:nth-child(6) {
+    align-self: end;
+  }
+
+  .payment-link-table .btn {
+    min-height: 44px;
+    min-width: 44px;
+  }
+}
+
+@media (max-width: 780px) {
+  button.filter-chip, button.cashflow-day-pill, button.color-swatch-btn {
+    min-height: 44px;
+    min-width: 44px;
+  }
+}
+
 /* ─── Badges, Bank Pills & Copy Chips ───────────────────────────────────── */
 .badge {
   display: inline-flex;
@@ -1452,6 +1554,14 @@ a {
   border: 1px solid transparent;
   white-space: nowrap;
   line-height: 1.4;
+}
+
+@media (max-width: 760px) {
+  .badge {
+    max-width: 100%;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
 }
 
 .badge-success {
@@ -1891,6 +2001,30 @@ dialog.modal-box {
   color: var(--danger);
 }
 
+.mcp-explorer {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  align-items: start;
+  gap: 18px;
+  overflow-wrap: anywhere;
+}
+
+.mcp-tool-list {
+  display: grid;
+  grid-auto-rows: max-content;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 6px;
+  max-height: min(380px, 55svh);
+  overflow-y: auto;
+  padding: 3px;
+}
+
+@media (min-width: 1000px) {
+  .mcp-explorer {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
 .raw-details {
   border: 1px solid var(--border-subtle);
   border-radius: var(--radius-md);
@@ -1963,6 +2097,16 @@ dialog.modal-box {
   display: flex;
   gap: 6px;
   align-items: center;
+}
+
+.copy-row > .input {
+  flex: 1 1 0;
+  min-width: 0;
+}
+
+.copy-row > .btn,
+.public-head > .btn {
+  flex-shrink: 0;
 }
 
 /* ─── 7-Day Cashflow SVG Mini-Chart ─────────────────────────────────────── */
@@ -2103,7 +2247,7 @@ dialog.modal-box {
 
 @media (max-width: 960px) {
   .vietqr-layout {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
   }
 }
 
@@ -3107,7 +3251,7 @@ dialog.modal-box {
 
 @media (max-width: 980px) {
   .receipt-workspace {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
   }
 }
 
@@ -3115,12 +3259,18 @@ dialog.modal-box {
   display: grid;
   grid-template-columns: minmax(0, 1fr) 68px 118px 34px;
   gap: 6px;
-  align-items: center;
+  align-items: end;
 }
 
 @media (max-width: 560px) {
   .bill-item-row {
-    grid-template-columns: 1fr 64px 102px 32px;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1.5fr) 40px;
+    padding-block: 8px;
+    border-bottom: 1px solid var(--border-subtle);
+  }
+
+  .bill-item-row > input:first-child {
+    grid-column: 1 / -1;
   }
 }
 
@@ -3356,6 +3506,12 @@ dialog.modal-box {
   flex-direction: column;
   align-items: center;
   text-align: center;
+}
+
+.kiosk-qr-box,
+.kiosk-qr-box img {
+  max-width: 100%;
+  height: auto;
 }
 
 .staff-shell {

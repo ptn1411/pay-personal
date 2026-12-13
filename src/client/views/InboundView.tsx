@@ -19,6 +19,7 @@ import {
   Globe,
   CheckCircle2,
   Save,
+  Bug,
 } from 'lucide-react';
 import type {
   AppSettings,
@@ -27,10 +28,12 @@ import type {
   TransactionRecord,
 } from '../../shared/types';
 import { DEFAULT_AUTHORIZED_EMAIL_SENDERS } from '../../shared/banks';
+import { mailPreview } from '../../shared/mail';
 import { formatVND } from '../../shared/vietqr';
 import { api } from '../api';
 import { ReceiptVisionChecker } from '../components/ReceiptVisionChecker';
 import { CopyButton, CopyChip, useToast } from '../components/Toast';
+import { openBugReport } from '../error-tracker';
 import { BankBadge, formatShortDateTime, isTrustedGoogleConfirmUrl, StatusBadge } from './DashboardView';
 
 interface SimulateResultPayload {
@@ -1539,7 +1542,7 @@ export function InboundView({
                           </span>
                           <strong style={{ fontSize: '13px' }}>{ev.sender || '—'}</strong>
                         </div>
-                        <div className="mobile-tx-desc">{ev.preview || friendlyEventExplanation(ev)}</div>
+                        <div className="mobile-tx-desc">{(ev.channel === 'email' ? mailPreview(ev) : ev.preview) || friendlyEventExplanation(ev)}</div>
                         <div className="mobile-tx-meta mono">
                           <span>{dt.time} · {dt.date}</span>
                         </div>
@@ -1554,6 +1557,27 @@ export function InboundView({
                             {ev.channel === 'email' ? 'Đọc thư' : 'Xem chi tiết'}
                           </button>
                         ) : null}
+                        {!ev.transaction_id &&
+                          ev.status !== 'forward_confirmation' &&
+                          ev.status !== 'duplicate' && (
+                            <button
+                              type="button"
+                              className="btn btn-sm"
+                              onClick={() =>
+                                openBugReport({
+                                  category: 'parser_mismatch',
+                                  title: `Không tách được tin từ ${ev.sender || ev.channel}`,
+                                  sourceChannel: ev.channel,
+                                  sender: ev.sender || '',
+                                  sampleText: ev.payload_json || ev.preview || '',
+                                  parsedSummary: `status=${ev.status}; reason=${friendlyEventExplanation(ev)}`,
+                                })
+                              }
+                            >
+                              <Bug size={13} aria-hidden="true" />
+                              <span>Báo mẫu tin lỗi</span>
+                            </button>
+                          )}
                       </div>
                     </div>
                   );
@@ -1598,7 +1622,7 @@ export function InboundView({
                                 maxWidth: 370,
                               }}
                             >
-                              {ev.preview || <span style={{ color: 'var(--ink-muted)' }}>(Không có nội dung văn bản)</span>}
+                              {(ev.channel === 'email' ? mailPreview(ev) : ev.preview) || <span style={{ color: 'var(--ink-muted)' }}>(Không có nội dung văn bản)</span>}
                             </div>
                           </td>
                           <td>
@@ -1616,6 +1640,27 @@ export function InboundView({
                                   {ev.channel === 'email' ? 'Đọc thư' : 'Xem chi tiết'}
                                 </button>
                               ) : null}
+                              {!ev.transaction_id &&
+                                ev.status !== 'forward_confirmation' &&
+                                ev.status !== 'duplicate' && (
+                                  <button
+                                    type="button"
+                                    className="btn btn-sm"
+                                    onClick={() =>
+                                      openBugReport({
+                                        category: 'parser_mismatch',
+                                        title: `Không tách được tin từ ${ev.sender || ev.channel}`,
+                                        sourceChannel: ev.channel,
+                                        sender: ev.sender || '',
+                                        sampleText: ev.payload_json || ev.preview || '',
+                                        parsedSummary: `status=${ev.status}; reason=${friendlyEventExplanation(ev)}`,
+                                      })
+                                    }
+                                  >
+                                    <Bug size={13} aria-hidden="true" />
+                                    <span>Báo mẫu tin lỗi</span>
+                                  </button>
+                                )}
                             </div>
                           </td>
                         </tr>

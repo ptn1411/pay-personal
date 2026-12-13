@@ -440,6 +440,7 @@ export function WebhooksView({ refreshTrigger = 0 }: { refreshTrigger?: number }
         <section className="panel">
           {loading && !rules.length ? (
             <div style={{ padding: 18, display: 'flex', flexDirection: 'column', gap: 10 }}>
+              <span role="status">Đang tải danh sách nơi nhận báo đơn…</span>
               <div className="skeleton" style={{ height: 44 }} />
               <div className="skeleton" style={{ height: 44 }} />
             </div>

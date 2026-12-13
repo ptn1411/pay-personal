@@ -41,7 +41,7 @@ use crate::env::AppEnv;
 use crate::middleware::{apply_security_headers, error_json, json_response};
 use crate::routes::{
     ai_vision_catalog, data_management, ledger_shared, health_auth, ingest, ledger_admin, mcp, oauth, open_api, public_checkout,
-    iphone, qr_public, realtime_security_push, sepay_pull, staff, universal_parser,
+    iphone, qr_public, realtime_security_push, sepay_pull, named_staff, staff, universal_parser,
 };
 
 #[derive(Clone)]
@@ -147,6 +147,14 @@ pub fn build_router_inner() -> Router {
         // Ingest endpoints
         .route("/api/ingest/webhook", post(ingest::post_ingest_webhook))
         .route("/api/ingest/email", post(ingest::post_ingest_email))
+        // Named sessions do not authorize the shared staff feed, or vice versa.
+        .route("/api/staff/auth/login", post(named_staff::session))
+        .route("/api/staff/auth/me", get(named_staff::session))
+        .route("/api/staff/auth/password", post(named_staff::session))
+        .route("/api/staff/auth/logout", post(named_staff::session))
+        .route("/api/staff/history", get(named_staff::session))
+        .route("/api/admin/staff/users", get(named_staff::admin).post(named_staff::admin))
+        .route("/api/admin/staff/users/{id}/{action}", post(named_staff::admin))
         // Staff feed
         .route("/api/staff/feed", get(staff::get_staff_feed))
         // SePay Pull API parity routes
@@ -338,6 +346,7 @@ pub fn build_router_inner() -> Router {
         .route("/api/parser/logs", get(universal_parser::get_parser_logs))
         // M4: AI, Vision, TTS, Catalog, Updater & Settings AI/Logo endpoints
         .route("/api/system/version", get(ai_vision_catalog::get_system_version))
+        .route("/api/system/diagnostics", get(ai_vision_catalog::get_system_diagnostics))
         .route("/api/tts", get(ai_vision_catalog::get_tts))
         .route(
             "/api/staff/verify-receipt",

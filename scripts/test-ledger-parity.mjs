@@ -5,6 +5,7 @@ import { readFile, readdir } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { checkNamedStaff } from './test-named-staff.mjs';
 import { ledgerReference } from './ledger-reference.mjs';
 
 const reference = ledgerReference(process.argv[2]);
@@ -18,7 +19,7 @@ const { build } = tooling('esbuild');
 const origin = 'https://ledger.test';
 const instances = [];
 
-async function runtime(dir, rust) {
+async function runtime(dir, rust, staff = false) {
   const entry = await build({
     entryPoints: [join(dir, 'src/worker', rust ? 'rust-entry.js' : 'index.ts')],
     platform: 'browser', format: 'esm', target: 'esnext', bundle: true, write: false,
@@ -30,10 +31,12 @@ async function runtime(dir, rust) {
     contents: await readFile(join(dir, 'crates/pay-worker/build/index_bg.wasm')),
   });
   const password = randomUUID();
+  const ingest = randomUUID();
   const mf = new Miniflare(await convertV4MiniflareOptions({
     modules, compatibilityDate: '2026-04-01', compatibilityFlags: ['nodejs_compat'],
     d1Databases: ['DB'], r2Buckets: ['BACKUP_R2'],
-    bindings: { ADMIN_PASSWORD: password, SESSION_SECRET: randomUUID(), INGEST_SECRET: randomUUID() },
+    bindings: { ADMIN_PASSWORD: password, SESSION_SECRET: randomUUID(), INGEST_SECRET: ingest,
+      ...(staff && { STAFF_ACCOUNTS_ENABLED: 'true' }) },
     outboundService: async () => new Response('offline', { status: 503 }),
   }));
   instances.push(mf);
@@ -60,7 +63,7 @@ async function runtime(dir, rust) {
     const { digest } = await api('data/preview', change);
     await api('data/apply', { ...change, digest, confirm: change.operation.toUpperCase(), password });
   }
-  return { db, api, apply, password };
+  return { db, api, apply, password, mf, cookie, ingest, origin };
 }
 
 async function checkFilters({ api }) {
@@ -73,8 +76,12 @@ async function checkFilters({ api }) {
 }
 
 try {
+  const off = await runtime(root, true);
+  await off.api('admin/staff/users', undefined, 404);
+  await off.api('staff/history', undefined, 404);
+  await checkNamedStaff(await runtime(root, true, true));
   const ts = await runtime(reference.dir, false);
-  const rust = await runtime(root, true);
+  const rust = off;
   const prefs = await ts.api('preferences');
   prefs.dashboard_layout.hidden = ['guide'];
   prefs.mobile_quick_nav = [{ id: 'transactions', alias: 'Sổ' }];

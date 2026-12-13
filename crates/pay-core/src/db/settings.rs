@@ -28,6 +28,8 @@ use std::collections::{HashMap, HashSet};
 pub struct RuntimeEnvConfig {
     // Request-local origin set by trusted adapters only, never by webhook JSON.
     pub ingest_origin: Option<&'static str>,
+    // Set only at authenticated bank ingress; never read from payloads.
+    pub staff_ingress: bool,
     pub admin_password: String,
     pub session_secret: String,
     pub ingest_secret: String,

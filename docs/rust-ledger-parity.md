@@ -12,7 +12,7 @@ pnpm run lint:rust
 pnpm run test:ledger --embedded
 ```
 
-Lệnh cuối chạy hai Worker trên Miniflare với hai D1 riêng, dữ liệu giả và kết nối ra ngoài bị chặn. `--embedded` dùng mã TS trong nhánh Rust, **không** chứng minh hai nhánh độc lập tương đương. Build lại WASM sau khi sửa Rust. Bộ kiểm tra dùng đúng `crates/pay-worker/build/index_bg.wasm` và `src/worker/rust-entry.js`.
+Lệnh cuối chạy các Worker trên Miniflare với D1 riêng, dữ liệu giả và kết nối ra ngoài bị chặn. `--embedded` dùng mã TS trong nhánh Rust, **không** chứng minh hai nhánh độc lập tương đương. Build lại WASM sau khi sửa Rust. Bộ kiểm tra dùng đúng `crates/pay-worker/build/index_bg.wasm` và `src/worker/rust-entry.js`.
 
 ### Đối chiếu với TypeScript độc lập
 
@@ -27,7 +27,7 @@ TS_PARITY_SHA="$SHA_TS_DA_DUYET" node scripts/test-ledger-parity.mjs ../typescri
 Có thể truyền cùng SHA vào `ts_sha` khi chạy CI thủ công. Thiếu checkout, sai commit, cây làm việc bẩn, khác phiên bản ứng dụng hoặc SQL không tương thích đều dừng kiểm thử. Không tự lấy HEAD của `main`.
 
 - Với TS mốc 0014 và Rust 0015, chỉ kiểm tra nhập bản sao cũ vào Rust, giữ nguyên bảng cũ và không tự suy diễn phân bổ. Không hạ cấp bản sao mới hay xác nhận tính năng mới bằng bản TS cũ.
-- Khi hai bên có cùng migration sổ giao dịch, kiểm tra khôi phục hai chiều; từ 0015 bao gồm hai khoản thu 100.000 và 50.000 đồng cho một đơn. Trước khi so sánh sổ, kiểm tra SHA-256 cho bảng iPhone (0016 Rust, 0017 TS) và thử nghiệm thu ngân 0016 riêng của TS. Không kiểm tra tính tương đương của tính năng thu ngân qua bài này.
+- Khi hai bên có cùng migration sổ giao dịch, kiểm tra khôi phục hai chiều; từ 0015 bao gồm hai khoản thu 100.000 và 50.000 đồng cho một đơn. Trước khi so sánh sổ, kiểm tra SHA-256 cho bảng iPhone (0016 Rust, 0017 TS) và thu ngân (0017 Rust, 0016 TS). Kiểm thử riêng trên Rust WASM xác nhận phân quyền, đổi mật khẩu, thu hồi phiên và lọc lịch sử theo tài khoản đã giao.
 
 Trong bài thử hai chiều, hệ thống chuyển bản sao từ TypeScript sang Rust, đối chiếu các bảng và SHA-256, thử lọc thẻ, xuất CSV, nhập sao kê, đổi tùy chỉnh và đặt lại riêng nhóm thẻ. Sau đó bản sao Rust được khôi phục sang TypeScript. Danh sách tên miền vẫn thuộc từng môi trường.
 

@@ -1,7 +1,8 @@
 import React, { useEffect, useRef } from 'react';
-import { ExternalLink, RefreshCw, Sparkles, CheckCircle2, X, GitBranch, Users, Heart } from 'lucide-react';
+import { ExternalLink, RefreshCw, Sparkles, CheckCircle2, X, GitBranch, Users, Heart, Bug } from 'lucide-react';
 import type { SystemVersionStatus } from '../../shared/types';
 import { APP_VERSION } from '../../shared/version';
+import { openBugReport } from '../error-tracker';
 
 interface UpdateModalProps {
   open: boolean;
@@ -192,6 +193,20 @@ export function UpdateModal({
                 <Heart size={13} aria-hidden="true" />
                 <span>Donate (MoMo)</span>
               </a>
+              <button
+                type="button"
+                className="btn btn-sm"
+                onClick={() => {
+                  onClose();
+                  openBugReport({
+                    category: 'feedback',
+                    title: `Phản hồi phiên bản v${currentVersion}`,
+                  });
+                }}
+              >
+                <Bug size={13} aria-hidden="true" />
+                <span>Báo lỗi phiên bản này</span>
+              </button>
             </div>
           </div>
         </div>
