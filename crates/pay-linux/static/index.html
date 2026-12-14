@@ -1,0 +1,661 @@
+<!doctype html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<meta name="robots" content="noindex, nofollow">
+<meta name="theme-color" content="#0b1426">
+<title>Pay Personal</title>
+<style>
+:root {
+  --ink:#0f1c31; --muted:#53647b; --edge:#dce4ee; --blue:#155dcc;
+  --navy:#0b1426; --green:#076945; --red:#ac2b36; --canvas:#f4f7fb;
+  font:15px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif;
+  color:var(--ink); background:var(--canvas); font-variant-numeric:tabular-nums;
+}
+* { box-sizing:border-box }
+[hidden], .notice:empty { display:none !important }
+body,h1,h2,p { margin:0 }
+body { overflow-wrap:anywhere }
+h1,h2,.metric b { letter-spacing:-.025em; line-height:1.25 }
+h1 { font-size:1.75rem }
+h2 { font-size:1.17rem }
+a { color:var(--blue); font-weight:600; text-decoration:none }
+a:hover { text-decoration:underline }
+small,.muted { color:var(--muted); font-size:.88rem }
+small { display:block; margin-top:3px; font-weight:400 }
+button,input,select { font:inherit; color:inherit; border-radius:9px; background:white; border:1px solid #c7d3e3 }
+button { display:inline-flex; justify-content:center; align-items:center; gap:7px; padding:9px 15px; min-height:42px; font-size:.93rem; font-weight:600; cursor:pointer }
+button:enabled:hover { background:#eef5ff; border-color:var(--blue) }
+button:disabled { cursor:default; opacity:.55 }
+button.primary { background:var(--blue); border-color:var(--blue); color:white }
+button.primary:enabled:hover { background:#1048a1 }
+:focus-visible { outline:3px solid #3f9afa; outline-offset:3px }
+header { background:var(--navy); color:white }
+.wrap { max-width:1150px; margin:auto; padding-inline:24px }
+.row,.brand,.tools,.detail { display:flex; align-items:center; justify-content:space-between; gap:12px }
+.brand { font-size:1.18rem; font-weight:700; letter-spacing:-.035em; gap:9px; height:68px }
+#logout { border-color:#43506a; color:white; background:#18253a; min-height:38px; padding:7px 12px }
+#logout:hover { background:#2a3a54 }
+main { padding-block:32px 60px }
+.card,dialog { background:white; border:1px solid var(--edge); border-radius:16px; box-shadow:0 3px 7px #13284d06 }
+.card { margin-top:20px }
+.card .heading { padding:20px 22px }
+.positive { color:var(--green) }
+.negative { color:var(--red) }
+.notice { margin-top:15px; border-radius:8px; background:#edf5ff; color:#194786; padding:11px 15px }
+[role=alert] { color:var(--red); background:#fff2f2 }
+.metrics { display:grid; grid-template-columns:repeat(3,1fr); gap:16px }
+.metric { padding:21px 22px; min-width:0; position:relative }
+.metric b { display:block; margin-top:8px; font-size:clamp(1.3rem,2.1vw,1.8rem) }
+.metric span { display:flex; gap:8px; align-items:center; color:var(--muted); font-size:.91rem }
+.metric svg { width:18px; height:18px; stroke:currentColor; fill:none; stroke-width:2; stroke-linecap:round; stroke-linejoin:round }
+.tools { gap:9px; justify-content:start }
+.table { max-height:405px; overflow:auto; border-radius:0 0 16px 16px }
+table { width:100%; border-spacing:0; text-align:left; font-size:.93rem }
+th,td { padding:14px 22px; border-top:1px solid #e7ecf3 }
+th { position:sticky; top:0; z-index:1; background:#f8fafc; font-size:.84rem; font-weight:600; color:var(--muted) }
+td { max-width:255px }
+td:last-child,th:last-child { text-align:right }
+td.empty { padding:27px 22px 32px; text-align:center; color:var(--muted); max-width:none }
+.pill { display:inline-block; background:#eef2f7; color:#475569; font-size:.82rem; font-weight:650; border-radius:20px; padding:4px 10px }
+.pill.ok { background:#e3f8ef; color:var(--green) }
+.pill.wait { background:#fff4d9; color:#864803 }
+.pill.extra { background:#e7effe; color:#164ea9 }
+.copy { font-size:.87rem; color:var(--blue); min-height:36px; padding:6px 10px }
+dialog { width:min(calc(100% - 28px),460px); position:fixed; padding:24px; color:inherit }
+dialog::backdrop { background:#0b142683 }
+form, .stack { display:grid; gap:17px }
+form .tools { justify-content:end }
+label { font-size:.92rem; color:#24364e; font-weight:600; display:block; min-width:0 }
+input:not([type=checkbox]),select { display:block; width:100%; padding:10px 11px; margin-top:6px; font-size:16px; font-weight:400 }
+input[type=checkbox] { width:18px; height:18px; accent-color:var(--blue); margin:0; vertical-align:text-bottom }
+.narrow { width:min(100%,450px); margin:clamp(10px,6vh,70px) auto 0; padding:28px }
+#login h1,#checkout h1 { margin:5px 0; font-size:1.48rem }
+#login button { margin-top:3px; width:100% }
+#checkout { margin-top:0; text-align:center }
+#paymentStatus { margin-bottom:8px }
+#summary { font-size:1.9rem; letter-spacing:-.03em; display:block; margin-top:14px }
+#qr { display:block; margin:auto; width:min(100%,258px); aspect-ratio:1; padding:16px }
+.detail { text-align:left; border-top:1px solid var(--edge); padding:11px 0 }
+.detail strong { display:block }
+#instruction { margin-block:4px 14px }
+#checkStatus { width:100%; margin-top:17px }
+@media(max-width:770px) {
+  .wrap { padding-inline:16px }
+  main { padding-top:22px }
+  .brand { height:60px }
+  .overview { align-items:start; flex-direction:column; gap:15px }
+  .overview .tools,.overview button.primary { width:100% }
+  .overview button { white-space:nowrap }
+  .metrics { grid-template-columns:1fr 1fr; gap:10px; margin-top:16px }
+  .metric,.card .heading { padding:15px }
+  .metric { margin:0 }
+  .metric:last-child { grid-column:1/-1; display:flex; justify-content:space-between; gap:10px; align-items:center; padding-block:10px }
+  .metric:last-child b { margin:0; font-size:1rem }
+  .metric b { font-size:1.08rem }
+  .metric span { gap:4px }
+  .table { max-height:480px }
+  table,tbody,td { display:block }
+  thead { position:absolute; clip-path:inset(50%); width:1px; height:1px; overflow:hidden }
+  tr { display:grid; grid-template-columns:minmax(0,1.2fr) minmax(0,1fr); align-items:center; gap:12px; padding:16px; border-top:1px solid var(--edge) }
+  td { max-width:none; border:0; padding:0 }
+  td:nth-child(even) { text-align:right }
+  .empty { grid-column:1/-1 }
+  td.empty { padding:6px 0 14px }
+  #addAccount { flex-shrink:0; padding-inline:10px }
+  .copy { min-height:40px }
+  .narrow,dialog { padding:20px }
+}
+</style>
+</head>
+<body>
+<header>
+  <div class="wrap row">
+    <div class="brand">
+      <svg width="33" height="33" viewBox="0 0 512 512" aria-hidden="true">
+        <rect x="22" y="22" width="468" height="468" rx="108" fill="none" stroke="#2d78df" stroke-width="27"/>
+        <path d="M142 264l73 74L375 175" stroke="#38bdf8" stroke-width="49" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
+      </svg>Pay Personal
+    </div>
+    <button id="logout" hidden>Đăng xuất</button>
+  </div>
+</header>
+<main class="wrap">
+  <noscript>Vui lòng bật JavaScript để dùng Pay Personal.</noscript>
+  <p id="loading" role="status">Đang tải…</p>
+  <form id="login" method="post" class="card narrow" hidden>
+    <div>
+      <p class="muted">Pay Personal / Linux</p>
+      <h1>Đăng nhập quản trị</h1>
+      <p class="muted">Quản lý tài khoản nhận tiền, tạo liên kết và theo dõi giao dịch.</p>
+    </div>
+    <label>Mật khẩu quản trị<input id="password" type="password" autocomplete="current-password" required></label>
+    <button class="primary" type="submit">Đăng nhập</button>
+    <p role="alert" class="notice" id="loginError"></p>
+  </form>
+
+  <div id="app" hidden>
+    <div class="row overview">
+      <div>
+        <h1>Tổng quan hôm nay</h1>
+        <small id="updated">Theo giờ Việt Nam</small>
+      </div>
+      <div class="tools">
+        <button id="refresh">
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M20 10a8 8 0 1 0-1 7M20 4v6h-6"/>
+          </svg>Làm mới
+        </button>
+        <button id="addLink" class="primary" disabled><span aria-hidden="true">＋</span>Tạo liên kết</button>
+      </div>
+    </div>
+    <p class="notice" role="alert" id="appError"></p>
+    <p class="notice" role="status" id="message"></p>
+    <div class="metrics">
+      <div class="card metric">
+        <span><svg class="positive" viewBox="0 0 24 24" aria-hidden="true"><path d="M19 5 5 19M5 8v11h11"/></svg>Tiền vào</span>
+        <b class="positive" id="credit">…</b>
+      </div>
+      <div class="card metric">
+        <span><svg class="negative" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 19 19 5M8 5h11v11"/></svg>Tiền ra</span>
+        <b id="debit">…</b>
+      </div>
+      <div class="card metric">
+        <span><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 6h12M8 12h12M8 18h12M3 6h.3M3 12h.3M3 18h.3"/></svg>Giao dịch</span>
+        <b id="count">…</b>
+      </div>
+    </div>
+    <section class="card">
+      <div class="row heading"><h2>Tài khoản nhận tiền</h2><button id="addAccount" disabled>Thêm tài khoản</button></div>
+      <div class="table">
+        <table aria-label="Tài khoản nhận tiền">
+          <thead><tr><th>Ngân hàng</th><th>Chủ tài khoản</th></tr></thead>
+          <tbody id="accounts"></tbody>
+        </table>
+      </div>
+    </section>
+    <section class="card">
+      <div class="heading"><h2>Liên kết thanh toán</h2><small id="linkCount"></small></div>
+      <div class="table">
+        <table aria-label="Liên kết thanh toán">
+          <thead><tr><th>Đơn hàng</th><th>Số tiền</th><th>Trạng thái</th><th>Chia sẻ</th></tr></thead>
+          <tbody id="links"></tbody>
+        </table>
+      </div>
+    </section>
+    <section class="card">
+      <div class="heading row">
+        <div><h2>Giao dịch gần đây</h2><small id="txCount"></small></div>
+        <div class="tools" id="pager" hidden>
+          <button id="previous" aria-label="Trang trước">←</button>
+          <button id="next" aria-label="Trang sau">→</button>
+        </div>
+      </div>
+      <div class="table">
+        <table aria-label="Giao dịch gần đây">
+          <thead><tr><th>Giao dịch</th><th>Tài khoản</th><th>Nội dung</th><th>Số tiền</th></tr></thead>
+          <tbody id="transactions"></tbody>
+        </table>
+      </div>
+    </section>
+  </div>
+
+  <section id="checkout" class="card narrow" hidden>
+    <div id="order" hidden>
+      <span class="pill" id="paymentStatus" role="status"></span>
+      <h1 id="orderTitle"></h1>
+      <p class="muted" id="orderCode"></p>
+      <strong id="summary"></strong>
+      <p class="muted" id="progress"></p>
+      <small id="deadline"></small>
+      <div id="transfer" hidden>
+        <img id="qr" alt="Mã VietQR để chuyển khoản" hidden>
+        <div id="details"></div>
+      </div>
+      <p id="instruction"></p>
+    </div>
+    <p class="notice" role="alert" id="checkoutError"></p>
+    <button id="checkStatus">Kiểm tra thanh toán</button>
+  </section>
+</main>
+<dialog id="accountDialog" aria-labelledby="accountHeading">
+  <form id="accountForm" method="post">
+    <h2 id="accountHeading">Thêm tài khoản nhận tiền</h2>
+    <label>Ngân hàng<select id="bank" required></select></label>
+    <label>Số tài khoản<input id="number" inputmode="numeric" minlength="7" maxlength="32" pattern="[0-9]{7,32}" title="Từ 7 đến 32 chữ số" required></label>
+    <label>Chủ tài khoản<input id="holder" maxlength="120" required></label>
+    <label><input type="checkbox" id="isDefault"> Dùng làm tài khoản mặc định</label>
+    <p class="notice" role="alert" id="accountError"></p>
+    <div class="tools"><button type="button">Hủy</button><button type="submit" class="primary">Lưu tài khoản</button></div>
+  </form>
+</dialog>
+<dialog id="linkDialog" aria-labelledby="linkHeading">
+  <form id="linkForm" method="post">
+    <h2 id="linkHeading">Tạo liên kết thanh toán</h2>
+    <label>Nhận vào tài khoản<select id="account" required></select></label>
+    <label>Số tiền (VND)<input id="amount" inputmode="numeric" pattern="[0-9]{1,12}" maxlength="12" required>
+      <small id="formatted">Nhập số tiền bằng đồng, không dùng dấu phân cách.</small>
+    </label>
+    <label>Mã đơn hàng<input id="code" placeholder="Tự tạo nếu bỏ trống" pattern="[a-zA-Z0-9_\-]{1,32}" maxlength="32" title="Chỉ dùng chữ không dấu, số, dấu gạch ngang hoặc gạch dưới"></label>
+    <label>Tiêu đề<input id="title" maxlength="160" placeholder="Không bắt buộc"></label>
+    <label>Thời hạn (phút)<input id="expires" type="number" min="1" max="525600" step="1" inputmode="numeric" value="30" required></label>
+    <p class="notice" role="alert" id="linkError"></p>
+    <div class="tools"><button type="button">Hủy</button><button type="submit" class="primary">Tạo liên kết</button></div>
+  </form>
+</dialog>
+<dialog id="copyDialog" aria-labelledby="copyTitle">
+  <div class="stack">
+    <h2 id="copyTitle">Sao chép thủ công</h2>
+    <input id="copyValue" aria-label="Nội dung cần sao chép" readonly>
+    <button type="button">Đóng</button>
+  </div>
+</dialog>
+<script>
+'use strict';
+const $ = id => document.getElementById(id);
+const money = value => value.toLocaleString('vi-VN') + ' ₫';
+const clock = new Intl.DateTimeFormat('vi-VN', {
+  dateStyle: 'short', timeStyle: 'short', timeZone: 'Asia/Ho_Chi_Minh'
+});
+const date = value => Number.isFinite(Date.parse(value)) ? clock.format(new Date(value)) : '—';
+const labels = {
+  pending: 'Chờ thanh toán', underpaid: 'Thanh toán một phần', paid: 'Đã thanh toán',
+  overpaid: 'Chuyển dư', expired: 'Đã hết hạn', cancelled: 'Đã hủy'
+};
+
+function el(tag, text, css = '') {
+  const node = document.createElement(tag);
+  node.textContent = text;
+  node.className = css;
+  return node;
+}
+
+function setStatus(node, status) {
+  node.textContent = labels[status] || 'Cần kiểm tra';
+  node.className = 'pill ' + ({
+    pending: 'wait', underpaid: 'wait', paid: 'ok', overpaid: 'extra'
+  }[status] || '');
+}
+
+async function request(path, body) {
+  const options = {
+    credentials: path.startsWith('/api/public/') ? 'omit' : 'same-origin',
+    cache: 'no-store', redirect: 'error', signal: AbortSignal.timeout(15000)
+  };
+  if (body) {
+    options.method = 'POST';
+    options.headers = {'Content-Type': 'application/json'};
+    options.body = JSON.stringify(body);
+  }
+  let res;
+  try {
+    res = await fetch(path, options);
+  } catch {
+    throw new Error(body ? 'Chưa rõ kết quả. Hãy làm mới để kiểm tra trước khi gửi lại.' :
+      'Không kết nối được máy chủ. Vui lòng thử lại.');
+  }
+  const data = await res.json().catch(() => null);
+  if (res.status === 401 && path.startsWith('/api/admin/')) {
+    showLogin('Phiên đăng nhập đã hết hạn. Vui lòng đăng nhập lại.');
+    throw new Error('Phiên đăng nhập đã hết hạn.');
+  }
+  if (res.status === 429) throw new Error('Quá nhiều yêu cầu. Hãy thử lại sau ít phút.');
+  if (res.status === 401) throw new Error('Mật khẩu không đúng.');
+  if (res.status === 404 && path.startsWith('/api/public/')) throw new Error('Không tìm thấy liên kết thanh toán.');
+  if (res.status >= 500) throw new Error('Máy chủ đang gặp lỗi. Vui lòng thử lại sau.');
+  if (!res.ok) throw new Error(data?.error || 'Không thể xử lý yêu cầu.');
+  if (!data && res.status !== 204) throw new Error('Máy chủ trả về dữ liệu không hợp lệ.');
+  return data;
+}
+
+function copyButton(value, label = 'Sao chép') {
+  const btn = el('button', label, 'copy');
+  btn.onclick = async () => {
+    try {
+      await navigator.clipboard.writeText(String(value));
+      btn.textContent = 'Đã chép';
+      setTimeout(() => { btn.textContent = label; }, 1600);
+    } catch {
+      if (!btn.isConnected) return;
+      $('copyValue').value = value;
+      $('copyDialog').showModal();
+      $('copyValue').select();
+    }
+  };
+  return btn;
+}
+
+for (const modal of document.querySelectorAll('dialog')) {
+  modal.querySelector('button[type=button]').onclick = () => modal.close();
+  modal.oncancel = event => {
+    if (modal.querySelector('button:disabled')) event.preventDefault();
+  };
+}
+
+// Render user-entered fields as text only, including payment titles and bank descriptions.
+function row(block, ...values) {
+  const tr = el('tr', '');
+  for (const value of values) {
+    const cell = el('td', '');
+    if (Array.isArray(value)) cell.append(...value);
+    else cell.append(value);
+    tr.append(cell);
+  }
+  block.append(tr);
+}
+
+function renderTable(id, data, message, render) {
+  const block = document.createDocumentFragment();
+  for (const item of data) render(block, item);
+  if (!data.length) {
+    const cell = el('td', message, 'empty');
+    cell.colSpan = $(id).closest('table').tHead.rows[0].cells.length;
+    const tr = el('tr', '');
+    tr.append(cell);
+    block.append(tr);
+  }
+  $(id).replaceChildren(block);
+  $(id).closest('.table').scrollTop = 0;
+}
+
+function renderAccounts(accounts, banks) {
+  $('bank').replaceChildren(new Option('Chọn ngân hàng', ''),
+    ...banks.map(b => new Option(b.name + ' (' + b.code + ')', b.code)));
+  $('account').replaceChildren(...accounts.map(a => new Option(
+    a.bank_code + ' · ' + a.account_number + ' · ' + a.account_holder, a.id, a.is_default, a.is_default)));
+  $('addAccount').disabled = !banks.length;
+  $('addLink').disabled = !accounts.length;
+  renderTable('accounts', accounts, 'Thêm tài khoản ngân hàng để bắt đầu tạo liên kết thanh toán.', (block, a) => {
+    const holder = [a.account_holder];
+    if (a.is_default) holder.push(el('small', 'Mặc định', 'positive'));
+    row(block, [el('strong', a.bank_name), el('small', a.account_number)], holder);
+  });
+}
+
+function renderLinks(links) {
+  $('linkCount').textContent = links.length >= 100 ? '100 liên kết mới nhất' : '';
+  renderTable('links', links, 'Chưa có liên kết thanh toán.', (block, link) => {
+    const anchor = el('a', link.order_code);
+    anchor.href = '/p/' + encodeURIComponent(link.slug);
+    anchor.target = '_blank';
+    anchor.rel = 'noopener noreferrer';
+    const status = el('span', '');
+    setStatus(status, link.status);
+    const details = [status];
+    if (link.expires_at && ['pending', 'underpaid'].includes(link.status)) {
+      details.push(el('small', 'Hết hạn ' + date(link.expires_at)));
+    }
+    row(block, [anchor, el('small', link.title), el('small', link.bank_code + ' · ' + link.account_number)],
+      [el('strong', money(link.expected_amount)), el('small', 'Đã nhận ' + money(link.paid_amount))],
+      details, copyButton(anchor.href, 'Sao chép link'));
+  });
+}
+
+let page = 1;
+function renderTransactions(tx) {
+  page = tx.page;
+  const count = Math.ceil(tx.total / tx.limit);
+  $('txCount').textContent = tx.total ? tx.total + ' giao dịch · Trang ' + page + '/' + count : '';
+  $('pager').hidden = count <= 1;
+  $('previous').disabled = page <= 1;
+  $('next').disabled = page >= count;
+  renderTable('transactions', tx.data, 'Chưa có giao dịch nào được ghi nhận.', (block, t) => {
+    const incoming = t.transaction_type === 'credit';
+    row(block, [el('strong', date(t.transaction_date)), el('small', t.reference_code || '#' + t.id)],
+      [t.bank_code, el('small', t.account_number || '—')],
+      [t.order_id || '', el('small', t.description || '—')],
+      el('strong', (incoming ? '+ ' : '− ') + money(t.amount), incoming ? 'positive' : 'negative'));
+  });
+}
+
+// A completed refresh must never put data back after logout.
+let generation = 0;
+function showLogin(message = '') {
+  generation++;
+  document.querySelectorAll('dialog[open]').forEach(d => d.close());
+  document.querySelectorAll('form').forEach(f => f.reset());
+  $('copyValue').value = '';
+  for (const id of ['accounts','links','transactions','account','bank','message','appError','txCount',
+      'credit','debit','count','updated','linkCount','linkError','accountError']) $(id).replaceChildren();
+  $('addAccount').disabled = $('addLink').disabled = $('pager').hidden = true;
+  $('app').hidden = $('logout').hidden = true;
+  $('login').hidden = false;
+  $('loginError').textContent = message;
+  $('password').focus();
+}
+
+async function refresh(target = 1) {
+  const current = ++generation;
+  $('appError').textContent = '';
+  // Don't replace the selected account while the user is composing a link.
+  $('addAccount').disabled = $('addLink').disabled = $('refresh').disabled = true;
+  try {
+    const [summary, accounts, banks, links, tx] = await Promise.all([
+      'dashboard', 'accounts', 'banks', 'payment-links', 'transactions?page=' + target + '&limit=25'
+    ].map(route => request('/api/admin/' + route)));
+    if (current !== generation) return;
+    $('credit').textContent = money(summary.today_credit);
+    $('debit').textContent = money(summary.today_debit);
+    $('count').textContent = summary.today_count;
+    $('updated').textContent = 'Cập nhật ' + clock.format(new Date()) + ' · Giờ Việt Nam';
+    renderAccounts(accounts.accounts, banks.banks);
+    renderLinks(links.links);
+    renderTransactions(tx);
+  } catch (error) {
+    if (current === generation) $('appError').textContent = error.message;
+  } finally {
+    if (current === generation) $('refresh').disabled = false;
+  }
+}
+
+function openDashboard() {
+  $('login').hidden = true;
+  $('app').hidden = $('logout').hidden = false;
+  refresh();
+}
+
+$('refresh').onclick = () => refresh();
+$('previous').onclick = () => refresh(page - 1);
+$('next').onclick = () => refresh(page + 1);
+$('logout').onclick = async () => {
+  $('logout').disabled = true;
+  try {
+    await request('/api/auth/logout', {});
+    showLogin();
+  } catch {
+    $('appError').textContent = 'Chưa đăng xuất được. Hãy kiểm tra kết nối và thử lại.';
+  } finally {
+    $('logout').disabled = false;
+  }
+};
+
+function onSubmit(formId, errorId, submit) {
+  const form = $(formId);
+  form.onsubmit = async event => {
+    event.preventDefault();
+    $(errorId).textContent = '';
+    const buttons = form.querySelectorAll('button');
+    buttons.forEach(b => b.disabled = true);
+    try {
+      await submit();
+    } catch (error) {
+      $(errorId).textContent = error.message;
+    } finally {
+      buttons.forEach(b => b.disabled = false);
+    }
+  };
+}
+
+onSubmit('login', 'loginError', async () => {
+  const password = $('password').value;
+  $('password').value = '';
+  const state = await request('/api/auth/login', {password});
+  if (!state.authenticated) throw new Error('Không thể đăng nhập.');
+  openDashboard();
+});
+
+$('addAccount').onclick = () => {
+  $('accountForm').reset();
+  $('isDefault').checked = !$('account').options.length;
+  $('accountError').textContent = '';
+  $('accountDialog').showModal();
+};
+onSubmit('accountForm', 'accountError', async () => {
+  await request('/api/admin/accounts', {
+    bank_code: $('bank').value, account_number: $('number').value,
+    account_holder: $('holder').value.trim(), is_default: $('isDefault').checked
+  });
+  $('accountDialog').close();
+  $('message').textContent = 'Đã thêm tài khoản nhận tiền.';
+  await refresh();
+});
+
+$('amount').oninput = () => {
+  const amount = Number($('amount').value);
+  $('formatted').textContent = amount > 0 ? money(amount) : 'Nhập số tiền bằng đồng, không dùng dấu phân cách.';
+};
+$('addLink').onclick = () => {
+  $('linkForm').reset();
+  $('amount').oninput();
+  $('linkError').textContent = '';
+  $('linkDialog').showModal();
+};
+onSubmit('linkForm', 'linkError', async () => {
+  const expected_amount = Number($('amount').value);
+  if (expected_amount < 1) throw new Error('Số tiền phải lớn hơn 0 đồng.');
+  const {link} = await request('/api/admin/payment-links', {
+    account_id: Number($('account').value), expected_amount, order_code: $('code').value || undefined,
+    title: $('title').value.trim() || undefined, expires_in_minutes: Number($('expires').value)
+  });
+  $('linkDialog').close();
+  const url = location.origin + '/p/' + encodeURIComponent(link.slug);
+  $('message').replaceChildren('Đã tạo đơn ' + link.order_code + '. ', copyButton(url, 'Sao chép link'));
+  await refresh();
+});
+
+function detail(label, value, copy = false) {
+  const line = el('div', '', 'detail');
+  const field = el('div', '');
+  field.append(el('small', label), el('strong', value));
+  line.append(field);
+  if (copy) line.append(copyButton(value));
+  $('details').append(line);
+}
+
+function clearInstructions() {
+  $('copyDialog').close();
+  $('copyValue').value = '';
+  $('transfer').hidden = true;
+  $('qr').removeAttribute('src');
+  $('details').replaceChildren();
+  $('deadline').textContent = '';
+}
+
+function renderCheckout(link) {
+  const active = ['pending', 'underpaid'].includes(link.status);
+  const due = link.remaining_amount;
+  const paid = link.paid_amount;
+  $('order').hidden = false;
+  $('orderTitle').textContent = link.title || 'Thanh toán đơn hàng';
+  $('orderCode').textContent = 'Mã đơn: ' + link.order_code;
+  setStatus($('paymentStatus'), link.status);
+  $('summary').textContent = (link.status === 'underpaid' ? 'Còn ' : '') + money(active ? due : paid);
+  $('progress').textContent = 'Đã nhận ' + money(paid) + ' / ' + money(link.expected_amount);
+  clearInstructions();
+  if (!active) {
+    $('instruction').textContent = ({
+      paid: 'Đã nhận đủ tiền. Cảm ơn bạn!',
+      overpaid: 'Đã nhận dư ' + money(paid - link.expected_amount) + '. Hãy liên hệ người bán để đối soát.',
+      expired: 'Liên kết đã hết hạn. Không chuyển thêm tiền. Vui lòng liên hệ người bán.',
+      cancelled: 'Đơn đã hủy. Không chuyển thêm tiền. Vui lòng liên hệ người bán.'
+    })[link.status] || 'Hãy liên hệ người bán trước khi chuyển tiền.';
+    return;
+  }
+  if (!(due > 0 && link.account_number && link.bank_name && link.account_holder && link.transfer_content)) {
+    throw new Error('Chưa đủ thông tin chuyển khoản. Hãy liên hệ người bán.');
+  }
+  $('transfer').hidden = false;
+  $('qr').hidden = !link.qr_svg;
+  if (link.qr_svg) $('qr').src = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(link.qr_svg);
+  detail('Ngân hàng', link.bank_name);
+  detail('Chủ tài khoản', link.account_holder);
+  detail('Số tài khoản', link.account_number, true);
+  detail('Số tiền cần chuyển (VND)', due, true);
+  detail('Nội dung chuyển khoản', link.transfer_content, true);
+  $('instruction').textContent = 'Kiểm tra tên người nhận và chuyển đúng nội dung. Trạng thái sẽ tự cập nhật.';
+  $('deadline').textContent = link.expires_at ? 'Hết hạn ' + date(link.expires_at) + ' (giờ Việt Nam)' : '';
+}
+
+// Only the public endpoint is contacted on /p/{slug}. Never show stale transfer instructions.
+function openCheckout(slug) {
+  $('checkout').hidden = false;
+  let poll, expiry, last;
+  async function check() {
+    if ($('checkStatus').disabled) return;
+    clearTimeout(poll);
+    $('checkStatus').disabled = true;
+    try {
+      const link = await request('/api/public/payment-links/' + slug);
+      const active = ['pending','underpaid'].includes(link.status);
+      const remaining = active && link.expires_at ? Date.parse(link.expires_at) - Date.now() : Infinity;
+      if (!(remaining > 0)) throw new Error('Đã đến hạn thanh toán. Không chuyển thêm tiền. Hãy kiểm tra lại trạng thái.');
+      const next = JSON.stringify(link);
+      if (next !== last) {
+        renderCheckout(link);
+        last = next;
+      }
+      $('checkoutError').textContent = '';
+      clearTimeout(expiry);
+      if (remaining < 2147483647) {
+        expiry = setTimeout(() => {
+          last = null;
+          clearInstructions();
+          $('order').hidden = true;
+          $('checkoutError').textContent = 'Đã đến hạn thanh toán. Đang kiểm tra lại…';
+          check();
+        }, remaining);
+      }
+      if (active && !document.hidden) poll = setTimeout(check, 5000);
+    } catch (error) {
+      clearTimeout(expiry);
+      last = null;
+      clearInstructions();
+      $('order').hidden = true;
+      $('checkoutError').textContent = error.message;
+    } finally {
+      $('checkStatus').disabled = false;
+    }
+  }
+  $('checkStatus').onclick = check;
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) clearTimeout(poll);
+    else check();
+  });
+  check();
+}
+
+async function start() {
+  $('loading').hidden = true;
+  if (location.pathname.startsWith('/p/')) {
+    document.title = 'Thanh toán · Pay Personal';
+    openCheckout(location.pathname.slice(3));
+    return;
+  }
+  try {
+    const state = await request('/api/auth/me');
+    if (state.authenticated) openDashboard();
+    else showLogin();
+  } catch (error) {
+    showLogin(error.message);
+  }
+}
+
+window.addEventListener('pageshow', event => {
+  if (event.persisted) location.reload();
+});
+start();
+</script>
+</body>
+</html>

@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/pay-core", "crates/pay-worker"]
+members = ["crates/pay-core", "crates/pay-worker", "crates/pay-linux"]
 
 [workspace.package]
 version = "1.6.0"
