@@ -1,0 +1,42 @@
+[Unit]
+Description=Pay Personal native Linux server
+After=network.target
+StartLimitIntervalSec=60
+StartLimitBurst=3
+
+[Service]
+Type=exec
+User=pay-personal
+Group=pay-personal
+StateDirectory=pay-personal
+StateDirectoryMode=0700
+WorkingDirectory=/var/lib/pay-personal
+EnvironmentFile=/etc/pay-personal/pay-linux.env
+ExecStart=/usr/local/bin/pay-linux
+Restart=on-failure
+RestartSec=5s
+UMask=0077
+LimitCORE=0
+
+# StateDirectory stays writable under ProtectSystem=strict (SQLite + WAL).
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+PrivateDevices=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectHostname=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+
+[Install]
+WantedBy=multi-user.target

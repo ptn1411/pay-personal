@@ -1,5 +1,8 @@
 # Pay Personal · Rust Worker
 
+> Nhánh Linux độc lập: [Cài Pay Personal Rust native trên Linux](docs/linux-rust.md).
+> Bản này không cần Cloudflare; xem phạm vi tính năng trước khi chuyển dữ liệu.
+
 [![CI](https://github.com/ptn1411/pay-personal/actions/workflows/ci.yml/badge.svg?branch=feat%2Frust-worker)](https://github.com/ptn1411/pay-personal/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 

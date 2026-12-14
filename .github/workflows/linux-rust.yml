@@ -1,0 +1,27 @@
+name: Linux native Rust
+on:
+  push:
+    branches: [feat/rust-linux]
+  pull_request:
+    branches: [feat/rust-linux]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  native:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo clippy --locked -p pay-linux --all-targets -- -D warnings
+      - run: cargo test --locked -p pay-core -p pay-linux
+      - run: cargo build --locked -p pay-linux
+      - run: python3 scripts/test-linux-server.py target/debug/pay-linux
