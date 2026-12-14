@@ -7,6 +7,8 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { checkCommerce } from './test-commerce-parity.mjs';
 import { checkNamedStaff } from './test-named-staff.mjs';
+import { checkCreditCards } from './test-credit-parity.mjs';
+import { checkPrecious } from './test-precious-parity.mjs';
 import { ledgerReference } from './ledger-reference.mjs';
 
 const reference = ledgerReference(process.argv[2]);
@@ -76,13 +78,55 @@ async function checkFilters({ api }) {
   assert.doesNotMatch(csv, /Fixture two/);
 }
 
+// Exercise the actual Axum admin boundary and the request-scoped preferences
+// bridge. A menu item can be hidden without disabling its module or its API.
+async function checkMenu({ mf, origin, api, cookie }, current) {
+  const anon = await mf.dispatchFetch(origin + '/api/auth/me');
+  assert.equal(anon.status, 200);
+  assert.equal((await anon.json()).preferences, null);
+  const guest = await mf.dispatchFetch(origin + '/api/preferences');
+  assert.equal(guest.status, 401);
+  await guest.text();
+  const crossOrigin = await mf.dispatchFetch(origin + '/api/preferences', {
+    method: 'PUT', headers: { cookie, origin: 'https://other.test', 'content-type': 'application/json' },
+    body: JSON.stringify(current),
+  });
+  assert.equal(crossOrigin.status, 403);
+  await crossOrigin.text();
+
+  const updated = await api('preferences', {
+    ...current,
+    nav_menu: { order: ['transactions', 'dashboard'], hidden: ['debts', 'settings', 'dashboard'] },
+  });
+  assert.deepEqual(updated.nav_menu.order.slice(0, 2), ['transactions', 'dashboard']);
+  assert.deepEqual(updated.nav_menu.hidden, ['debts']);
+  assert.deepEqual(updated.enabled_modules, current.enabled_modules);
+  assert.deepEqual((await api('auth/me')).preferences, updated);
+  await api('preferences', current, 409);
+  // Old tabs do not send nav_menu. Saving one must retain the new layout.
+  const { nav_menu, ...oldTab } = updated;
+  const saved = await api('preferences', oldTab);
+  assert.deepEqual(saved.nav_menu, nav_menu);
+  assert.deepEqual((await api('auth/me')).preferences, saved);
+  await api('debts');
+}
+
 try {
+  // The older reference branch has neither optional module. Run these
+  // tests on the actual Rust Worker with an independent disposable ledger.
+  const tools = await runtime(root, true);
+  await checkCreditCards(tools); // Restores the initial preferences.
+  await checkPrecious(tools);
   const off = await runtime(root, true);
   await off.api('admin/staff/users', undefined, 404);
   await off.api('staff/history', undefined, 404);
   await checkNamedStaff(await runtime(root, true, true));
   const ts = await runtime(reference.dir, false);
   const rust = off;
+  const fresh = await rust.api('preferences');
+  assert.deepEqual(fresh.enabled_modules, ['debts', 'voice', 'billing', 'qrdisplay']);
+  assert.deepEqual(fresh.nav_menu.hidden, []);
+  assert.ok(fresh.nav_menu.order.includes('settings') && fresh.nav_menu.order.includes('dashboard'));
   const prefs = await ts.api('preferences');
   prefs.dashboard_layout.hidden = ['guide'];
   prefs.mobile_quick_nav = [{ id: 'transactions', alias: 'Sổ' }];
@@ -113,7 +157,10 @@ try {
     assert.equal(snapshot.checksum, createHash('sha256').update(JSON.stringify(snapshot.tables)).digest('hex'));
   }
   if (!reference.legacy) assert.equal(restored.checksum, file.checksum);
-  assert.deepEqual((await rust.api('auth/me')).preferences, saved);
+  // Older TS backups do not store nav_menu. Only the API projection adds
+  // the default; the exact stored tables and checksum are still checked above.
+  const projected = Object.hasOwn(saved, 'nav_menu') ? saved : { ...saved, nav_menu: fresh.nav_menu };
+  assert.deepEqual((await rust.api('auth/me')).preferences, projected);
   await rust.api('debts', undefined, 403);
   await checkFilters(rust);
   assert.equal((await rust.api('transactions/import', statement)).skipped, 2);
@@ -123,8 +170,8 @@ try {
   const lock = { enabled: true, domains: ['ledger.test'] };
   await rust.api('data/domains', { ...lock, password: rust.password });
   assert.deepEqual(await rust.api('data/domains'), lock);
-  await rust.api('preferences', { ...saved, enabled_modules: [...saved.enabled_modules, 'debts'] });
-  await rust.api('debts');
+  const reenabled = await rust.api('preferences', { ...saved, enabled_modules: [...saved.enabled_modules, 'debts'] });
+  await checkMenu(rust, reenabled);
   await rust.apply({ operation: 'reset', groups: ['tags'] });
   const updated = await rust.api('data/export', {});
   assert.equal(updated.tables.transaction_tag_links.length, 0);
