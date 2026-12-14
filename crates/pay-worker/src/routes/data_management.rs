@@ -45,7 +45,8 @@ pub async fn handle(
     };
     let path = uri.path();
     let limit = match path {
-        "/api/preferences" => 8192,
+        "/api/preferences" | "/api/precious" => 8192,
+        "/api/credit-cards" => 16_384,
         "/api/transactions/import" => 1_500_000,
         _ => 2_500_000,
     };

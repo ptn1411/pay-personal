@@ -207,6 +207,8 @@ pub fn build_router_inner() -> Router {
         .route("/api/debts/{id}/payments", post(ledger_shared::handle))
         .route("/api/debts/{id}/payments/{payment}", delete(ledger_shared::handle))
         .route("/api/preferences", get(data_management::handle).put(data_management::handle))
+        .route("/api/credit-cards", get(data_management::handle).post(data_management::handle))
+        .route("/api/precious", get(data_management::handle).put(data_management::handle))
         .route("/api/data/domains", get(data_management::handle).post(data_management::handle))
         .route("/api/data/{action}", post(data_management::handle))
         .route("/api/transactions/import", post(data_management::handle))

@@ -1,3 +1,5 @@
+import { creditCardsRequest } from './credit-cards-db';
+import { preciousRequest } from './precious';
 import { parseShortcutForm } from './shortcut-form';
 import { staffAdminRequest, staffRequest } from './staff-accounts';
 import { allowRequest, manageData, readLock } from './data-management';
@@ -48,6 +50,20 @@ export default class extends RustWorker {
           const body = JSON.parse(raw);
           if (!body || typeof body !== 'object' || Array.isArray(body)) {
             return JSON.stringify([400, { error: 'Dữ liệu không hợp lệ.' }]);
+          }
+          if (path === '/api/credit-cards' || path === '/api/precious') {
+            const cards = path === '/api/credit-cards';
+            try {
+              if (!enabled(await readPreferences(env.DB), cards ? 'creditcards' : 'precious')) {
+                return JSON.stringify([403, { error: 'Tính năng chưa bật trong Cài đặt.' }]);
+              }
+              const result = cards
+                ? await creditCardsRequest(env.DB, method, body)
+                : await preciousRequest(env.DB, { method, body });
+              return JSON.stringify(result);
+            } catch {
+              return JSON.stringify([500, { error: 'Không đọc hoặc ghi được sổ.' }]);
+            }
           }
           if (path === '/api/preferences') {
             const prefs = method === 'GET' ? await readPreferences(env.DB) : await writePreferences(env.DB, body);
